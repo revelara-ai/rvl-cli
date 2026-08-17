@@ -1,0 +1,32 @@
+[package]
+name = "cindex"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "C/C++ retriever helper for rvl (libclang C API, runtime-loaded)"
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+# The engine pin: the libclang C API, never LibTooling. The
+# `runtime` feature dlopens libclang at process start, so the WORKSPACE builds
+# on machines with no libclang installed; only running a retrieval needs the
+# library, and the helper fails closed with actionable guidance when it is
+# absent. Release packaging vendors a pinned, checksummed LLVM (follow-up
+# change); a dev build uses the system library (LIBCLANG_PATH overrides).
+clang-sys = { version = "1.8", features = ["runtime", "clang_6_0"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+# Not its own release app: cindex rides the rvl archive. Since
+# an earlier change this crate is a LIBRARY and the executable is a bin target of
+# the rvl package (crates/rvl/src/bin/cindex.rs) — dist can only pack a
+# package's own bins, so that is the only placement that puts the helper
+# beside `rvl` in the archive. Kept explicit anyway: a bin re-added here would
+# otherwise turn this back into a separate dist app with its own archive.
+[package.metadata.dist]
+dist = false
