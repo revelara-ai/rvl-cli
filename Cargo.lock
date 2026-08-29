@@ -74,12 +74,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
-name = "arrayref"
-version = "0.3.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76a2e8124351fda1ef8aaaa3bbd7ebbcb486bbcd4225aca0aa0d84bb2db8fecb"
-
-[[package]]
 name = "arrayvec"
 version = "0.7.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -111,11 +105,10 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 
 [[package]]
 name = "blake3"
-version = "1.8.6"
+version = "1.8.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76ae7bad254120e9e4c63bafc385310756f90c484eac0e36b8317cf09cb92a77"
+checksum = "6d9e454fc11f76977dc803893aff6304ed33d6a26efae8696573bea74baa27ae"
 dependencies = [
- "arrayref",
  "arrayvec",
  "cc",
  "cfg-if",
@@ -160,7 +153,7 @@ checksum = "9330f8b2ff13f34540b44e946ef35111825727b38d33286ef986142615121801"
 
 [[package]]
 name = "cindex"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "clang-sys",
@@ -807,9 +800,9 @@ checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
 name = "rand"
-version = "0.8.7"
+version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "22f6172bdec972074665ed81ed53b71da00bfc44b65a753cfde883ec4c702a1a"
+checksum = "e058c7de0b26af77780c769414d6257830bb240f3c38477dbc2c16e5f54d6d4c"
 dependencies = [
  "libc",
  "rand_chacha",
@@ -898,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "rustindex"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -959,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "rvl"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "cindex",
@@ -991,7 +984,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-cache"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "base64 0.23.1",
@@ -1008,7 +1001,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-config"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "ignore",
@@ -1023,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-content"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "ignore",
  "regex",
@@ -1035,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-core"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -1044,7 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-data"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1061,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-emission"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "rvl-core",
  "rvl-spec",
@@ -1069,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-index"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1082,7 +1075,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-propagate"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1093,7 +1086,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-skills"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -1112,7 +1105,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-spec"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1122,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-structure"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1133,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-triage"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "anyhow",
  "rvl-core",
