@@ -106,12 +106,17 @@ pub struct Coverage {
     /// without saying so reads as having scanned them, and it moves every
     /// number above it.
     pub generated_skipped: usize,
+    /// Test files each helper declined to read, per language.
+    /// Same rule as `generated_skipped`: reported, never silent. Only
+    /// languages with a non-zero count are listed.
+    pub test_files_skipped: Vec<TestFilesSkipped>,
     pub resolved: usize,
     pub total: usize,
     /// No spec for the API — the mint/coverage lever.
     pub abstain_no_spec: usize,
-    /// Spec present but boundedness couldn't be established (search truncated)
-    /// — the retrieval-depth / out-of-code-bound lever.
+    /// Spec present but boundedness couldn't be established (search truncated,
+    /// or the client's config spec names no field to check) — the
+    /// retrieval-depth / out-of-code-bound lever.
     pub abstain_bounds: usize,
     /// Spec says blocking "depends" per call site — the per-site-judge lever.
     pub abstain_judge: usize,
@@ -150,13 +155,23 @@ pub struct Coverage {
     pub lang_status: Vec<LangStatus>,
     /// Which helper file ran per language, and how it was found.
     pub retrievers: Vec<RetrieverInfo>,
+    /// The commercial spec cache loaded and carried ZERO API specs while call
+    /// sites were in scope.
+    pub empty_api_corpus: bool,
 }
 
 /// The one-line per-language roll-call. Rendered whenever anything was seen, so
 /// a lane that ran is visibly a lane that ran.
 pub fn render_lang_status(cov: &Coverage, color: bool) -> String {
     use std::fmt::Write as _;
-    if cov.lang_status.is_empty() && cov.retrievers.is_empty() {
+    // Nothing to say only when NOTHING was seen or skipped. The incremental
+    // path has no roll-call (it reuses the index rather than running every
+    // helper), and its skipped-test count must not vanish with it.
+    if cov.lang_status.is_empty()
+        && cov.retrievers.is_empty()
+        && cov.generated_skipped == 0
+        && cov.test_files_skipped.is_empty()
+    {
         return String::new();
     }
     let mut o = String::new();
@@ -206,7 +221,26 @@ pub fn render_lang_status(cov: &Coverage, color: bool) -> String {
         );
         let _ = writeln!(o, "{}", paint(&g, "2", color));
     }
+    // Test paths a helper skipped: one line per language, in the
+    // same dim register as the generated-file line above. A zero prints
+    // nothing, so an absent line means nothing was skipped.
+    for t in cov.test_files_skipped.iter().filter(|t| t.count > 0) {
+        let line = format!(
+            "  {}: {} test file{} skipped (tests are not scanned for API surfaces)",
+            t.lang,
+            t.count,
+            if t.count == 1 { "" } else { "s" }
+        );
+        let _ = writeln!(o, "{}", paint(&line, "2", color));
+    }
     o
+}
+
+/// How many test files one language's helper declined to read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TestFilesSkipped {
+    pub lang: String,
+    pub count: usize,
 }
 
 /// The COVERAGE lines naming languages that contributed no packets.
@@ -530,6 +564,17 @@ pub fn render_ladder(
             let line = format!("  coverage is PARTIAL \u{2014} {note}");
             let _ = writeln!(o, "{}", paint(&line, "33", color));
         }
+    }
+    // Yellow like a degradation, because it is one: with zero API specs the
+    // resolved line describes a corpus that judged nothing, not a repo that is
+    // clean.
+    if cov.empty_api_corpus {
+        let line = format!(
+            "  0 API specs in the commercial spec cache \u{2014} every API surface abstained as \
+             no_spec; run `{BIN} sync`, and if it persists the published artifact is empty \
+             (report it)"
+        );
+        let _ = writeln!(o, "{}", paint(&line, "33", color));
     }
     o.push_str(&render_lang_status(&cov, color));
     o.push_str(&render_coverage_degradations(&cov, color));
@@ -975,6 +1020,41 @@ mod by_design_coverage_tests {
         let refs: Vec<&str> = many.iter().map(String::as_str).collect();
         let out = render_ladder(&[], cov(30, &refs), None, "0.1s", false);
         assert!(out.contains("(+4 more)"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod empty_api_corpus_tests {
+    use super::*;
+
+    #[test]
+    fn the_coverage_block_names_the_empty_corpus() {
+        let cov = Coverage {
+            resolved: 0,
+            total: 7,
+            abstain_no_spec: 7,
+            empty_api_corpus: true,
+            ..Default::default()
+        };
+        let out = render_ladder(&[], cov, None, "0.1s", false);
+        assert!(out.contains("0/7 API surfaces resolved"), "{out}");
+        assert!(out.contains("0 API specs"), "{out}");
+        assert!(out.contains("commercial"), "{out}");
+        assert!(out.contains("sync"), "{out}");
+    }
+
+    /// Every populated cache, and every OSS-only install, renders exactly as
+    /// before: no line, nothing.
+    #[test]
+    fn a_populated_corpus_prints_nothing_extra() {
+        let cov = Coverage {
+            resolved: 5,
+            total: 7,
+            abstain_no_spec: 2,
+            ..Default::default()
+        };
+        let out = render_ladder(&[], cov, None, "0.1s", false);
+        assert!(!out.contains("0 API specs"), "{out}");
     }
 }
 

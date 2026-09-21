@@ -86,6 +86,100 @@ silently scanning wrong. `RVL_HELPER_DIR` relocates that directory.
 Per-language toolchain setup and the full hook workflow are covered in
 [Local scanning](https://app.revelara.ai/help/local-scanning).
 
+## Client constructions and config specs
+
+Every call-site packet carries `client_construction`: the snippets where the
+receiver was built, as `{file, line, symbol, source}`. `symbol` is the
+constructed TYPE (`net/http.Client`) and `source` is the literal or statement
+that built it (`http.Client{Timeout: 10 * time.Second}`), so a
+construction-time timeout is visible to the scan without the retriever
+judging it.
+
+A `client_config` spec keys on that type and says where the bound comes
+from: `fields` names the fields whose being set carries it (`["Timeout"]` for
+`net/http.Client`), and `default_bound` records a bound the library applies on
+its own (`{"kind": "seconds", "seconds": 100}` for .NET's `HttpClient`). The
+scan credits a whole-call `this_client` spec on one of those two grounds: the
+type bounds by default, or a construction attached to the site sets one of
+the named fields, in `symbol` or in `source`. An `http.Client{}` with no
+`Timeout` is the classic hang and never passes on the type match alone. A
+spec that says neither cannot be checked against any construction, so the
+site abstains with `client config <type> names no bounding field or default`
+(counted under `unresolved bounds` in COVERAGE) until the spec is re-authored
+or a bound is [declared](scanning.md#suppressing-bounding-waiving) in
+`.revelara.yaml`. Declared bounds are exempt: they are an operator's claim
+about the type as deployed, not about a field, and a declaration replaces
+the served spec for that type whatever the served spec's confidence.
+
+Only the construction's own fields count. A field is read at most one
+literal deep and one argument list deep in `source`, which is where every
+retriever puts the client's fields (the literal itself, the whole assignment
+or declaration statement, or the options object inside the constructor
+call). A field of a nested literal belongs to the nested type:
+`http.Client{Transport: &http.Transport{DialContext: (&net.Dialer{Timeout:
+30 * time.Second}).DialContext}}` bounds only the dial, and the scan does
+not read the dialer's `Timeout` as the client's.
+
+A spec can also list `unbounded_sentinels`, the values of a named field that
+mean no bound (`"0"` for `net/http.Client`'s `Timeout`, `"None"` for a
+Python keyword, `"Duration.ZERO"` for a Java builder), the same idea as the
+call-argument sentinels. A construction that sets the field to one of them
+is positive evidence the bound was switched off, so the site violates with
+the value cited, unless another construction of the type sets a real value.
+A spec that lists none credits any set value.
+
+One limit to know: goindex attaches every construction of a type in the
+module to every site using it, so one `Timeout`-bearing literal is evidence
+for every `http.Client` call in the repo. The reason names the file and line
+it came from.
+
+## What a retriever skips
+
+A retriever reads production code. Two kinds of file are left out, and
+both are counted in COVERAGE rather than dropped in silence, because a file
+excluded without saying so reads as a file that was scanned:
+
+- **Machine-generated files**, decided by the banner in the file (`Code
+  generated ... DO NOT EDIT`), never by the path. `rvl` drops their packets
+  after retrieval and prints `N machine-generated files excluded`; `--out`
+  carries `coverage.generated_skipped`.
+- **Test files**, decided by path convention inside the helper. `goindex`
+  has always skipped `_test.go` and `vendor/`. `pyindex` and `tsindex` skip
+  the conventions below, count what they skipped, and report the count on
+  the repo-scoped record every helper writes (`test_files_skipped`, with
+  the paths beside it as `test_files_skipped_paths`, on tsindex's
+  `repo_config` and pyindex's `retrieval_stats`). `rvl` prints one
+  COVERAGE line per language, `TypeScript: 12 test files skipped (tests are
+  not scanned for API surfaces)`, and `--out` carries the total as
+  `coverage.test_files_skipped`. A zero prints nothing. The packet index
+  flags each named file, so a warm scan reports the repository-wide count
+  from reused entries rather than the files it happened to re-parse.
+
+| Retriever | Skipped by default |
+| --- | --- |
+| `goindex` | `*_test.go`, anything under `vendor/` |
+| `pyindex` | a path segment named `tests`, `test`, `testing` or `fixtures`; `conftest.py`; `test_*.py`; `*_test.py` |
+| `tsindex` | a path segment named `tests`, `test`, `__tests__`, `__mocks__`, `e2e`, `spec`, `fixtures`, `testdata` or `cypress`; `*.test.*`, `*.spec.*`, `*.cy.*`; `playwright.config.*`, `cypress.config.*`, `vitest.config.*`, `vitest.workspace.*`, `vitest.setup.*`, `jest.config.*`, `jest.setup.*`, `setupTests.*` |
+
+Segments and basenames match exactly, never as substrings: `attestation.ts`,
+`lib/contest/`, `packages/test-utils/` and `src/latest.py` are production
+code. The segment rule has one known false positive: a directory literally
+named `spec` is treated as test material, so an `openapi/spec/` tree of
+TypeScript is skipped and counted. `--include-tests` is the escape hatch.
+
+A deliberate change to bound crediting rides along in tsindex: a test
+file's client constructions are left out of the repo-scoped construction
+facts too, so a timeout set in test scaffolding cannot credit a bound to a
+production call. A repo whose only `new Pool({ connectionTimeoutMillis })`
+lives under `tests/` used to have its production `pool.query` calls
+credited as bounded; it now abstains on them, which is the honest answer.
+
+`rvl scan --include-tests` lifts the skip for the Python and TypeScript
+lanes on a full scan (`goindex` is unchanged). It is refused together with
+`--incremental`: the packet index is built with the skip in place, so a warm
+scan could only honor the flag for the files it re-parsed and would report
+that partial answer as the repository's.
+
 ## Scanning a prebuilt packet stream
 
 To scan a prebuilt packet stream instead of running a helper, pass the escape
