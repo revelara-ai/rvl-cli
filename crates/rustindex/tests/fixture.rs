@@ -11,13 +11,20 @@
 //! available the tests log SKIP and return, so a CI env without the rustup
 //! component degrades to unit coverage rather than failing.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
+/// The crate directory, read at run time. `cargo test` sets CARGO_MANIFEST_DIR
+/// for every test process; a binary reused from a shared CARGO_TARGET_DIR still
+/// carries the compile-time path of whichever checkout built it, which may be gone.
+fn manifest_dir() -> std::path::PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())
+        .into()
+}
+
 fn fixture_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("testdata")
-        .join("fixture")
+    manifest_dir().join("testdata").join("fixture")
 }
 
 /// Discover + index the fixture once per test binary; None = skip.
@@ -366,5 +373,52 @@ fn golden_no_desugar_junk_and_no_stub_internals() {
             .filter(|s| !s.file_path.starts_with("app/"))
             .map(|s| (&s.file_path, &s.method, &s.site_kind))
             .collect::<Vec<_>>()
+    );
+}
+
+/// Point the scan at the fixture's parent and the nested workspace must be
+/// found, loaded, and derived with paths still relative to the SCAN ROOT --
+/// the index rust-analyzer produces is relative to the workspace it was
+/// pointed at.
+#[test]
+fn golden_nested_workspace_is_found_and_paths_stay_scan_root_relative() {
+    let Some((_, index)) = indexed() else { return };
+    let root = fixture_root()
+        .parent()
+        .expect("testdata/ is the fixture's parent")
+        .to_path_buf();
+
+    let dirs = rustindex::workspace::discover_workspaces(&root);
+    assert_eq!(
+        dirs,
+        vec![fixture_root()],
+        "the nested workspace is the one to index"
+    );
+    let load = rustindex::workspace::load_workspaces(&root, &dirs);
+    assert!(load.declined.is_empty(), "{:#?}", load.declined);
+    assert_eq!(load.loaded[0].rel, "fixture");
+
+    let mut nested = index.clone();
+    rustindex::workspace::rebase_index(&mut nested, &load.loaded[0].rel);
+    let d = rustindex::derive::derive(&root, "fixture", &nested, None);
+
+    assert!(
+        !d.sites.is_empty(),
+        "a workspace one directory down still yields sites"
+    );
+    assert!(
+        d.sites.iter().all(|s| s.file_path.starts_with("fixture/")),
+        "every path is relative to the scan root: {:#?}",
+        d.sites
+            .iter()
+            .map(|s| &s.file_path)
+            .take(5)
+            .collect::<Vec<_>>()
+    );
+    // Snippets come from re-reading the source at root.join(file_path): a
+    // rebase that did not match the source layout would silently empty them.
+    assert!(
+        d.sites.iter().any(|s| !s.snippet.is_empty()),
+        "the rebased paths must still resolve to the source on disk"
     );
 }

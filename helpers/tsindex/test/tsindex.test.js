@@ -7,6 +7,7 @@ const path = require('node:path');
 const { execFileSync } = require('node:child_process');
 const fs = require('node:fs');
 const os = require('node:os');
+const crypto = require('node:crypto');
 
 const HERE = __dirname;
 const TSINDEX = path.join(HERE, '..', 'tsindex.js');
@@ -37,8 +38,23 @@ function repoConfig(...extra) {
 }
 
 test('--packet-schema prints 2', () => {
-  const out = run('--packet-schema').trim();
-  assert.strictEqual(out, '2');
+  // Line 1 stays the bare schema integer, so a consumer that reads only the
+  // first line of the reply keeps working.
+  const out = run('--packet-schema');
+  assert.strictEqual(out.split('\n')[0], '2');
+});
+
+test('--packet-schema reports this file\'s content version', () => {
+  // The handshake: rvl compares this value against the copy it
+  // ships, and computes it for a script by hashing the file. The two must be
+  // the same number or every tsindex reads as drifted.
+  const want = crypto
+    .createHash('sha256')
+    .update(fs.readFileSync(TSINDEX))
+    .digest('hex')
+    .slice(0, 12);
+  const out = run('--packet-schema');
+  assert.strictEqual(out.split('\n')[1], 'content-version ' + want);
 });
 
 test('retrieval emits records, each with schema and site_key', () => {
@@ -168,19 +184,16 @@ test('a hoisted monorepo does not trip the missing-node_modules abstain', () => 
   }
 });
 
-test('a repo with no node_modules anywhere still abstains', () => {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tsx-bare-'));
+test('a repo with no node_modules no longer abstains for that alone', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tsx-uninstalled-'));
   try {
     fs.mkdirSync(path.join(tmp, 'packages', 'app'), { recursive: true });
     fs.writeFileSync(
       path.join(tmp, 'packages', 'app', 'package.json'),
       JSON.stringify({ name: 'app', dependencies: { axios: '^1.0.0' } }),
     );
-    assert.throws(
-      () => run('--retrieve', '--root', tmp),
-      (e) => e.status === 3,
-      'expected the abstain exit code',
-    );
+    const out = run('--retrieve', '--root', tmp);
+    assert.ok(typeof out === 'string');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
@@ -213,8 +226,9 @@ test('an unresolved receiver still emits a STRONG verb at low confidence', () =>
 
 test('construction of a resolved client is retrievable', () => {
   const records = retrieveRecords();
+  // service.ts constructs its pool in-file; crossmodule.ts imports one.
   const pool = records.find(
-    (r) => r.client_type === 'pg.Pool' && r.func === 'query',
+    (r) => r.client_type === 'pg.Pool' && r.func === 'query' && r.file_path === 'src/service.ts',
   );
   assert.ok(pool, 'expected the pool.query site');
   const sources = pool.client_construction.map((c) => c.source);
@@ -723,4 +737,513 @@ test('--files naming only a test file emits no sites and still counts the skip',
   );
   assert.deepStrictEqual(scannedFiles(included.sites), ['src/service.test.ts']);
   assert.strictEqual(included.cfg.test_files_skipped, 0);
+});
+
+// --- resolution WITHOUT an installed node_modules -------------
+//
+// The durable fix is that a spec key does not need the module on disk. An
+// import statement names the package, and a `new Pool()`, a `db: Pool`
+// annotation or a `private db: Pool` property names the type -- so
+// `pg.Pool` is recoverable from syntax alone, identically to what the
+// TypeChecker reports when the package IS installed.
+//
+// The fixture is copied WITHOUT node_modules so the two runs differ in exactly
+// one thing, which is the property the whole lane turns on.
+
+function fixtureWithoutNodeModules(t) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsx-nodeps-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  fs.cpSync(FIXTURE_ROOT, dir, {
+    recursive: true,
+    filter: (src) => path.basename(src) !== 'node_modules',
+  });
+  assert.strictEqual(
+    fs.existsSync(path.join(dir, 'node_modules')),
+    false,
+    'the uninstalled copy must have no node_modules',
+  );
+  return dir;
+}
+
+test('an uninstalled checkout scans instead of abstaining', (t) => {
+  const dir = fixtureWithoutNodeModules(t);
+  const { sites, cfg } = retrieveFrom(dir);
+  // Before the fix this run exited 3 and produced nothing; bypassing the
+  // abstain produced 6 sites against the installed run's 32.
+  assert.ok(
+    sites.length >= 20,
+    `an uninstalled checkout must still retrieve its client sites, got ${sites.length}`,
+  );
+  // The degradation is on the wire, never ambient: this run resolved from
+  // syntax because the tree is uninstalled, and the record says so.
+  assert.ok(cfg.dependency_trees_uninstalled >= 1, JSON.stringify(cfg));
+  assert.ok(
+    cfg.dependency_trees_uninstalled_paths.includes('.'),
+    JSON.stringify(cfg.dependency_trees_uninstalled_paths),
+  );
+});
+
+test('uninstalled resolution yields the SAME spec keys the checker does', (t) => {
+  const dir = fixtureWithoutNodeModules(t);
+  const bare = retrieveFrom(dir).sites;
+  const installed = retrieveRecords();
+  for (const type of ['pg.Pool', 'ioredis.Redis', 'bullmq.Queue']) {
+    const want = installed
+      .filter((r) => r.client_type === type)
+      .map((r) => r.site_key)
+      .sort();
+    const got = bare
+      .filter((r) => r.client_type === type)
+      .map((r) => r.site_key)
+      .sort();
+    assert.ok(want.length > 0, `the installed run must have ${type} sites`);
+    assert.deepStrictEqual(got, want, `${type} keys must survive an uninstalled tree`);
+  }
+});
+
+test('a syntactically resolved site reports tier medium, not high', (t) => {
+  const dir = fixtureWithoutNodeModules(t);
+  const { sites } = retrieveFrom(dir);
+  const pool = sites.filter((r) => r.client_type === 'pg.Pool');
+  assert.ok(pool.length >= 1);
+  for (const r of pool) {
+    // Resolved: the weak-verb gate needs this, or every pool.query and
+    // redis.get is dropped as container noise.
+    assert.strictEqual(r.provenance.client_type_resolved, true);
+    // But NOT high: the type came from import syntax, not the TypeChecker,
+    // and a reader must be able to tell those apart.
+    assert.strictEqual(r.provenance.confidence_tier, 'medium');
+    // No package on disk means no package.json to read a version from.
+    assert.strictEqual(r.client_version, '');
+  }
+  // The installed run is untouched: the fallback runs only after the checker.
+  for (const r of retrieveRecords().filter((x) => x.client_type === 'pg.Pool')) {
+    assert.strictEqual(r.provenance.confidence_tier, 'high');
+  }
+});
+
+test('a module object used directly resolves to the bare import path', (t) => {
+  const dir = fixtureWithoutNodeModules(t);
+  const { sites } = retrieveFrom(dir);
+  // `import axios from 'axios'; axios.get(...)`. The module object's TYPE
+  // name (AxiosStatic) lives in the package, so syntax cannot recover it --
+  // but the import path can, and that is the key shape a spec author writes.
+  const axios = sites.filter((r) => r.client_type === 'axios' && r.func === 'get');
+  assert.ok(axios.length >= 1, JSON.stringify(sites.map((s) => s.client_type)));
+  assert.strictEqual(axios[0].provenance.confidence_tier, 'medium');
+  // A bare package name must still reach the framework tables that key on
+  // `<pkg>.<Type>`: express routes and node-cron schedules are registrations
+  // whether or not the type name resolved.
+  assert.ok(
+    sites.some((r) => r.site_kind === 'server_entry' && r.client_type === 'express'),
+    'an express route registration must survive: ' +
+      JSON.stringify(sites.filter((s) => s.site_kind === 'server_entry')),
+  );
+  assert.ok(
+    sites.some((r) => r.site_kind === 'background_job' && r.client_type === 'node-cron'),
+    'a node-cron schedule must survive',
+  );
+});
+
+test('repo_config construction types survive an uninstalled tree', (t) => {
+  const dir = fixtureWithoutNodeModules(t);
+  const { cfg } = retrieveFrom(dir);
+  const types = cfg.constructions.map((c) => c.type);
+  // Without this the config lane sees `Pool`/`DataSource`/`axios.create` --
+  // bare identifier text that no ConfigSpec is keyed on, and that
+  // rvl_spec::client_family cannot classify into an I/O family.
+  for (const t2 of ['pg.Pool', 'ioredis.Redis', 'typeorm.DataSource']) {
+    assert.ok(types.includes(t2), `${t2} missing from ${JSON.stringify(types)}`);
+  }
+});
+
+test('a bare checkout with a resolvable import scans; site keys stay unique', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tsx-bare-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'package.json'),
+      JSON.stringify({ name: 'app', dependencies: { pg: '^8.0.0' } }),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src', 'db.ts'),
+      "import { Pool } from 'pg';\n" +
+        'const pool = new Pool({ connectionTimeoutMillis: 5000 });\n' +
+        'export class Repo {\n' +
+        '  constructor(private readonly db: Pool) {}\n' +
+        '  find(sql: string) { return this.db.query(sql); }\n' +
+        '}\n' +
+        'export function load(id: number) { return pool.query("SELECT 1", [id]); }\n',
+    );
+    const { sites, cfg } = retrieveFrom(tmp);
+    const keys = sites.map((r) => r.site_key);
+    assert.strictEqual(new Set(keys).size, keys.length, JSON.stringify(keys));
+    // Both the module-scope const and the constructor-parameter property
+    // resolve: the annotation names the type, and the import names the package.
+    assert.deepStrictEqual(
+      sites.filter((r) => r.client_type === 'pg.Pool' && r.func === 'query').length,
+      2,
+      JSON.stringify(sites.map((s) => [s.client_type, s.func, s.receiver])),
+    );
+    assert.deepStrictEqual(cfg.constructions, [
+      { type: 'pg.Pool', fields: ['connectionTimeoutMillis'] },
+    ]);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('a tree whose only external imports are tsconfig path aliases abstains', () => {
+  // The residue the syntactic path genuinely cannot cross. `@app/db` is a
+  // path alias onto a workspace directory, so the specifier names no package
+  // and following it needs the package CONTENTS the tree does not have.
+  // Reporting a near-empty scan as a complete one is the failure the original
+  // abstain existed to prevent, so this case still abstains -- and names the
+  // aliases, which is the only actionable thing to say about it.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tsx-alias-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'package.json'),
+      JSON.stringify({ name: 'app', dependencies: { '@app/db': '*' } }),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '@app/*': ['packages/*/src'] } },
+      }),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src', 'use.ts'),
+      "import { db } from '@app/db';\nexport function load() { return db.query('SELECT 1'); }\n",
+    );
+    let err;
+    try {
+      run('--retrieve', '--root', tmp);
+    } catch (e) {
+      err = e;
+    }
+    assert.ok(err, 'expected the abstain exit');
+    assert.strictEqual(err.status, 3, String(err.stderr));
+    assert.match(String(err.stderr), /@app\/db/, 'the abstain must NAME the specifier');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('an uninstalled tree does not flood with builder calls', (t) => {
+  const dir = fixtureWithoutNodeModules(t);
+  const { sites } = retrieveFrom(dir);
+  // The awaitability gate is a TYPE test: with no package it answers "yes" to
+  // everything, so leaving it in would emit every property call in the file.
+  // At tier medium a named I/O verb is required instead.
+  const types = sites.map((r) => `${r.client_type}.${r.func}`);
+  for (const noise of ['zodlike.string', 'zodlike.object', 'axios.create', 'express.Router']) {
+    assert.strictEqual(
+      types.includes(noise),
+      false,
+      `${noise} is a builder/factory call, not a site: ${JSON.stringify(types)}`,
+    );
+  }
+  // And the real calls are still there, so this is a filter rather than a
+  // retreat to the old near-empty scan.
+  assert.ok(types.filter((t2) => t2 === 'pg.Pool.query').length >= 4, JSON.stringify(types));
+});
+
+test('an uninstalled tree still routes emissions out of the client lane', (t) => {
+  const dir = fixtureWithoutNodeModules(t);
+  const { sites } = retrieveFrom(dir);
+  // A logger reaching the G1 client lane is a wrong KIND of site, not just a
+  // coarser key: `logger.error(...)` would read as an unbounded client call.
+  // The emission tables key on the package, so the syntactic `winston`
+  // reaches the same arm as the checker's `winston.Logger`.
+  const winston = sites.filter((r) => r.client_type === 'winston');
+  assert.ok(winston.length >= 1, JSON.stringify(sites.map((s) => s.client_type)));
+  for (const r of winston) {
+    assert.strictEqual(r.site_kind, 'emission_point');
+  }
+  const otel = sites.filter((r) => r.client_type === '@opentelemetry/api');
+  assert.ok(otel.length >= 1, 'an otel span must stay an emission point');
+  assert.strictEqual(otel[0].site_kind, 'emission_point');
+});
+
+test('path aliases beside real imports do not poison the run', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tsx-mixed-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'), { recursive: true });
+    fs.writeFileSync(
+      path.join(tmp, 'package.json'),
+      JSON.stringify({ name: 'm', dependencies: { pg: '^8.0.0', axios: '^1.0.0' } }),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '@app/*': ['packages/*/src'] } },
+        include: ['src/**/*.ts'],
+      }),
+    );
+    fs.writeFileSync(
+      path.join(tmp, 'src', 'app.ts'),
+      "import { Pool } from 'pg';\n" +
+        "import axios from 'axios';\n" +
+        "import { helper } from '@app/db';\n" +
+        'const pool = new Pool({ connectionTimeoutMillis: 3000 });\n' +
+        'export async function go(id: number) {\n' +
+        "  const r = await pool.query('SELECT 1', [id]);\n" +
+        "  const h = await helper.query('SELECT 2');\n" +
+        "  const u = await axios.get('/x');\n" +
+        '  return [r, h, u];\n' +
+        '}\n',
+    );
+    const { sites, cfg } = retrieveFrom(tmp);
+    assert.deepStrictEqual(
+      sites.map((r) => `${r.client_type}.${r.func}`).sort(),
+      ['axios.get', 'pg.Pool.query'],
+      JSON.stringify(sites.map((r) => [r.client_type, r.func, r.receiver])),
+    );
+    assert.deepStrictEqual(cfg.unmappable_specifiers, ['@app/db']);
+    assert.strictEqual(cfg.dependency_trees_uninstalled, 1);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+// --- following the repo's OWN modules without node_modules ---
+//
+// A client is usually constructed in one module and imported everywhere else,
+// so the specifier at the call site is `./db`, not `pg`. The TypeChecker
+// follows that import whether or not node_modules exists -- the repo's own
+// modules are in the program -- and syntax has to follow it too, through
+// named exports, barrels and default exports, down to the import of the
+// package that names the type.
+
+function writeTree(t, prefix, files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  for (const [rel, body] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), typeof body === 'string' ? body : JSON.stringify(body));
+  }
+  return dir;
+}
+
+test('a client imported from a sibling module keeps its key on an uninstalled tree', (t) => {
+  const dir = fixtureWithoutNodeModules(t);
+  const keysIn = (sites) =>
+    sites
+      .filter((r) => r.file_path === 'src/crossmodule.ts')
+      .map((r) => r.site_key)
+      .sort();
+  const want = keysIn(retrieveRecords());
+  // Named export, namespace import, barrel re-export, default export of a
+  // construction, and a type re-exported under another name.
+  assert.strictEqual(want.length, 5, JSON.stringify(want));
+  assert.deepStrictEqual(keysIn(retrieveFrom(dir).sites), want);
+});
+
+test('an awaited SDK call keeps its site on an uninstalled tree', (t) => {
+  const dir = fixtureWithoutNodeModules(t);
+  const { sites } = retrieveFrom(dir);
+  // `client.chat.completions.create(...)` carries no I/O verb, so the installed
+  // run admits it through the checker's awaitability test, which cannot run
+  // without the package. The source says the same thing syntactically: the
+  // call's result is awaited or returned from an async function. The member
+  // type (`Completions`) lives in the package, so the key is one level coarser.
+  const creates = sites.filter((r) => r.func === 'create' && r.client_type === 'openai');
+  assert.deepStrictEqual(
+    creates.map((r) => `${r.file_path}:${r.line_number}`).sort(),
+    ['src/emitters.ts:58', 'src/llm.ts:11'],
+    JSON.stringify(sites.map((r) => [r.client_type, r.func, r.file_path, r.line_number])),
+  );
+  for (const r of creates) assert.strictEqual(r.provenance.confidence_tier, 'medium');
+});
+
+test('a wildcard re-export of a package is named, never guessed', (t) => {
+  // `export * from 'ioredis'` in a local barrel: whether `Redis` comes from
+  // ioredis is a fact about the package's CONTENTS, which the tree does not
+  // have. Guessing would be right here and wrong beside a second `export *`,
+  // so the receiver stays unattributed and the specifier is named.
+  const dir = writeTree(t, 'tsx-star-', {
+    'package.json': { name: 's', dependencies: { pg: '^8', ioredis: '^5' } },
+    'src/clients.ts': "export * from 'ioredis';\n",
+    'src/use.ts':
+      "import { Pool } from 'pg';\n" +
+      "import { Redis } from './clients';\n" +
+      'const pool = new Pool();\n' +
+      'const redis = new Redis();\n' +
+      "export async function go() { return [await pool.query('x'), await redis.get('k')]; }\n",
+  });
+  const { sites, cfg } = retrieveFrom(dir);
+  assert.deepStrictEqual(
+    sites.map((r) => `${r.client_type}.${r.func}`),
+    ['pg.Pool.query'],
+    JSON.stringify(sites.map((r) => [r.client_type, r.func])),
+  );
+  assert.deepStrictEqual(cfg.unmappable_specifiers, ["export * from 'ioredis'"]);
+});
+
+test('a tree reachable only through wildcard re-exports abstains and names them', (t) => {
+  const dir = writeTree(t, 'tsx-staronly-', {
+    'package.json': { name: 's', dependencies: { ioredis: '^5' } },
+    'src/clients.ts': "export * from 'ioredis';\n",
+    'src/use.ts':
+      "import { Redis } from './clients';\n" +
+      'const redis = new Redis();\n' +
+      "export async function go() { return redis.get('k'); }\n",
+  });
+  let err;
+  try {
+    run('--retrieve', '--root', dir);
+  } catch (e) {
+    err = e;
+  }
+  assert.ok(err, 'expected the abstain exit');
+  assert.strictEqual(err.status, 3, String(err.stderr));
+  assert.match(String(err.stderr), /export \* from 'ioredis'/);
+});
+
+test('path aliases declared in a nested workspace tsconfig are unmappable', (t) => {
+  // Monorepos declare `paths` per workspace. An alias the root tsconfig does
+  // not know is otherwise attributed to a package named `~`, which counts as
+  // attributed and can hold off the abstain on a tree that resolved nothing.
+  const dir = writeTree(t, 'tsx-nested-', {
+    'package.json': { name: 'root', private: true },
+    'packages/api/package.json': { name: 'api', dependencies: { pg: '^8' } },
+    'packages/api/tsconfig.json': {
+      compilerOptions: { baseUrl: '.', paths: { '~/*': ['src/*'] } },
+    },
+    'packages/api/src/use.ts':
+      "import { db } from '~/db';\nexport async function go() { return db.query('x'); }\n",
+  });
+  let err;
+  try {
+    run('--retrieve', '--root', dir);
+  } catch (e) {
+    err = e;
+  }
+  assert.ok(err, 'every external import is an alias, so this must abstain');
+  assert.strictEqual(err.status, 3, String(err.stderr));
+  assert.match(String(err.stderr), /~\/db/);
+});
+
+test('a path alias from an extended tsconfig is honored', (t) => {
+  const dir = writeTree(t, 'tsx-extends-', {
+    'package.json': { name: 'e', dependencies: { pg: '^8' } },
+    'tsconfig.base.json': {
+      compilerOptions: { baseUrl: '.', paths: { '@app/*': ['packages/*/src'] } },
+    },
+    'tsconfig.json': { extends: './tsconfig.base.json', include: ['src/**/*.ts'] },
+    'src/use.ts':
+      "import { Pool } from 'pg';\n" +
+      "import { helper } from '@app/db';\n" +
+      'const pool = new Pool();\n' +
+      "export async function go() { return [await pool.query('x'), await helper.query('y')]; }\n",
+  });
+  const { sites, cfg } = retrieveFrom(dir);
+  assert.deepStrictEqual(sites.map((r) => `${r.client_type}.${r.func}`), ['pg.Pool.query']);
+  assert.deepStrictEqual(cfg.unmappable_specifiers, ['@app/db']);
+});
+
+test('a path alias onto in-repo source resolves through it', (t) => {
+  // The alias names a workspace directory, and that directory is right here:
+  // it is the package CONTENTS that are missing, not the repo's own source.
+  // Following the alias into it is what the checker does too.
+  const dir = writeTree(t, 'tsx-inrepo-', {
+    'package.json': { name: 'i', dependencies: { pg: '^8' } },
+    'tsconfig.json': {
+      compilerOptions: { baseUrl: '.', paths: { '@app/*': ['packages/*/src'] } },
+    },
+    'packages/db/src/index.ts': "import { Pool } from 'pg';\nexport const pool = new Pool();\n",
+    'src/use.ts':
+      "import { pool } from '@app/db';\nexport async function go() { return pool.query('x'); }\n",
+  });
+  const { sites, cfg } = retrieveFrom(dir);
+  assert.deepStrictEqual(
+    sites.map((r) => `${r.file_path}:${r.client_type}.${r.func}`),
+    ['src/use.ts:pg.Pool.query'],
+    JSON.stringify(sites.map((r) => [r.file_path, r.client_type, r.func])),
+  );
+  assert.deepStrictEqual(cfg.unmappable_specifiers, []);
+});
+
+// --- the abstain's install advice ---
+//
+// tsindex reads node_modules for TYPE RESOLUTION only: it never loads or runs
+// a package. So the install it asks for must not be one that runs every
+// package's install scripts.
+
+// A tree that abstains (its only external import is a wildcard re-export)
+// beside the package it depends on, whose install script cannot succeed.
+function treeWithUnbuildableDependency(t) {
+  const dir = writeTree(t, 'tsx-native-', {
+    'dep/package.json': {
+      name: 'nativeclient',
+      version: '1.0.0',
+      types: 'index.d.ts',
+      scripts: { install: 'node -e "process.exit(1)"' },
+    },
+    'dep/index.d.ts': 'export class Client { query(sql: string): Promise<string>; }\n',
+    'app/package.json': { name: 'app', dependencies: { nativeclient: 'file:../dep' } },
+    'app/src/clients.ts': "export * from 'nativeclient';\n",
+    'app/src/use.ts':
+      "import { Client } from './clients';\n" +
+      'const client = new Client();\n' +
+      "export async function go() { return client.query('SELECT 1'); }\n",
+  });
+  return path.join(dir, 'app');
+}
+
+function abstainMessage(root) {
+  try {
+    run('--retrieve', '--root', root);
+  } catch (e) {
+    assert.strictEqual(e.status, 3, String(e.stderr));
+    return String(e.stderr);
+  }
+  return assert.fail('expected the abstain exit');
+}
+
+test('the abstain advises the script-free install first, and says why', (t) => {
+  const msg = abstainMessage(treeWithUnbuildableDependency(t));
+  for (const form of [
+    'npm ci --ignore-scripts',
+    'pnpm install --frozen-lockfile --ignore-scripts',
+    'yarn install --immutable --mode=skip-build',
+  ]) {
+    assert.ok(msg.includes(form), `the abstain must name \`${form}\`: ${msg}`);
+  }
+  // The reason, in one line: what makes skipping the scripts safe to advise.
+  assert.match(msg, /only to resolve types/);
+  // The plain form survives as the FALLBACK, after the script-free one.
+  const plain = msg.search(/npm ci(?! --ignore-scripts)/);
+  assert.ok(plain > msg.indexOf('npm ci --ignore-scripts'), msg);
+});
+
+test('a script-free install resolves the abstain where the plain install fails', (t) => {
+  const app = treeWithUnbuildableDependency(t);
+  const npm = (...args) => {
+    try {
+      execFileSync(
+        'npm',
+        ['install', '--install-links', '--offline', '--no-audit', '--no-fund', ...args],
+        { cwd: app, encoding: 'utf8', stdio: 'pipe' },
+      );
+      return 0;
+    } catch (e) {
+      if (e.code === 'ENOENT') return null;
+      return e.status;
+    }
+  };
+  const plain = npm();
+  if (plain === null) return t.skip('npm is not on PATH');
+  assert.notStrictEqual(plain, 0, 'the dependency must fail to build for this to prove anything');
+  abstainMessage(app);
+
+  assert.strictEqual(npm('--ignore-scripts'), 0);
+  const { sites, cfg } = retrieveFrom(app);
+  assert.deepStrictEqual(
+    sites.map((r) => `${r.client_type}.${r.func}`),
+    ['nativeclient.Client.query'],
+  );
+  assert.strictEqual(cfg.dependency_trees_uninstalled, 0);
 });

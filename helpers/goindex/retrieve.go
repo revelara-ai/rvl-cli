@@ -25,6 +25,8 @@ import (
 	"io"
 	"io/fs"
 	"go/ast"
+	"go/parser"
+	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
@@ -177,6 +179,18 @@ type RetrievedSite struct {
 	// is structurally half-blind.
 	Callees      []Snippet `json:"callees"`
 	Construction []Snippet `json:"client_construction"`
+	// ConstructionScope says what Construction is. "receiver": the values
+	// that reach this call's receiver, traced through the type checker, and
+	// possibly none (a library's own value, such as http.DefaultClient).
+	// "type": the receiver could not be traced, so these are constructions of
+	// the same type found elsewhere in the repository, candidates only. One
+	// bounded client must never vouch for another, so downstream reads a
+	// "type" construction as evidence to abstain on, never to pass.
+	// "unresolved": the receiver was traced to a value built outside this
+	// repository (a dependency's call result), so there is no construction to
+	// attach and none of the type elsewhere speaks for it. Additive within the
+	// v2 packet train, like SiteKind.
+	ConstructionScope string `json:"client_construction_scope,omitempty"`
 	Prov         Provenance `json:"provenance"`
 
 	// ConstArgs: constant-valued arguments at this call site (schema v2).
@@ -363,6 +377,11 @@ func (s *srcIndex) text(pkg *packages.Package, from, to ast.Node) string {
 	return out
 }
 
+// span is the byte length of n's source, before any truncation.
+func (s *srcIndex) span(pkg *packages.Package, n ast.Node) int {
+	return pkg.Fset.Position(n.End()).Offset - pkg.Fset.Position(n.Pos()).Offset
+}
+
 type retFunc struct {
 	id        string
 	name      string
@@ -491,6 +510,63 @@ func constArgs(info *types.Info, call *ast.CallExpr) []ConstArg {
 	return out
 }
 
+// loadMode is what every goindex load asks go/packages for. NeedDeps stays:
+// without it dependencies come from compiler export data, which means
+// `go list -export` compiling the whole graph on a cold build cache -- a fresh
+// CI runner, a new HOME -- and that blows the pre-commit hook's 10s cap.
+const loadMode = packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
+	packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports | packages.NeedDeps
+
+// loadConfig is the one packages.Config every goindex load uses.
+//
+// DEPENDENCY BODIES ARE DROPPED AT PARSE TIME. This is how gopls type-checks
+// dependencies.
+//
+// The failure to avoid is the inverse: a module file mistaken for a dependency
+// loses its bodies and its call sites vanish without a word. So the module is
+// recognised by its path as given AND as symlinks resolve it, and anything
+// under that directory keeps its bodies -- including an in-tree module pulled
+// in by a `replace`, which costs memory, never sites.
+func loadConfig(dir string) *packages.Config {
+	sep := string(filepath.Separator)
+	// go/packages reports absolute filenames; a relative dir would match none
+	// of them and strip every module body.
+	if abs, err := filepath.Abs(dir); err == nil {
+		dir = abs
+	}
+	prefixes := []string{filepath.Clean(dir) + sep}
+	if real, err := filepath.EvalSymlinks(dir); err == nil {
+		prefixes = append(prefixes, filepath.Clean(real)+sep)
+	}
+	inModule := func(filename string) bool {
+		for _, p := range prefixes {
+			if rest, ok := strings.CutPrefix(filename, p); ok {
+				// A vendored copy is a dependency that happens to live here.
+				return !strings.HasPrefix(rest, "vendor"+sep)
+			}
+		}
+		return false
+	}
+	return &packages.Config{
+		Mode: loadMode, Dir: dir, Tests: false,
+		ParseFile: func(fset *token.FileSet, filename string, src []byte) (*ast.File, error) {
+			if inModule(filename) {
+				// go/packages' own default for a file it will hand back.
+				return parser.ParseFile(fset, filename, src, parser.AllErrors|parser.ParseComments)
+			}
+			f, err := parser.ParseFile(fset, filename, src, parser.SkipObjectResolution)
+			if f != nil {
+				for _, d := range f.Decls {
+					if fd, ok := d.(*ast.FuncDecl); ok {
+						fd.Body = nil
+					}
+				}
+			}
+			return f, err
+		},
+	}
+}
+
 // runRetrieve builds the index and emits retrieved source per I/O call site.
 var lastRepoConfig RepoConfig
 
@@ -498,29 +574,29 @@ var lastRepoConfig RepoConfig
 // from; `root` stays the REPO root so every emitted file_path is repo-relative
 // regardless of which module produced it -- downstream (--changed-only, the
 // packet index) keys on repo-relative paths.
-func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
-	cfg := &packages.Config{
-		Mode: packages.NeedName | packages.NeedFiles | packages.NeedSyntax |
-			packages.NeedTypes | packages.NeedTypesInfo | packages.NeedImports | packages.NeedDeps,
-		Dir: moduleDir, Tests: false,
-	}
-	pkgs, err := packages.Load(cfg, "./...")
+//
+// The `loaded` result separates a module that HELD no Go from one that could
+// not be READ. False with a nil error means the module matched no packages --
+// it is EMPTY, and the caller must carry on to the next module.
+func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loaded bool, err error) {
+	pkgs, err := packages.Load(loadConfig(moduleDir), "./...")
 	// A LOAD THAT FAILED IS NOT A SCAN THAT FOUND NOTHING.
 	// This arm used to print "load failed:" and return nil, and main then
 	// exited 0 -- so on a machine with no Go toolchain rvl recorded a
 	// SUCCESSFUL retrieval of zero sites, byte-identical to a genuinely empty
 	// repo. Every honesty mechanism downstream (the coverage note, the NOT
 	// CLEAN verdict, --strict) keys on a lane that FAILED, so all of them
-	// stayed silent over code nothing had read. The three arms below are the
-	// same fact at three depths: the loader errored, the loader returned no
-	// packages, or it returned packages that carry no type information. In
-	// none of them has any Go source been analysed.
+	// stayed silent over code nothing had read. The loader errored, or it
+	// returned packages that carry no type information: in both of those Go
+	// source EXISTS and was not read, so both stay errors.
 	if err != nil {
-		return nil, fmt.Errorf("go/packages could not load %s: %w", moduleDir, err)
+		return nil, false, fmt.Errorf("go/packages could not load %s: %w", moduleDir, err)
 	}
+	// ...BUT NEITHER IS AN EMPTY MODULE A LOAD THAT FAILED. This arm used to
+	// error too, on the reasoning that it was the same fact one depth down. It is
+	// not.
 	if len(pkgs) == 0 {
-		return nil, fmt.Errorf(
-			"go/packages loaded no packages at all under %s, so no Go source was analysed", moduleDir)
+		return nil, false, nil
 	}
 	usable := 0
 	for _, p := range pkgs {
@@ -529,7 +605,7 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 		}
 	}
 	if usable == 0 {
-		return nil, fmt.Errorf(
+		return nil, false, fmt.Errorf(
 			"go/packages returned %d package(s) under %s but none carried type information, "+
 				"so no Go source was analysed", len(pkgs), moduleDir)
 	}
@@ -547,6 +623,7 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 	// knowledge and belongs to the spec layer.
 	assignsByType := map[string][]Snippet{}
 	assignsByName := map[string][]Snippet{}
+	reach := newReachIndex(pkgs)
 
 	rel := func(p *packages.Package, n ast.Node) (string, int) {
 		pos := p.Fset.Position(n.Pos())
@@ -651,8 +728,10 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 				}
 				return true
 			})
+			reach.collect(p, f, src, rel)
 		}
 	}
+	reach.finish()
 
 	callees := map[string][]*retFunc{}
 
@@ -776,7 +855,22 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 				if me == nil {
 					continue
 				}
+				// The function literals open around the node being visited,
+				// innermost last.
+				var lits []*ast.FuncLit
+				var stack []ast.Node
 				ast.Inspect(fd.Body, func(x ast.Node) bool {
+					if x == nil {
+						if _, ok := stack[len(stack)-1].(*ast.FuncLit); ok {
+							lits = lits[:len(lits)-1]
+						}
+						stack = stack[:len(stack)-1]
+						return true
+					}
+					stack = append(stack, x)
+					if fl, ok := x.(*ast.FuncLit); ok {
+						lits = append(lits, fl)
+					}
 					c, ok := x.(*ast.CallExpr)
 					if !ok {
 						return true
@@ -820,15 +914,30 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 						return true
 					}
 					file, line := rel(p, c)
+					// The enclosing function is the declaration, so a
+					// deadline derived before a closure is in scope of a call
+					// inside it. A declaration over the snippet budget is cut
+					// from the top, though, and a call in a handler literal
+					// at the bottom of a long main() then loses the literal
+					// it sits in, deadline included. The innermost literal is
+					// the function that call is in, so it is sent instead.
+					var enclosing ast.Node = fd
+					if len(lits) > 0 && src.span(p, fd) > maxSnippetBytes {
+						enclosing = lits[len(lits)-1]
+					}
 					rs := RetrievedSite{
 						Snapshot: name, File: file, Line: line,
 						Symbol: fd.Name.Name, Method: callee.Name(),
 						Receiver:  exprString(sel.X),
 						CallSite:  src.text(p, c, c),
-						Enclosing: src.text(p, fd, fd),
+						Enclosing: src.text(p, enclosing, enclosing),
 						ConstArgs: constArgs(info, c),
 					}
-					if t := info.TypeOf(sel.X); t != nil {
+					pkgPath, pkgRecv := packageReceiver(info, sel)
+					if pkgRecv {
+						rs.ClientType = pkgPath
+						rs.Prov.ClientTypeKnown = true
+					} else if t := info.TypeOf(sel.X); t != nil {
 						rs.ClientType = strings.TrimPrefix(t.String(), "*")
 						rs.Prov.ClientTypeKnown = true
 					}
@@ -837,7 +946,7 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 						// A package-function registration (time.NewTicker,
 						// river.AddWorker) has no typed receiver value; carry
 						// the canonical framework identity instead.
-						if rs.ClientType == "" || rs.ClientType == "invalid type" {
+						if rs.ClientType == "" || rs.ClientType == "invalid type" || pkgRecv {
 							rs.ClientType = jobType
 							rs.Prov.ClientTypeKnown = true
 						}
@@ -899,7 +1008,21 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 					}
 					rs.Prov.CalleesIncluded = len(rs.Callees)
 
-					if rs.ClientType != "" {
+					// The values that reach this receiver, when the type checker
+					// can say which: see trace.go.
+					if !pkgRecv {
+						switch got, st := reach.trace(varOf(info, sel.X), funcs, src, 0); st {
+						case traceOK:
+							rs.ConstructionScope = "receiver"
+							if len(got) > maxCtorsEmitted {
+								got = got[:maxCtorsEmitted]
+							}
+							rs.Construction = got
+						case traceOpaque:
+							rs.ConstructionScope = "unresolved"
+						}
+					}
+					if rs.ConstructionScope == "" && rs.ClientType != "" {
 						// Assignments first: they carry the options literal a
 						// third-party constructor was called with, which is
 						// where a dependency's timeouts are actually set.
@@ -928,7 +1051,7 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 					// than a type match and marked as such by leaving
 					// ClientTypeKnown false, but it reaches `c.client` when the
 					// type could not be resolved at all.
-					if len(rs.Construction) == 0 {
+					if rs.ConstructionScope == "" && len(rs.Construction) == 0 {
 						seg := rs.Receiver
 						if i := strings.LastIndex(seg, "."); i >= 0 {
 							seg = seg[i+1:]
@@ -940,6 +1063,9 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 							rs.Construction = append(rs.Construction, s)
 						}
 					}
+					if rs.ConstructionScope == "" {
+						rs.ConstructionScope = "type"
+					}
 					out = append(out, rs)
 					return true
 				})
@@ -949,7 +1075,7 @@ func runRetrieveModule(moduleDir, root, name string) ([]RetrievedSite, error) {
 	// G4 emission inventory: aggregate emission-point packets
 	// ride the same stream, stamped site_kind: "emission_point".
 	out = append(out, collectEmissions(pkgs, src, root, name)...)
-	return out, nil
+	return out, true, nil
 }
 
 // RepoConfig is repo-scoped, not site-scoped, and that is the point. An
@@ -1065,35 +1191,80 @@ func discoverModules(root string) []string {
 
 // runRetrieve loads every module under `root` and concatenates their sites.
 //
-// Returns the module count alongside the sites so the caller can tell an
-// HONEST ZERO ("modules loaded, no client calls found") from an ABSTENTION
-// ("no module to load"). Collapsing those two is the bug this replaces: the old
+// The moduleScan travels alongside the sites so the caller can tell an HONEST
+// ZERO ("modules loaded, no client calls found") from an ABSTENTION ("no
+// module to load"). Collapsing those two is the bug this replaces: the old
 // code returned an empty slice for both and exited 0, so a monorepo scan
 // reported Go as scanned and clean when Go was never looked at.
 func runRetrieve(root, name string) []RetrievedSite {
-	sites, _, _ := runRetrieveAll(root, name)
+	sites, _ := runRetrieveAll(root, name)
 	return sites
 }
 
-// runRetrieveAll returns the sites, the module count, and the FIRST load
-// failure encountered.
+// moduleScan is what a retrieval run can HONESTLY say about the modules it
+// met. Three outcomes, deliberately not two:
 //
-// One failing module of several is fatal to the whole run rather than dropped.
-// Emitting the modules that did load, as a success, would
-// report the failed module's code as scanned and clean -- the same
-// "nothing was scanned looks like nothing was wrong" collapse this returns an
-// error to prevent, just at monorepo granularity. Failing the LANE is not
-// failing the developer: rvl is fail-open per language, so the commit still
-// goes through, loudly marked NOT CLEAN.
-func runRetrieveAll(root, name string) ([]RetrievedSite, int, error) {
-	mods := discoverModules(root)
+// 	Loaded  -- the module held Go and it was read.
+// 	Empty   -- the module held no Go at all. Nothing to read, nothing at risk.
+// 	Err     -- the module held Go that could NOT be read. The dangerous one.
+//
+// Folding Empty into Loaded would be worse: it would let "nothing was
+// examined" share an encoding with "examined and fine", which is the collapse
+// the whole goindex exit contract exists to prevent.
+type moduleScan struct {
+	Discovered []string // every module root discoverModules found
+	Loaded     []string // modules that yielded at least one usable package
+	Empty      []string // modules that matched no packages at all
+	FailedDir  string   // the module behind Err, named so the operator can go there
+	Err        error    // the FIRST genuine load failure, if any
+}
+
+// runRetrieveAll loads every discovered module and returns their sites with
+// the scan that describes them.
+//
+// One failing module of several is still fatal at the call site:
+// emitting the modules that did load, as a success, would
+// report the failed module's code as scanned and clean -- the same "nothing
+// was scanned looks like nothing was wrong" collapse, just at monorepo
+// granularity. Failing the LANE is not failing the developer: rvl is fail-open
+// per language, so the commit still goes through, loudly marked NOT CLEAN.
+//
+// An EMPTY module is not that, and the loop carries on past it. The run keeps
+// going after a genuine error too, but only to finish counting: the error is
+// retained and main still treats it as fatal.
+func runRetrieveAll(root, name string) ([]RetrievedSite, moduleScan) {
+	scan := moduleScan{Discovered: discoverModules(root)}
 	var all []RetrievedSite
-	for _, m := range mods {
-		sites, err := runRetrieveModule(m, root, name)
-		if err != nil {
-			return nil, len(mods), err
+	for _, m := range scan.Discovered {
+		sites, loaded, err := runRetrieveModule(m, root, name)
+		switch {
+		case err != nil:
+			if scan.Err == nil {
+				scan.Err, scan.FailedDir = err, m
+			}
+		case !loaded:
+			scan.Empty = append(scan.Empty, m)
+		default:
+			scan.Loaded = append(scan.Loaded, m)
+			all = append(all, sites...)
 		}
-		all = append(all, sites...)
 	}
-	return all, len(mods), nil
+	return all, scan
+}
+
+// packageReceiver reports the import path when sel.X names an imported package,
+// as http does in http.Get. go/types gives a package name the invalid type, so
+// reading TypeOf alone put the client type "invalid type" on the wire and no
+// spec could match the site. The path, not the spelling, is the identity: an
+// aliased import reads the same.
+func packageReceiver(info *types.Info, sel *ast.SelectorExpr) (string, bool) {
+	id, ok := sel.X.(*ast.Ident)
+	if !ok {
+		return "", false
+	}
+	pn, ok := info.Uses[id].(*types.PkgName)
+	if !ok {
+		return "", false
+	}
+	return pn.Imported().Path(), true
 }

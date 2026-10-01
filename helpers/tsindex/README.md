@@ -9,6 +9,12 @@ decides nothing about reliability, it only says what the code is.
     node tsindex.js --retrieve --root <repo> --include-tests       # also read test paths
     node tsindex.js --packet-schema                                # negotiate before loading
 
+`--packet-schema` prints two lines: the contract version, then
+`content-version <12 hex digits>`, the start of a sha256 of `tsindex.js` itself. The first
+line is what a consumer negotiates on. The second identifies this build of the
+helper: rvl compares it with the copy it ships and warns in `COVERAGE` when
+the two differ (see "Helper drift" in `docs/retrievers.md`).
+
 Install once with `npm install` (its only dependency is `typescript`). rvl
 invokes it as `node tsindex.js …`, the same way it runs `pyindex.py` under
 `python3`; helper discovery is env override (`RVL_TSINDEX`) → a helper next
@@ -38,9 +44,11 @@ is a `receiver.method(...)` call. Every record carries:
 - `client_type` — the resolved, package-qualified type (`pg.Pool`,
   `axios.AxiosStatic`, `ioredis.Redis`); `""` when unresolved.
 - `client_version` — the resolved package's version from its `package.json`,
-  when readable; `""` otherwise. Kept a **separate field** rather than folded
-  into `client_type`, so `site_key` (which contains `client_type`) stays stable
-  across version bumps and matches `rvl_index::site_key`.
+  when readable; `""` otherwise, and always `""` for a syntactically resolved
+  type (there is no installed package to read a version from). Kept a
+  **separate field** rather than folded into `client_type`, so `site_key`
+  (which contains `client_type`) stays stable across version bumps and matches
+  `rvl_index::site_key`.
 - `snippet` — source of the full call expression, so a call-time `{ timeout }`
   is visible.
 - `enclosing_function_body` — source of the enclosing function, or `""` at
@@ -72,7 +80,10 @@ line, mirroring goindex's `RepoConfig`:
 
     {"packet_schema":2,"kind":"repo_config","snapshot_id":"<name>",
      "constructions":[{"type":"typeorm.DataSource","fields":["query_timeout"]}],
-     "test_files_skipped":12,"test_files_skipped_paths":["e2e/login.ts", ...]}
+     "test_files_skipped":12,"test_files_skipped_paths":["e2e/login.ts", ...],
+     "dependency_trees_uninstalled":2,
+     "dependency_trees_uninstalled_paths":["backend","frontend"],
+     "unmappable_specifiers":["@app/db"]}
 
 Its `kind` is the literal `"repo_config"`; `rvl_core::parse_stream` keys on that
 to route it away from the site stream. `constructions` is a **deduped** list of
@@ -97,10 +108,26 @@ case-insensitive substring match: `query_timeout`, `statement_timeout`,
 
 **`type` resolution** reuses the site packets' package-identity resolver: the
 constructed type resolves to `<pkg>.<TypeName>` (`typeorm.DataSource`, `pg.Pool`,
-`axios.AxiosInstance`); when it cannot be attributed to an external package
-(a local subclass, an unresolved factory) it falls back to the
-constructor/factory identifier text (`GlobalWorkspaceDataSource`,
-`axios.create`).
+`axios.AxiosInstance`); on an uninstalled tree it resolves syntactically to the
+same `<pkg>.<TypeName>` for a `new X({...})` and to the bare package for a
+factory (`axios`); and when it cannot be attributed to an external package at
+all (a local subclass, a locally-defined factory) it falls back to the
+constructor/factory identifier text (`GlobalWorkspaceDataSource`).
+
+`dependency_trees_uninstalled` (additive) is how many declaring workspaces had
+no installed `node_modules`, and `_paths` names them. A non-zero count means
+this run resolved client types from IMPORT SYNTAX rather than the TypeChecker
+— tier `medium`, no `client_version` — so the reader can tell a degraded scan
+from a full one instead of inferring it from a low site count.
+`unmappable_specifiers` names the import specifiers neither path could
+attribute: tsconfig path aliases (from any `tsconfig.json` under the root,
+`extends` followed) with no in-repo source behind them, and wildcard
+re-exports of a package through a local module, spelled
+`export * from '<pkg>'`. Syntax follows the repo's own modules — a client
+imported from `./db`, a barrel's `export { Pool as PgPool } from 'pg'`, an
+`export default new Redis()` — to the same key the checker reports, and an
+alias onto in-repo source is followed the same way. Like
+`test_files_skipped` these are retrieval statistics, not construction facts.
 
 `test_files_skipped` (v2, additive) is how many test files this run declined
 to read, and `test_files_skipped_paths` names them (repo-relative, sorted)
@@ -171,6 +198,69 @@ that introduced the receiver's root identifier (`import { Pool } from 'pg'` →
 `pg`). This is weaker than the path signal but recovers a package name the
 compiler could not attribute to a directory.
 
+### Resolution without an installed `node_modules`
+
+The TypeChecker needs the package on disk.
+
+    import { Pool } from 'pg';           //         -> package `pg`
+    const pool = new Pool({ ... });      // pool    -> pg.Pool
+    constructor(private db: Pool) {}     // this.db -> pg.Pool
+    import Redis from 'ioredis';         //
+    const redis = new Redis();           // redis   -> ioredis.Redis
+    import axios from 'axios';           // axios   -> axios
+    import { pool } from './db';         // pool    -> pg.Pool, through ./db
+
+So when the checker comes back empty, tsindex attributes the receiver
+syntactically and reports tier `medium`. What syntax cannot reach is a name
+declared INSIDE the package — a module object's type (`axios.AxiosStatic`), a
+member of a property chain (`client.chat.completions`), a handler callback's
+parameter (express's `res`) — and there it falls back to the bare import path,
+which names the same thing one level coarser and still classifies through
+`rvl_spec::client_family`.
+
+The repo's OWN modules are in the program whether or not `node_modules`
+exists, so syntax follows them: a named export, a namespace
+import, a barrel's `export { Pool as PgPool } from 'pg'`, and an `export
+default new Redis()` all reach the import that names the package, and the key
+matches the checker's exactly.
+
+Two consequences are deliberate:
+
+- The **awaitability gate is skipped** at tier `medium`. It is a type test, and
+  with no package `callReturnsThenable` fails open on every call, so keeping it
+  would admit every property call in the file — the zod/knex builder flood it
+  was written to stop. At `medium` the SOURCE must say the call is
+  asynchronous instead — its result is awaited, chained with `.then`, or
+  returned from an async function — or the method must be a named I/O verb.
+  That is why `axios.create(...)` and `z.string()` are not sites while
+  `pool.query(...)`, `redis.get(...)` and an awaited
+  `client.chat.completions.create(...)` are.
+- The **framework tables key on the package**, not on `<pkg>.<Type>`, so a
+  bare `express`, `node-cron` or `winston` still reaches the server-entry,
+  background-job and emission lanes. A logger landing in the G1 client lane
+  would be a wrong KIND of site, not merely a coarser key.
+
+**Path aliases.** The alias list is the built program's `paths` plus those of
+every `tsconfig.json` under the root, with `extends` followed, so a workspace's
+own aliases are seen. An alias onto source that exists in the repo is followed
+like any local module; one that is not is named in `unmappable_specifiers`.
+
+The abstain now fires only for the residue syntax genuinely cannot cross: a
+tree with no installed `node_modules` whose external imports ALL go through
+tsconfig `paths` aliases with no in-repo source behind them, or through a
+local `export * from '<pkg>'`, whose names only the missing package contents
+list. A wildcard is never guessed: right beside one `export *`, a guess is
+wrong beside two. The stderr message names those specifiers.
+
+The message advises the install that skips install scripts — `npm ci
+--ignore-scripts`, `pnpm install --frozen-lockfile --ignore-scripts`, `yarn
+install --immutable --mode=skip-build` — because tsindex reads `node_modules`
+only to resolve types and never runs a package's code. That install works on a
+repo whose native dependency cannot build on the user's toolchain, where a
+plain `npm ci` exits 1, and it does not ask someone to execute hundreds of
+packages' scripts in order to scan. The plain form is the fallback for a
+package that generates its types at install.
+
 ### Confidence tiers (the dynamic-typing reality)
 
 TypeScript is gradually typed, so resolution is reported per site rather than
@@ -179,6 +269,10 @@ assumed:
 - **`high`** (`client_type_resolved: true`) — the checker resolved a concrete
   named type from an identifiable external package. `pool.query`, `axios.get`,
   `redis.get`, `this.db.query`.
+- **`medium`** (`client_type_resolved: true`) — the checker could not resolve
+  the type, but the SOURCE names it: an import statement names the package and
+  a `new Pool()`, a `db: Pool` annotation or a `private db: Pool` property
+  names the type. See "Resolution without an installed node_modules" below.
 - **`low`** (`client_type_resolved: false`, `client_type: ""`) — the receiver
   is `any`/`unknown`, unresolved, or resolves only to a TypeScript built-in lib
   type (`Array`, `Map`, `Promise`, `string`). The site is **still emitted**
@@ -213,6 +307,20 @@ in neither allowlist and an unresolved-or-builtin receiver, and is never
 emitted. A deliberately small, conservative allowlist that favours a
 resolvable, meaningful set over indexing every property call in the file.
 
+## Memory
+
+V8's default heap limit is about 4 GB on a 64-bit host whatever the machine
+has, and reaching it is an abort (SIGABRT, exit 134 through a shell), not a
+slow run.
+
+`rvl` therefore starts the helper as `node --max-old-space-size=<MB>
+tsindex.js`, with half of physical memory, at most 16384 MB. Set
+`RVL_NODE_MAX_OLD_SPACE_MB` to choose the limit (`0` leaves node's default); a
+`NODE_OPTIONS` that already sets `--max-old-space-size` is respected. When the
+helper does abort, the COVERAGE line names the limit it ran under and the
+variable. Run by hand, the script gets node's default unless you pass the flag
+yourself.
+
 ## callers/callees are empty in v1
 
 This helper reports per-site evidence and in-scope construction, not a
@@ -244,3 +352,13 @@ types keep distinct keys, that an unresolved strong-verb call still emits at
 `testdata/fixture-tests/` holds one file per test-path convention beside
 three production files, for the tests that pin what is skipped, what is
 counted, and what `--include-tests` restores.
+
+The uninstalled-tree tests copy `testdata/fixture/` **without** its
+`node_modules` rather than carrying a second fixture, so the two runs differ in
+exactly one thing — which is the property the whole lane turns on. They pin
+that the same `pg.Pool` / `ioredis.Redis` / `bullmq.Queue` site keys come back,
+at tier `medium` with no version; that the installed run is unchanged at
+`high`; that builder and factory calls do not flood in once the awaitability
+gate is unavailable; that loggers and spans still route to the emission lane;
+and that a tree whose only external imports are path aliases still abstains
+and names them.
