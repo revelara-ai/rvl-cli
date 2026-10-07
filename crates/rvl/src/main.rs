@@ -1,5 +1,6 @@
 use std::io::IsTerminal;
 mod agent;
+mod autosync;
 mod base_ref;
 mod blend;
 mod changed;
@@ -11,9 +12,11 @@ mod doctor;
 mod embedded_helpers;
 mod empty_flag;
 mod force;
+mod help_text;
 mod helper_drift;
 mod hook;
 mod init;
+mod keyset;
 mod out_doc;
 mod render;
 mod report;
@@ -74,12 +77,13 @@ enum Cmd {
     /// Exit codes: 0 = clean, 3 = BLOCKING findings remain (the gate fires),
     /// 1 = the scan could not complete, 2 = usage error.
     ///
-    /// SUBMISSION MODE (rvl-cli parity): when `--scan-dir`,
-    /// `--file`, `--stdin`, or `--service` is present, this command instead
-    /// submits risk findings to the Revelara risk register — same flags and
-    /// wire contract as `rvl scan --service <name> --scan-dir <dir>`, so
-    /// plugin skill content works against this binary verbatim. The
-    /// deterministic scan above is untouched when none of those flags appear.
+    /// SUBMISSION MODE: when `--scan-dir`, `--file`, `--stdin`, or
+    /// `--service` is present, this command instead submits risk findings to
+    /// the Revelara risk register, as in `rvl scan --service <name>
+    /// --scan-dir <dir>`. The deterministic scan above is untouched when none
+    /// of those flags appear.
+    // Submission mode is rvl-cli parity: same flags and wire
+    // contract, so plugin skill content works against this binary verbatim.
     Scan {
         /// Repo/dir to scan (default: current directory). Ignored when
         /// `--retrieved` is given.
@@ -92,6 +96,12 @@ enum Cmd {
         /// Loudly announced; never silent.
         #[arg(long)]
         specs_file: Option<PathBuf>,
+        /// Pin the spec cache content_version (one, or a comma-separated
+        /// list with one per tier) so a CI gate is reproducible across time.
+        /// The scan refuses to run on anything else, and a pinned scan never
+        /// starts a background cache check. Also RVL_SPEC_VERSION.
+        #[arg(long)]
+        spec_version: Option<String>,
         /// DEV ONLY: override the signed cache's judgments with a JSON array.
         /// The ratified corpus ships inside the cache, so no flag is needed;
         /// this is loudly announced when used. Unjudged classes still surface,
@@ -130,9 +140,11 @@ enum Cmd {
         /// re-parsed files alone.
         #[arg(long)]
         include_tests: bool,
+        // Delta gating is an earlier change; the changed set being git's rather
+        // than the packet index's is an earlier change.
         /// Report and gate ONLY on findings in the files this change touched.
-        /// The changed set comes from GIT, never from the
-        /// packet index: staged paths under `--hook pre-commit`,
+        /// The changed set comes from GIT, never from the packet index:
+        /// staged paths under `--hook pre-commit`,
         /// the pushed range under `--hook pre-push`, otherwise the working
         /// tree against HEAD. Outside a git work tree the scan REFUSES rather
         /// than widening to the whole repository. Requires `--incremental`,
@@ -146,8 +158,8 @@ enum Cmd {
         #[arg(long)]
         changed_only: bool,
         /// Base ref for `--changed-only`: the gate scopes to `<ref>...HEAD`,
-        /// the committed work on this branch since it diverged (an earlier change,
-        /// rvl-cli parity). THE FLAG IS THE TOP OF A CHAIN — `--base`,
+        /// the committed work on this branch since it diverged. THE FLAG IS
+        /// THE TOP OF A CHAIN — `--base`,
         /// `RVL_BASE_REF`, `GITHUB_BASE_REF`,
         /// `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, then `.revelara.yaml`
         /// `scanner.base_ref` — so CI needs no flag at all: a GitHub PR event
@@ -159,19 +171,20 @@ enum Cmd {
         /// that is set but not present in the clone (a shallow checkout) is a
         /// REFUSAL, never a fallback.
         ///
-        /// `--base=` means "not given" and falls through to the next link,
-        /// exactly as rvl-cli's `!= ""` guard does (scan.go:473/500).
+        /// `--base=` means "not given" and falls through to the next link.
+        // an earlier change, rvl-cli parity: the empty-value fall-through is
+        // rvl-cli's `!= ""` guard (scan.go:473/500).
         #[arg(long)]
         base: Option<String>,
         /// COMPATIBILITY ALIAS for rvl-cli's `rvl scan --agent`: prints a
         /// one-line deprecation notice and runs the deterministic scan.
-        /// Consented hook adjudication is configured separately
-        /// (`--hook`); this flag never invokes a model.
+        /// Consented hook adjudication is configured separately (`--hook`);
+        /// this flag never invokes a model.
         #[arg(long)]
         agent: bool,
-        /// Blend the deterministic scan with your own coding agent:
-        /// the undecided runtime call sites, and only those,
-        /// go to the agent (claude/copilot on PATH, `agent:` in
+        // an earlier change.
+        /// Blend the deterministic scan with your own coding agent: the
+        /// undecided runtime call sites, and only those, go to the agent (claude/copilot on PATH, `agent:` in
         /// ~/.revelara/config.yaml, or RVL_AGENT_CMD) and its verdicts merge
         /// into a BLEND section. Advisory unless `.revelara.yaml` sets
         /// `scanner.agent_verdicts: gate`. An agent that is vetoed
@@ -186,6 +199,7 @@ enum Cmd {
         /// the same question `--hook pre-commit` asks. Accepted because v1's
         /// `hook install` wrote it into `.git/hooks/pre-commit`, where no
         /// human can update it before the next `git commit`.
+        // an earlier change.
         #[arg(long)]
         staged: bool,
         /// rvl-cli v1 COMPATIBILITY ALIAS for `--incremental --changed-only
@@ -206,7 +220,8 @@ enum Cmd {
         /// deterministic scan is unchanged either way; advisory agent verdicts
         /// cannot affect the exit code, and gate-mode verdicts
         /// (`scanner.agent_verdicts: gate`) block exactly like any other
-        /// BLOCKING row — see EXIT_BLOCKED.
+        /// BLOCKING row (exit 3).
+        // The hook lane is an earlier change; exit 3 is EXIT_BLOCKED.
         #[arg(long)]
         hook: Option<String>,
         /// Submission mode: service name the findings belong to (selects
@@ -364,7 +379,12 @@ enum Cmd {
     },
     /// Refresh the spec cache from the Revelara API (async-safe, never
     /// blocks a scan; RVL_OFFLINE=1 disables all fetches).
-    Sync,
+    Sync {
+        // Hidden: a scan starts it, a person runs plain `sync`.
+        /// The check a scan hands off: silent, always exit 0.
+        #[arg(long, hide = true)]
+        background: bool,
+    },
     /// Spec-cache maintenance.
     Cache {
         #[command(subcommand)]
@@ -393,7 +413,8 @@ enum Cmd {
     },
     /// Initialize Revelara for this repository: write .revelara.yaml with
     /// the project name and detected components, install the plugin skills,
-    /// and check credentials (rvl-cli `rvl init` parity).
+    /// and check credentials.
+    // rvl-cli `rvl init` parity.
     Init {
         /// Set project name (default: from git remote or directory name)
         #[arg(long)]
@@ -478,10 +499,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: rvl_data::control::ControlCmd,
     },
-    /// Compliance framework views. `compliance report` is rvl-cli's `rvl
-    /// report` readiness scorecard, renamed because this binary already
-    /// spells `report` for the scan privacy-payload preview
-    /// (item 2). Readiness/supporting framing only, never
+    // `compliance report` is rvl-cli's `rvl report` readiness scorecard,
+    // renamed because this binary already spells `report` for the scan
+    // privacy-payload preview (item 2).
+    /// Compliance framework views. `compliance report` prints the readiness
+    /// scorecard for a framework. Readiness/supporting framing only, never
     /// certification.
     Compliance {
         #[command(subcommand)]
@@ -517,12 +539,14 @@ enum Cmd {
         #[command(subcommand)]
         cmd: rvl_data::config::ConfigCmd,
     },
+    // `stpa submit` is the `stpa-review` skill's only ingestion path, since
+    // `scan --cs-file` carries the control structure alone.
+    // `stpa list-ucas` is an earlier change.
     /// STPA-inspired safety analysis. `stpa submit --file` ingests the
     /// losses, UCAs, loss scenarios and control-structure model produced by
-    /// the `stpa-review` skill — that skill's only ingestion path, since
-    /// `scan --cs-file` carries the control structure alone.
-    /// `stpa list-ucas` reads the UCA store back, including the design-review
-    /// UCAs that never become risks and so never show up in `risk list`.
+    /// the `stpa-review` skill. `stpa list-ucas` reads the UCA store back,
+    /// including the design-review UCAs that never become risks and so never
+    /// show up in `risk list`.
     ///
     /// Revelara's analysis is STPA-inspired (adapted from Systems-Theoretic
     /// Process Analysis, Leveson & Thomas, MIT). Findings are candidates for
@@ -532,9 +556,10 @@ enum Cmd {
         #[command(subcommand)]
         cmd: rvl_data::stpa::StpaCmd,
     },
-    /// Print the version. rvl-cli spells this as a SUBCOMMAND (`rvl version`)
-    /// and has no `--version` flag; this binary accepts both, so a script
-    /// written against either spelling keeps working (item 3).
+    // rvl-cli spells this as a SUBCOMMAND (`rvl version`) and has no
+    // `--version` flag; this binary accepts both, so a script written against
+    // either spelling keeps working (item 3).
+    /// Print the version. Same output as `rvl --version`.
     Version,
     /// Generate shell completion scripts (bash, zsh, fish).
     /// Bash/zsh: eval "$(rvl completion bash)" in your rc file.
@@ -630,6 +655,7 @@ enum PluginCmd {
         /// rvl-cli COMPATIBILITY ALIAS: this binary spells "every harness"
         /// as OMITTING the harness name, so `--all` is exactly the default
         /// and is accepted rather than rejected.
+        // an earlier change.
         #[arg(long)]
         all: bool,
         /// Skip writing the managed AGENTS.md/CLAUDE.md blocks into the
@@ -647,6 +673,7 @@ enum PluginCmd {
         no_register: bool,
         /// rvl-cli COMPATIBILITY ALIAS for the default "every installed
         /// harness" sweep.
+        // an earlier change.
         #[arg(long)]
         all: bool,
         /// Skip writing the managed AGENTS.md/CLAUDE.md blocks into the
@@ -949,23 +976,51 @@ fn structure_to_findings(findings: &[rvl_structure::StructureFinding]) -> Vec<re
         .collect()
 }
 
-/// The ladder findings for this scan's repo-structure lane. Live scans
-/// inventory the tree directly; a `--retrieved` scan has no tree, so the
-/// facts come from the `repo_structure` record riding the prebuilt stream
-/// (absent record = no facts = no findings, honestly).
-fn resolve_structure_findings(
-    retrieved: Option<&Path>,
-    stream: &str,
-    path: &Path,
-) -> Vec<render::Finding> {
+/// What the repo-structure lane produced for one scan: the ladder rows
+/// (violations only) and the `--out` eval rows (every control's verdict).
+#[derive(Default)]
+struct StructureLane {
+    ladder: Vec<render::Finding>,
+    rows: Vec<out_doc::OutSite>,
+}
+
+/// Run this scan's repo-structure lane. Live scans inventory the tree
+/// directly; a `--retrieved` scan has no tree, so the facts come from the
+/// `repo_structure` record riding the prebuilt stream (absent record = no
+/// facts = no findings and no rows, honestly).
+fn resolve_structure_lane(retrieved: Option<&Path>, stream: &str, path: &Path) -> StructureLane {
     let facts = if retrieved.is_some() {
         rvl_structure::parse_record(stream)
     } else {
         Some(rvl_structure::retrieve(path, &snapshot_name(path)))
     };
-    facts
-        .map(|f| structure_to_findings(&rvl_structure::evaluate(&f)))
-        .unwrap_or_default()
+    let Some(facts) = facts else {
+        return StructureLane::default();
+    };
+    let verdicts = rvl_structure::evaluate(&facts);
+    StructureLane {
+        ladder: structure_to_findings(&verdicts),
+        rows: verdicts
+            .iter()
+            .map(|f| out_doc::OutSite {
+                site_id: out_doc::STRUCTURE_SITE_ID.to_string(),
+                snapshot_id: facts.snapshot_id.clone(),
+                verdict: f.verdict.as_str().to_string(),
+                reason: f.reason.clone(),
+                class: format!("repo_structure.{}", f.control),
+            })
+            .collect(),
+    }
+}
+
+/// The ladder findings alone, for `explain`/`suppress`, which resolve an id
+/// against a fresh scan and never write an `--out` document.
+fn resolve_structure_findings(
+    retrieved: Option<&Path>,
+    stream: &str,
+    path: &Path,
+) -> Vec<render::Finding> {
+    resolve_structure_lane(retrieved, stream, path).ladder
 }
 
 // --- G2 server-entry lane ---
@@ -1384,6 +1439,90 @@ fn language_is_incidental(root: &Path, lang: Lang) -> bool {
     }
     // No production source found: marker-only, or all non-production.
     true
+}
+
+/// The language a file is EVIDENCE for: a source file its helper reads, a
+/// C/C++ header, or a project file (the markers `detect_languages` knows).
+fn lang_evidenced_by(path: &Path) -> Option<Lang> {
+    if let Some(lang) = lang_of_path(path) {
+        return Some(lang);
+    }
+    if is_c_header(path) {
+        return Some(Lang::CCpp);
+    }
+    match path.file_name().and_then(|n| n.to_str())? {
+        "go.mod" => Some(Lang::Go),
+        "pyproject.toml" => Some(Lang::Python),
+        "Cargo.toml" => Some(Lang::Rust),
+        "tsconfig.json" | "package.json" => Some(Lang::TypeScript),
+        "pom.xml" | "build.gradle" | "build.gradle.kts" => Some(Lang::Java),
+        "compile_commands.json" => Some(Lang::CCpp),
+        name if name.ends_with(".csproj") || name.ends_with(".sln") => Some(Lang::CSharp),
+        _ => None,
+    }
+}
+
+/// The detected languages that are present ONLY as test material, each with
+/// the number of files seen, so the scan can skip them and say so.
+///
+/// A language is REALLY present when one file that is evidence for it, a
+/// source file or a project file, sits outside test-support paths
+/// (`rvl_core::scope_of`: tests, testdata, fixtures, examples, docs). One file
+/// is enough, and there is no file-count threshold: a count only moves the
+/// cliff. A manifest inside a fixture directory is part of the fixture.
+///
+/// Stricter than [`language_is_incidental`], which also calls dev-only code
+/// (`scripts/`, `cmd/`) incidental. That check decides whether a MISSING
+/// helper may fail the scan. This one decides whether to read the language at
+/// all, so code a developer runs keeps the language present.
+///
+/// Returns nothing when NO detected language is really present: the test
+/// material is then the whole repo, and to skip it would scan nothing.
+fn test_material_only_languages(root: &Path, langs: &[Lang]) -> Vec<(Lang, usize)> {
+    // Per detected language: (really present, files seen in test material).
+    let mut seen: Vec<(bool, usize)> = vec![(false, 0); langs.len()];
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if seen.iter().all(|(present, _)| *present) {
+            return Vec::new();
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            let path = entry.path();
+            if ft.is_dir() {
+                let name = entry.file_name();
+                if !SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
+                    stack.push(path);
+                }
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Some(i) = lang_evidenced_by(&path).and_then(|l| langs.iter().position(|x| *x == l))
+            else {
+                continue;
+            };
+            if rvl_core::scope_of(&repo_relative(root, &path)) == rvl_core::ScopeClass::TestSupport
+            {
+                seen[i].1 += 1;
+            } else {
+                seen[i].0 = true;
+            }
+        }
+    }
+    if !seen.iter().any(|(present, _)| *present) {
+        return Vec::new();
+    }
+    langs
+        .iter()
+        .zip(seen)
+        .filter(|(_, (present, files))| !present && *files > 0)
+        .map(|(l, (_, files))| (*l, files))
+        .collect()
 }
 
 /// Classify a resolved helper path into how it must be invoked. Go, Rust, and
@@ -2284,6 +2423,56 @@ fn helper_degrade_reason(
     }
 }
 
+/// Did the helper parse some of its units only PARTLY? Read off the
+/// `retrieval_stats` record(s) on one language's stream: `tus_incomplete`
+/// counts units whose parse raised errors, which clang recovers from by
+/// dropping the construct, calls and all. Such a unit's zero
+/// is not a complete zero, and the roll-call must not print it like one.
+///
+/// Returns the one-line explanation, or None for a clean parse or for a
+/// helper that does not report the field. A batched run carries one record
+/// per batch, so the counts SUM.
+fn incomplete_parse_note(stream: &str) -> Option<String> {
+    let (mut incomplete, mut parsed, mut headers, mut undeclared) = (0u64, 0u64, 0u64, 0u64);
+    for line in stream.lines().filter(|l| l.contains("\"retrieval_stats\"")) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("kind").and_then(|k| k.as_str()) != Some("retrieval_stats") {
+            continue;
+        }
+        let n = |k: &str| v.get(k).and_then(|n| n.as_u64()).unwrap_or(0);
+        incomplete += n("tus_incomplete");
+        parsed += n("tus_parsed");
+        headers += n("includes_missing");
+        undeclared += n("decls_unresolved");
+    }
+    if incomplete == 0 {
+        return None;
+    }
+    let plural = |n: u64, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+    let mut causes = Vec::new();
+    if headers > 0 {
+        causes.push(plural(headers, "header not found", "headers not found"));
+    }
+    if undeclared > 0 {
+        causes.push(plural(
+            undeclared,
+            "undeclared identifier",
+            "undeclared identifiers",
+        ));
+    }
+    let causes = if causes.is_empty() {
+        String::new()
+    } else {
+        format!(" ({})", causes.join(", "))
+    };
+    Some(format!(
+        "{incomplete} of {} had parse errors{causes}; calls clang could not build are not counted",
+        plural(parsed, "translation unit", "translation units")
+    ))
+}
+
 /// Derive the snapshot tag for a scan target: the canonical base name of
 /// `path`, falling back to "repo" when that is unavailable (e.g. `.` at `/`).
 fn snapshot_name(path: &Path) -> String {
@@ -2373,9 +2562,9 @@ fn repo_relative(root: &Path, file: &Path) -> String {
 
 /// The language whose helper retrieves a given source file, by extension. A
 /// TypeScript declaration file (`*.d.ts`) is types-only and maps to no helper.
-/// C/C++ HEADERS map to no helper: which TUs a changed header invalidates
-/// needs the include graph, so header edits ride the full-rescan path rather
-/// than guessing an incremental subset (follow-up under).
+/// C/C++ HEADERS map to no helper: a header is never retrieved on its own.
+/// A changed header instead invalidates the TUs that include it, through the
+/// include graph cindex reports and the packet index stores.
 fn lang_of_path(path: &Path) -> Option<Lang> {
     match path.extension().and_then(|e| e.to_str()) {
         Some("go") => Some(Lang::Go),
@@ -2388,6 +2577,114 @@ fn lang_of_path(path: &Path) -> Option<Lang> {
         Some("c" | "cc" | "cpp" | "cxx") => Some(Lang::CCpp),
         _ => None,
     }
+}
+
+/// Is this a C/C++ header? No helper retrieves one directly (see
+/// [`lang_of_path`]); it reaches the scan through the TUs that include it.
+fn is_c_header(path: &Path) -> bool {
+    matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("h" | "hh" | "hpp" | "hxx")
+    )
+}
+
+/// The candidate list for a reindex, with every TU the index knows to
+/// include a listed C/C++ header appended. A caller that names changed files
+/// (`index reindex --files`, the background warm behind a commit) names the
+/// header, and no scan reads a header's own entry; the packets that a header
+/// edit changes live in its TUs' shards.
+///
+/// A header no indexed TU includes brings in nothing. That is not a gap: a
+/// TU with no entry is not reused by the next warm scan either.
+fn with_header_dependents(
+    index: &rvl_index::PacketIndex,
+    mut candidates: Vec<PathBuf>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let mut listed: std::collections::HashSet<PathBuf> =
+        candidates.iter().map(|c| canon(c)).collect();
+    for i in 0..candidates.len() {
+        if !is_c_header(&candidates[i]) {
+            continue;
+        }
+        for tu in index.dependents(&candidates[i])? {
+            if listed.insert(canon(&tu)) {
+                candidates.push(tu);
+            }
+        }
+    }
+    Ok(candidates)
+}
+
+/// The packets one file's index entry holds: the sites located in the file
+/// and, for a C/C++ TU, the sites located in the headers it includes (an
+/// inline function's call sits at the header's path, and a header has no
+/// entry of its own to carry it). Several TUs that share a header each hold
+/// its sites; `merge_on_site_key` reports each once.
+fn shard_of(
+    rel: &str,
+    sites: &[rvl_core::Site],
+    includes: Option<&std::collections::HashSet<&str>>,
+) -> Vec<rvl_core::Site> {
+    sites
+        .iter()
+        .filter(|s| {
+            s.file_path == rel || includes.is_some_and(|i| i.contains(s.file_path.as_str()))
+        })
+        .cloned()
+        .collect()
+}
+
+/// The include graph a stream carried, as TU -> the headers it includes.
+fn includes_by_tu(
+    cfg: &rvl_core::RepoConfig,
+) -> std::collections::HashMap<&str, std::collections::HashSet<&str>> {
+    cfg.tu_includes
+        .iter()
+        .map(|t| {
+            (
+                t.file.as_str(),
+                t.includes.iter().map(String::as_str).collect(),
+            )
+        })
+        .collect()
+}
+
+/// Split the resolved and no-spec counts by language. The language
+/// is the one whose retriever reads the site's file, the same mapping the
+/// roll-call's site counts come from; spec identity carries no language, and
+/// the file does not need one guessed from a `client_type` namespace.
+/// `findings` and `sites` are index-aligned, as `out_doc::build` relies on.
+fn lang_coverage(
+    findings: &[rvl_propagate::Finding],
+    sites: &[rvl_core::Site],
+) -> Vec<render::LangCoverage> {
+    let mut out: Vec<render::LangCoverage> = Vec::new();
+    for (f, s) in findings.iter().zip(sites.iter()) {
+        let lang = match lang_of_path(Path::new(&s.file_path)) {
+            Some(l) => l.to_string(),
+            None => "other".to_string(),
+        };
+        let i = match out.iter().position(|l| l.lang == lang) {
+            Some(i) => i,
+            None => {
+                out.push(render::LangCoverage {
+                    lang,
+                    resolved: 0,
+                    total: 0,
+                    no_spec: 0,
+                });
+                out.len() - 1
+            }
+        };
+        out[i].total += 1;
+        if f.verdict.is_resolved() {
+            out[i].resolved += 1;
+        } else if f.reason.starts_with("no spec") {
+            out[i].no_spec += 1;
+        }
+    }
+    out
 }
 
 /// Normalize a repo-relative path for delta comparison: strip a leading `./`
@@ -2530,6 +2827,10 @@ struct RetrievedStream {
     status: Vec<render::LangStatus>,
     /// Which helper file ran per language and how it was found.
     retrievers: Vec<render::RetrieverInfo>,
+    /// The retrieval denominator each helper reported, read
+    /// off its repo-scoped record. Empty for a helper that does not measure
+    /// one.
+    retrieval: Vec<rvl_core::RetrievalCensus>,
 }
 
 /// Resolve the packet-stream TEXT feeding the pipeline. With `--retrieved`,
@@ -2574,9 +2875,24 @@ fn resolve_packet_stream(
             // roll-call stays empty rather than inventing one.
             status: Vec::new(),
             retrievers: Vec::new(),
+            // A captured stream carries its census on the same record.
+            retrieval: cfg.retrieval,
         });
     }
-    let langs = detect_languages(path);
+    let mut langs = detect_languages(path);
+    // A LANGUAGE FOUND ONLY IN TEST MATERIAL IS NOT READ. One
+    // fixture under testdata/ used to spawn a whole retriever, or a lookup
+    // for a helper nobody installed, and print a degradation line on every
+    // scan. Such a language is taken out here, before any helper resolves,
+    // and named in the roll-call as skipped: a language silently not scanned
+    // is the failure an earlier change exists to prevent. `--include-tests` asks
+    // for test material, so it turns the skip off.
+    let skipped = if include_tests {
+        Vec::new()
+    } else {
+        test_material_only_languages(path, &langs)
+    };
+    langs.retain(|l| !skipped.iter().any(|(s, _)| s == l));
     // NO DETECTED LANGUAGE IS NOT AN ERROR. A repository of pure
     // infrastructure -- terraform, workflows, manifests and nothing else --
     // has no source for any retriever to read, so NO helper is needed and
@@ -2594,6 +2910,7 @@ fn resolve_packet_stream(
             dependencies_uninstalled: Vec::new(),
             total_failure: None,
             retrievers: Vec::new(),
+            retrieval: Vec::new(),
             status: detect_unsupported(path)
                 .into_iter()
                 .map(|(name, count)| render::LangStatus {
@@ -2660,6 +2977,7 @@ fn resolve_packet_stream(
     let mut degraded: Vec<LangDegradation> = Vec::new();
     let mut status: Vec<render::LangStatus> = Vec::new();
     let mut retrievers: Vec<render::RetrieverInfo> = Vec::new();
+    let mut retrieval: Vec<rvl_core::RetrievalCensus> = Vec::new();
     for lang in langs {
         // A helper that cannot be FOUND is a degradation of that language too,
         // not a fatal error: an unrelated language's toolchain being absent is
@@ -2708,6 +3026,7 @@ fn resolve_packet_stream(
                 // reason.
                 dependencies_uninstalled
                     .extend(dependencies_uninstalled_of(&lang.to_string(), &cfg));
+                retrieval.extend(cfg.retrieval.clone());
                 let skipped = cfg.test_files_skipped;
                 if skipped > 0 {
                     test_files_skipped.push(render::TestFilesSkipped {
@@ -2719,10 +3038,19 @@ fn resolve_packet_stream(
                 // and found nothing. Counting site packets rather than lines
                 // keeps repo_config/retrieval_stats records out of the number.
                 let sites = out.matches("\"site_key\"").count();
-                status.push(render::LangStatus {
-                    lang: lang.to_string(),
-                    state: render::LangState::Scanned,
-                    detail: sites.to_string(),
+                // ...unless the helper says part of what it parsed was lost
+                // to parse errors: then the count is a floor, not an answer.
+                status.push(match incomplete_parse_note(&out) {
+                    None => render::LangStatus {
+                        lang: lang.to_string(),
+                        state: render::LangState::Scanned,
+                        detail: sites.to_string(),
+                    },
+                    Some(note) => render::LangStatus {
+                        lang: lang.to_string(),
+                        state: render::LangState::Partial,
+                        detail: format!("{sites} sites, INCOMPLETE: {note}"),
+                    },
                 });
                 if !combined.is_empty() && !combined.ends_with('\n') {
                     combined.push('\n');
@@ -2743,6 +3071,13 @@ fn resolve_packet_stream(
             }
         }
     }
+    for (lang, files) in skipped {
+        status.push(render::LangStatus {
+            lang: lang.to_string(),
+            state: render::LangState::Skipped,
+            detail: format!("{files} file{}", if files == 1 { "" } else { "s" }),
+        });
+    }
     for (name, count) in detect_unsupported(path) {
         status.push(render::LangStatus {
             lang: name,
@@ -2760,6 +3095,7 @@ fn resolve_packet_stream(
         status,
         degraded,
         retrievers,
+        retrieval,
     })
 }
 
@@ -2984,6 +3320,9 @@ fn findings_from_sites(
                     );
                 }
             }
+            // Before the no-tier bail, so a CI pin over an empty cache says
+            // what it wanted rather than only that nothing loaded.
+            autosync::cache_header(&tiers, store.root(), repo_root)?;
             let judgments = tiers.judgments();
             let commercial_loaded = tiers.commercial.is_some();
             match tiers.spec_texts()? {
@@ -3042,6 +3381,13 @@ fn findings_from_sites(
     let (server_sites, sites): (Vec<rvl_core::Site>, Vec<rvl_core::Site>) = sites
         .into_iter()
         .partition(|s| s.site_kind == rvl_core::SITE_KIND_SERVER_ENTRY);
+    // Misuse-shape aggregates (an overbroad catch, a discarded error, a
+    // blocking call in an async function, an async call never awaited) ride
+    // the same stream and are not client-call surfaces. They leave the G1
+    // site list here, for the same reasons as the emission points below, and
+    // the misuse lane consumes them.
+    let (misuse_sites, sites): (Vec<rvl_core::Site>, Vec<rvl_core::Site>) =
+        sites.into_iter().partition(|s| s.is_misuse_shape());
     // G4: emission-point aggregates ride the same stream but are
     // NOT client-call surfaces. Partition them out before propagation so they
     // never enter G1 coverage totals, `--out` eval rows, or triage classes;
@@ -3049,6 +3395,12 @@ fn findings_from_sites(
     // guards on site_kind — defense in depth for other stream consumers.)
     let (emission_sites, sites): (Vec<rvl_core::Site>, Vec<rvl_core::Site>) =
         sites.into_iter().partition(|s| s.is_emission_point());
+    // Unsized-construction packets (a pool, queue, cache or whole-body read)
+    // ride the same stream and are not client-call surfaces either. Same
+    // partition, same reason; the construction-bounds lane consumes them
+    // below.
+    let (unsized_sites, sites): (Vec<rvl_core::Site>, Vec<rvl_core::Site>) =
+        sites.into_iter().partition(|s| s.is_unsized_construction());
     let mut cache = rvl_spec::SpecCache::load(&specs_text)?;
     // Commercial tier layered over the OSS baseline: the
     // existing merge policy applies — higher confidence wins, judgment lanes
@@ -3085,6 +3437,7 @@ fn findings_from_sites(
                 config_keys: vec![],
                 server: vec![],
                 emissions: vec![],
+                construction_bounds: vec![],
                 configs: declared
                     .into_iter()
                     .map(|d| rvl_spec::ConfigSpec {
@@ -3100,6 +3453,8 @@ fn findings_from_sites(
                         family: None,
                     })
                     .collect(),
+                decorators: vec![],
+                misuse_shapes: vec![],
             };
             cache.merge(rvl_spec::SpecCache::from_file(overlay));
         }
@@ -3135,6 +3490,10 @@ fn findings_from_sites(
         .map(|(f, s)| (s.site_key(), f.verdict, f.reason.clone()))
         .collect();
     let mut items = rvl_triage::triage(&sites, &verdict_rows, &judgments);
+    // Misuse lane: error-handling and async shapes, one advisory item per
+    // class and control, keyed `misuse.<class>`. With no misuse spec in the
+    // cache the lane judges nothing.
+    items.extend(misuse_items(&misuse_sites, cache.misuse_specs()));
     // Emission lane (G4): judge the emission inventory against RC-027/RC-046/
     // RC-061 with the cache's emission specs. Only violations surface, as
     // triage items keyed `emission.RC-XXX` — the same waiver/suppress surface
@@ -3146,6 +3505,14 @@ fn findings_from_sites(
         &emission_sites,
         cache.emission_specs(),
     ));
+    // Construction-bounds lane: a pool, queue, cache or whole-body read
+    // built with no bound in scope. Violations only, advisory, keyed
+    // `unsized.<class>`. With no construction-bound spec in the cache the
+    // lane judges nothing.
+    items.extend(unsized_items(
+        &unsized_sites,
+        cache.construction_bound_specs(),
+    ));
     Ok((
         findings,
         items,
@@ -3154,6 +3521,62 @@ fn findings_from_sites(
         server_findings,
         empty_api_corpus,
     ))
+}
+
+/// Map misuse-lane violations into triage items. The class key is (`misuse`,
+/// class), so the ladder renders `misuse.discarded_error — <why>` and a
+/// waiver or `rvl suppress` matches on `misuse.discarded_error`. The control
+/// and the severity come from the spec that judged the shape. `site_count` is
+/// every occurrence, not the capped evidence, so the exposure tier is true.
+fn misuse_items(
+    misuse_sites: &[rvl_core::Site],
+    specs: &[rvl_spec::MisuseSpec],
+) -> Vec<rvl_triage::TriagedItem> {
+    rvl_misuse::evaluate(misuse_sites, specs)
+        .into_iter()
+        .map(|f| rvl_triage::TriagedItem {
+            class: rvl_triage::ClassKey {
+                client_type: "misuse".into(),
+                method: f.class,
+                reason: f.reason,
+                scope: "runtime".into(),
+            },
+            disposition: "surface".into(),
+            severity: f.severity.to_string(),
+            fix: f.fix,
+            control: f.control,
+            site_count: f.occurrences,
+            example_sites: f.evidence.into_iter().take(3).collect(),
+        })
+        .collect()
+}
+
+/// Map construction-bounds violations into triage items. The class key is
+/// (`unsized`, class), so the ladder renders `unsized.pool — <why>` and a
+/// waiver or `rvl suppress` matches on `unsized.pool`. The control comes from
+/// the spec that judged the construction.
+fn unsized_items(
+    unsized_sites: &[rvl_core::Site],
+    specs: &[rvl_spec::ConstructionBoundSpec],
+) -> Vec<rvl_triage::TriagedItem> {
+    rvl_bounds::evaluate(unsized_sites, specs)
+        .into_iter()
+        .filter(|f| f.verdict == rvl_core::Verdict::Violates)
+        .map(|f| rvl_triage::TriagedItem {
+            class: rvl_triage::ClassKey {
+                client_type: "unsized".into(),
+                method: f.class,
+                reason: f.reason,
+                scope: "runtime".into(),
+            },
+            disposition: "surface".into(),
+            severity: f.severity.to_string(),
+            fix: f.fix,
+            site_count: f.evidence.len().max(1),
+            example_sites: f.evidence.into_iter().take(3).collect(),
+            control: f.control,
+        })
+        .collect()
 }
 
 /// Map emission-lane violations into triage items. The class key is
@@ -3328,20 +3751,51 @@ fn run_scan(
     if retrieved.is_none() && !citems.is_empty() && detect_languages(path).is_empty() {
         // Content-only repo: no packet stream exists, so the structure lane
         // inventories the live tree directly (same as the incremental path).
-        // The config lane is skipped on this early path (no spec cache gets
-        // resolved before the return) -- follow-up tracked on the work.
-        let structure = resolve_structure_findings(None, "", path);
+        let structure = resolve_structure_lane(None, "", path);
+        // The G6 config lane runs here too: a pure
+        // terraform/.env tree is the repo it was built for. It needs the spec
+        // cache, so resolve it through the same loader the full path uses,
+        // over an empty stream. Only the cache is kept: the server-entry and
+        // emission lanes judge code, and this repo has none.
+        //
+        // No loadable cache must not cost the content lane its verdict: a
+        // fresh install still has to catch a committed token. So that case
+        // degrades to the content and structure lanes alone and names the
+        // lane that did not run. An explicit `--specs-file` that fails to
+        // load stays an error; the user asked for those specs.
+        let specs = match resolve_findings(
+            store,
+            keyset,
+            "",
+            specs_file,
+            judgments,
+            tiers,
+            Some(path),
+            true,
+        ) {
+            Ok((_, _, _, specs, _, _)) => Some(specs),
+            Err(e) if specs_file.is_none() => {
+                eprintln!(
+                    "warning: the config lane did not run ({e:#}); \
+                     only the content and structure lanes are reported"
+                );
+                None
+            }
+            Err(e) => return Err(e),
+        };
+        let lane = specs
+            .as_ref()
+            .map(|s| config_lane::run(path, s, &snapshot_name(path)));
         return render_scan_output(
             state_path,
             path,
             &[],
             &citems,
             &[],
-            // No spec cache is resolved on this path, so every class renders
-            // the unknown-default wording -- which is the honest one.
-            None,
-            &structure,
-            None,
+            specs.as_ref(),
+            &structure.ladder,
+            &structure.rows,
+            lane.as_ref(),
             None,
             // No language, so no call site the blend could be asked about.
             None,
@@ -3357,6 +3811,9 @@ fn run_scan(
             false,
             Vec::new(),
             Vec::new(),
+            Vec::new(),
+            // The full path takes no `--hook`.
+            render::GatedOperation::Commit,
         );
     }
     let stream = resolve_packet_stream(retrieved, path, strict, include_tests)?;
@@ -3373,7 +3830,10 @@ fn run_scan(
     items.extend(citems);
     // Structure + server-entry lanes join the ladder at the same seam: both
     // are control-mapped advisory findings outside the per-class triage.
-    let mut structure = resolve_structure_findings(retrieved, &stream.text, path);
+    let StructureLane {
+        ladder: mut structure,
+        rows: structure_rows,
+    } = resolve_structure_lane(retrieved, &stream.text, path);
     structure.extend(server_to_findings(&server));
     // The G6 config lane: same repo, same specs, per-format retrievers.
     let lane = config_lane::run(path, &specs, &snapshot_name(path));
@@ -3386,6 +3846,7 @@ fn run_scan(
         &sites,
         Some(&specs),
         &structure,
+        &structure_rows,
         Some(&lane),
         None,
         blended.as_ref(),
@@ -3402,7 +3863,9 @@ fn run_scan(
         stream.generated_skipped,
         empty_api_corpus,
         stream.test_files_skipped.clone(),
+        stream.retrieval.clone(),
         stream.dependencies_uninstalled.clone(),
+        render::GatedOperation::Commit,
     )
 }
 
@@ -3500,9 +3963,13 @@ fn render_scan_output(
     // The specs the propagation ran against. Carried this far because the
     // ladder's sentence for an unbounded call depends on what the LIBRARY does
     // with no explicit bound, and only the spec knows that.
-    // `None` on the content-only path, where no spec cache is resolved at all.
+    // `None` only on the content-only path when no spec cache is loadable.
     specs: Option<&rvl_spec::SpecCache>,
     structure: &[render::Finding],
+    // The structure lane's eval rows for `--out`, every control's verdict.
+    // Empty when the lane did not run. `structure` above
+    // also carries the server-entry rows, so the two are not the same list.
+    structure_rows: &[out_doc::OutSite],
     config: Option<&config_lane::LaneOutput>,
     hook_agent: Option<&agent::HookOutput>,
     // `scan --blend`; None when not requested.
@@ -3528,8 +3995,13 @@ fn render_scan_output(
     empty_api_corpus: bool,
     // Test files the retrievers declined to read, per language.
     test_files_skipped: Vec<render::TestFilesSkipped>,
+    // The retrieval denominator per language.
+    retrieval: Vec<rvl_core::RetrievalCensus>,
     // Workspaces scanned without their installed dependencies, per language.
     dependencies_uninstalled: Vec<render::DependenciesUninstalled>,
+    // What a blocking verdict stops, so the verdict and the bypass hint say
+    // "push" under the pre-push hook.
+    operation: render::GatedOperation,
 ) -> anyhow::Result<ExitCode> {
     // Resolved = the scanner reached a conclusion (bounded/unbounded blocking,
     // or non-blocking). The rest abstain; bucket them by the lever that closes
@@ -3537,6 +4009,7 @@ fn render_scan_output(
     // per-site judge. Reason strings are the propagation layer's output contract.
     let resolved = findings.iter().filter(|f| f.verdict.is_resolved()).count();
     let mut coverage = render::Coverage {
+        operation,
         resolved,
         total: sites.len(),
         generated_skipped,
@@ -3546,6 +4019,7 @@ fn render_scan_output(
         degraded_note,
         lang_status,
         retrievers,
+        retrieval,
         // A language that never retrieved is NOT an abstaining site: it is
         // absent from `total` entirely, so it has to be reported separately or
         // the percentage silently describes a smaller repo than the user has.
@@ -3561,7 +4035,10 @@ fn render_scan_output(
         ..Default::default()
     };
     (coverage.by_design, coverage.by_design_classes) = by_design_coverage(findings);
+    coverage.by_lang = lang_coverage(findings, sites);
     coverage.blend_incomplete = blended.and_then(|b| b.incomplete.clone());
+    coverage.structure =
+        render::StructureCoverage::from_verdicts(structure_rows.iter().map(|r| r.verdict.as_str()));
     for f in findings.iter().filter(|f| !f.verdict.is_resolved()) {
         if f.reason.starts_with("no spec") {
             coverage.abstain_no_spec += 1;
@@ -3632,6 +4109,7 @@ fn render_scan_output(
             config.map(|lane| &lane.coverage),
             findings,
             sites,
+            structure_rows,
             hook_agent
                 .map(|a| a.block.as_str())
                 .filter(|b| !b.is_empty()),
@@ -3681,7 +4159,7 @@ fn render_scan_output(
         // Name the AUDITED way through. Without this line the
         // only bypass a blocked committer can find is `--no-verify`, which
         // skips every hook and leaves no record; the force-through leaves one.
-        println!("{}", force::force_through_hint());
+        println!("{}", force::force_through_hint(operation));
         return Ok(ExitCode::from(EXIT_BLOCKED));
     }
     Ok(ExitCode::SUCCESS)
@@ -4020,7 +4498,9 @@ fn incremental_sites<F>(
 where
     F: FnOnce(&[PathBuf]) -> anyhow::Result<RetrieveResult>,
 {
-    let plan = index.plan_reload(candidates);
+    // A C/C++ entry must say which headers it saw; one that predates that
+    // record is retrieved again rather than trusted.
+    let plan = index.plan_reload_with(candidates, |f| lang_of_path(f) == Some(Lang::CCpp));
     let reparsed_files: Vec<String> = plan
         .changed
         .iter()
@@ -4039,7 +4519,7 @@ where
     };
     for f in &plan.unchanged {
         let h = rvl_index::hash_file(f)?;
-        if let Some(cached) = index.lookup(f, &h)? {
+        if let Some(cached) = index.planned(f, &h)? {
             if cached.test_skipped {
                 count_skip(f);
             }
@@ -4075,6 +4555,7 @@ where
     // make the next run skip it.
     let degraded = rr.degraded_note.is_some();
     let mut indexed = 0usize;
+    let includes = includes_by_tu(&rr.repo_cfg);
     if !degraded {
         for f in &plan.changed {
             // a file whose LANGUAGE degraded was never read, so
@@ -4094,14 +4575,14 @@ where
                 indexed += 1;
                 continue;
             }
-            let for_file: Vec<rvl_core::Site> = rr
-                .sites
-                .iter()
-                .filter(|s| s.file_path == rel)
-                .cloned()
-                .collect();
+            // The per-TU shard: for a C/C++ TU, its own sites plus those in
+            // the headers it includes, invalidated by a change to any of them.
+            let headers = includes.get(rel.as_str());
+            let deps: Vec<PathBuf> = headers
+                .map(|hs| hs.iter().map(|h| root.join(h)).collect())
+                .unwrap_or_default();
             let h = rvl_index::hash_file(f)?;
-            index.put(f, &h, &for_file)?;
+            index.put_with_deps(f, &h, &shard_of(&rel, &rr.sites, headers), &deps)?;
             indexed += 1;
         }
     }
@@ -4170,7 +4651,7 @@ fn incremental_scan_pass(
         return Ok(IncrementalScan::no_source());
     }
 
-    let index = rvl_index::PacketIndex::open(&index_dir.join("packets.redb"))?;
+    let index = open_packet_index(index_dir, rvl_index::DEFAULT_OPEN_TIMEOUT)?;
     let name = snapshot_name(path);
     let root = path.to_path_buf();
 
@@ -4329,6 +4810,24 @@ fn rotate_detached_log(log_path: &std::path::Path, cap: u64) {
 /// scan costs nothing while giving up loses the entire reindex.
 const INDEX_WARM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Open the packet index under `index_dir`, reporting on stderr when it had
+/// to be rebuilt from an older on-disk format. Every command opens the index
+/// through here, so a cold scan after an upgrade always has a stated cause.
+fn open_packet_index(
+    index_dir: &Path,
+    timeout: std::time::Duration,
+) -> anyhow::Result<rvl_index::PacketIndex> {
+    let path = index_dir.join("packets.redb");
+    let index = rvl_index::PacketIndex::open_with_timeout(&path, timeout)?;
+    if index.rebuilt_from_old_format() {
+        eprintln!(
+            "note: the packet index at {} was in an older on-disk format and was rebuilt empty; the next scan refills it",
+            path.display()
+        );
+    }
+    Ok(index)
+}
+
 /// `index init` / `index reindex`, both packet-stream and live modes.
 ///
 /// Live mode (no --retrieved) is the background warm a post-commit hook
@@ -4387,27 +4886,36 @@ fn run_index_build(
     // The warm waits a long time for a busy index. It is a background batch
     // job; losing the whole reindex because a status check held the lock for
     // a few milliseconds is the bug this timeout exists to prevent.
-    let idx = rvl_index::PacketIndex::open_with_timeout(
-        &cfg.index_dir.join("packets.redb"),
-        INDEX_WARM_TIMEOUT,
-    )?;
+    let idx = open_packet_index(&cfg.index_dir, INDEX_WARM_TIMEOUT)?;
 
     if let Some(retrieved) = retrieved {
         let stream = std::fs::read_to_string(&retrieved)?;
         let (sites, cfg, skipped) = rvl_core::parse_stream(&stream);
         // Group by originating file so each entry is keyed by that
-        // file's current content hash.
+        // file's current content hash. A C/C++ TU that reported its includes
+        // is one group with the sites of its headers, and records them as
+        // dependencies.
+        let includes = includes_by_tu(&cfg);
         let mut by_file: std::collections::BTreeMap<String, Vec<rvl_core::Site>> =
             std::collections::BTreeMap::new();
+        for (tu, headers) in &includes {
+            by_file.insert(tu.to_string(), shard_of(tu, &sites, Some(headers)));
+        }
         for s in sites {
-            by_file.entry(s.file_path.clone()).or_default().push(s);
+            if !includes.contains_key(s.file_path.as_str()) {
+                by_file.entry(s.file_path.clone()).or_default().push(s);
+            }
         }
         let (mut indexed, mut missing) = (0usize, 0usize);
         for (file, packets) in by_file {
             let path = PathBuf::from(&file);
+            let deps: Vec<PathBuf> = includes
+                .get(file.as_str())
+                .map(|hs| hs.iter().map(PathBuf::from).collect())
+                .unwrap_or_default();
             match rvl_index::hash_file(&path) {
                 Ok(h) => {
-                    idx.put(&path, &h, &packets)?;
+                    idx.put_with_deps(&path, &h, &packets, &deps)?;
                     indexed += 1;
                 }
                 // The stream can name files this checkout does not
@@ -4448,6 +4956,7 @@ fn run_index_build(
             .collect(),
         None => walk_source_files(&root),
     };
+    let candidates = with_header_dependents(&idx, candidates)?;
     anyhow::ensure!(
         !candidates.is_empty(),
         "no supported source files under {}; nothing to index",
@@ -4621,6 +5130,29 @@ fn run_scan_incremental(
         }
     }
 
+    // REFUSE A PARTIALLY STAGED FILE. The changed PATHS come
+    // from the git index, but every lane reads working-tree bytes, so a file
+    // that is staged and then edited again would be judged on content that is
+    // not the content being committed: the scan passes one tree and git
+    // commits another. This was a note on stderr; a gate that knows its
+    // verdict is about the wrong bytes must not print one. An error (exit 1,
+    // "never judged"), not EXIT_BLOCKED, and before the scan so it costs
+    // nothing. `dirty` is only ever populated for the pre-commit mode.
+    if let Ok(cs) = &resolved {
+        if !cs.dirty.is_empty() {
+            anyhow::bail!(
+                "pre-commit: {} staged file(s) also have unstaged edits ({}).\n  \
+                 rvl reads working-tree content, so the scan would judge bytes that are \
+                 not the bytes being committed. Refusing rather than printing a verdict \
+                 for the wrong content.\n  \
+                 Either stage the rest (`git add <file>`), or set the unstaged edits \
+                 aside for the commit (`git stash --keep-index`, then `git stash pop`).",
+                cs.dirty.len(),
+                cs.dirty.join(", ")
+            );
+        }
+    }
+
     let scan = incremental_scan_pass(index_dir, path, strict)?;
 
     // SAY WHY THE LANGUAGE LANE IS EMPTY. A gate that prints an
@@ -4666,19 +5198,6 @@ fn run_scan_incremental(
     let changed_files = match &resolved {
         Ok(cs) => {
             eprintln!("changed set: {} file(s) from {}", cs.files.len(), cs.source);
-            if !cs.dirty.is_empty() {
-                // KNOWN GAP, STATED OUT LOUD: the changed PATHS come from the
-                // git index, but the retrievers read working-tree bytes, so a
-                // partially staged file is judged in its working-tree form.
-                eprintln!(
-                    "note: {} staged file(s) also have unstaged edits ({}); \
-                     rvl reads working-tree content, so those hunks are \
-                     included in the judgment even though they are not being \
-                     committed",
-                    cs.dirty.len(),
-                    cs.dirty.join(", ")
-                );
-            }
             cs.files.clone()
         }
         Err(e) => {
@@ -4739,10 +5258,13 @@ fn run_scan_incremental(
     // dropped rather than shown: telling someone their one-line docs edit
     // failed because the repo has no JS tests is the disproportionality this
     // flag exists to remove.
-    let mut structure = if changed_only {
-        Vec::new()
+    let StructureLane {
+        ladder: mut structure,
+        rows: structure_rows,
+    } = if changed_only {
+        StructureLane::default()
     } else {
-        resolve_structure_findings(None, "", path)
+        resolve_structure_lane(None, "", path)
     };
     structure.extend(server_to_findings(&server));
     // Config files are not content-hash indexed (parsing them is cheap): the
@@ -4801,6 +5323,7 @@ fn run_scan_incremental(
         &sites,
         Some(&specs),
         &structure,
+        &structure_rows,
         Some(&lane),
         hook_agent.as_ref(),
         blended.as_ref(),
@@ -4816,7 +5339,12 @@ fn run_scan_incremental(
         0,
         empty_api_corpus,
         scan.test_files_skipped.clone(),
+        // Present only when this pass ran a helper that measures it: the
+        // census is whole-repo, but a pass that re-parsed no file of that
+        // language has none to report, and says nothing rather than zero.
+        scan.repo_cfg.retrieval.clone(),
         scan.dependencies_uninstalled.clone(),
+        render::GatedOperation::from_hook(hook),
     )
 }
 
@@ -5508,6 +6036,8 @@ struct SkillsCtx {
     home: PathBuf,
     store: rvl_skills::store::SkillsStore,
     fetcher: rvl_skills::fetch::HttpFetcher,
+    trust: rvl_skills::trust::TrustStore,
+    trust_key: Option<String>,
     offline: bool,
     has_key: bool,
     allow_unsigned: bool,
@@ -5528,10 +6058,18 @@ impl SkillsCtx {
             base_url: cfg.base_url.clone(),
             org_key: cfg.org_key.clone(),
         };
+        // Beside config.yaml and never inside it: the shared-config contract
+        // keeps key material out of the config file.
+        let trust =
+            rvl_skills::trust::TrustStore::at(&home.join(".revelara").join("trusted_keys.json"));
         Ok(Self {
             home,
             store,
             fetcher,
+            trust,
+            trust_key: std::env::var(rvl_skills::trust::TRUST_ENV)
+                .ok()
+                .filter(|v| !v.trim().is_empty()),
             offline: cfg.offline,
             has_key: !cfg.org_key.is_empty(),
             allow_unsigned: std::env::var("RVL_ALLOW_UNSIGNED_PLUGIN").ok().as_deref() == Some("1"),
@@ -5544,6 +6082,9 @@ impl SkillsCtx {
         rvl_skills::flow::Env {
             store: &self.store,
             fetcher: &self.fetcher,
+            trust: &self.trust,
+            server: &self.fetcher.base_url,
+            trust_key: self.trust_key.clone(),
             home: &self.home,
             cache_scope: self.fetcher.cache_scope(),
             offline: self.offline,
@@ -6274,8 +6815,9 @@ fn run() -> anyhow::Result<ExitCode> {
             return Ok(ExitCode::from(f.code));
         }
         // Onboarding surface: init needs the skills machinery
-        // for its plugin step but never the spec cache; hook is pure file
-        // operations on .git/hooks. Both dispatch before the store opens.
+        // for its plugin step and syncs the spec cache itself,
+        // so it opens no store here; hook is pure file operations on
+        // .git/hooks. Both dispatch before the store opens.
         Cmd::Init {
             project,
             skip_plugin,
@@ -6301,6 +6843,7 @@ fn run() -> anyhow::Result<ExitCode> {
                     // already reported by the machinery.
                     Ok(!installed.is_empty())
                 },
+                || autosync::init_sync(&cfg),
             ));
         }
         Cmd::Hook { cmd } => return Ok(hook::run(cmd)),
@@ -6388,7 +6931,7 @@ fn run() -> anyhow::Result<ExitCode> {
     }
     let cfg = Config::from_env();
     let store = CacheStore::open(&cfg.cache_dir)?;
-    let keyset = Keyset::from_hex(rvl_cache::PINNED_KEYSET_HEX)?;
+    let keyset = keyset::trusted_keyset()?;
     let state_path = last_scan_path(&cfg.cache_dir);
     match cmd {
         Cmd::Scan {
@@ -6410,8 +6953,10 @@ fn run() -> anyhow::Result<ExitCode> {
             pre_push,
             mode,
             hook,
+            spec_version,
             ..
         } => {
+            autosync::set_pin(autosync::resolve_pin(spec_version));
             let path = path.unwrap_or_else(|| PathBuf::from("."));
             let tiers = tier_filter(oss_only);
             // The base-ref chain, resolved once and used twice:
@@ -6485,7 +7030,7 @@ fn run() -> anyhow::Result<ExitCode> {
             );
             // `--incremental` only applies when we own retrieval; `--retrieved`
             // is a prebuilt stream with no per-file hash gate to reuse.
-            if incremental && retrieved.is_none() {
+            let result = if incremental && retrieved.is_none() {
                 run_scan_incremental(
                     &store,
                     &keyset,
@@ -6528,7 +7073,11 @@ fn run() -> anyhow::Result<ExitCode> {
                     include_tests,
                     blend,
                 )
-            }
+            };
+            // After the scan, never before: the check it starts can install
+            // a new cache, and that must apply to the NEXT run only.
+            autosync::after_scan(&cfg, specs_file.is_none());
+            result
         }
         Cmd::Report {
             path,
@@ -6588,7 +7137,8 @@ fn run() -> anyhow::Result<ExitCode> {
             specs_file.as_deref(),
             judgments.as_deref(),
         ),
-        Cmd::Sync => {
+        Cmd::Sync { background: true } => Ok(autosync::background(&cfg, &store, &keyset)),
+        Cmd::Sync { background: false } => {
             // Tiered sync. The OSS vocabulary tier syncs with
             // NO credentials — the public binary works out of the box; the
             // commercial tier still requires the org key. No-key is no longer
@@ -6603,12 +7153,9 @@ fn run() -> anyhow::Result<ExitCode> {
                 print!("oss tier: ");
                 let _ = std::io::stdout().flush();
             }
-            let oss_code = report(&rvl_cache::sync(
-                &oss_store,
-                &oss_fetcher,
-                &keyset,
-                cfg.offline,
-            ));
+            let oss_outcome = rvl_cache::sync(&oss_store, &oss_fetcher, &keyset, cfg.offline);
+            autosync::note_if_current(&cfg.cache_dir, [Some(&oss_outcome)]);
+            let oss_code = report(&oss_outcome);
             if cfg.org_key.is_empty() {
                 if !cfg.offline {
                     eprintln!(
@@ -6630,12 +7177,9 @@ fn run() -> anyhow::Result<ExitCode> {
             // A keyed install's exit code stays governed by the commercial
             // sync, exactly as before this slice; an OSS hiccup is reported
             // above but must not fail a healthy commercial sync.
-            Ok(report(&rvl_cache::sync(
-                &store,
-                &fetcher,
-                &keyset,
-                cfg.offline,
-            )))
+            let outcome = rvl_cache::sync(&store, &fetcher, &keyset, cfg.offline);
+            autosync::note_if_current(&cfg.cache_dir, [Some(&outcome)]);
+            Ok(report(&outcome))
         }
         Cmd::Index { cmd } => match cmd {
             IndexCmd::Init { path, retrieved } => {
@@ -6648,7 +7192,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 detach,
             } => run_index_build(&cfg, path, retrieved, files, detach),
             IndexCmd::Status => {
-                match rvl_index::PacketIndex::open(&cfg.index_dir.join("packets.redb")) {
+                match open_packet_index(&cfg.index_dir, rvl_index::DEFAULT_OPEN_TIMEOUT) {
                     Ok(idx) => {
                         println!(
                             "{} file(s) indexed at {}",
@@ -7250,6 +7794,24 @@ mod tests {
         }
     }
 
+    /// the retrieval census rides the helper's repo_config, and
+    /// must survive into the stream that feeds COVERAGE rather than being
+    /// parsed and dropped like every other repo-scoped field once was.
+    #[test]
+    fn a_retrieved_stream_carries_its_retrieval_census() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("stream.jsonl");
+        std::fs::write(
+            &p,
+            r#"{"kind":"repo_config","snapshot_id":"x","constructions":[],"retrieval":[{"lang":"go","calls_resolved":900,"candidates":40,"unretrieved":{"io.ReadAll":3}}]}"#,
+        )
+        .unwrap();
+        let stream = resolve_packet_stream(Some(p.as_path()), dir.path(), false, false).unwrap();
+        assert_eq!(stream.retrieval.len(), 1);
+        assert_eq!(stream.retrieval[0].candidates, 40);
+        assert_eq!(stream.retrieval[0].unretrieved.get("io.ReadAll"), Some(&3));
+    }
+
     #[test]
     fn the_judgments_flag_overrides_the_cache() {
         // --judgments survives as a dev override only. When both are present
@@ -7316,6 +7878,160 @@ mod tests {
     // RVL_HELPER_DIR, and a second mutex over the same process-wide state
     // is not a lock at all (see `embedded_helpers::env_lock`).
     use crate::embedded_helpers::env_lock;
+
+    // --- A language present only as test material ---
+
+    /// A Go repo that carries one Rust fixture and one C# fixture, the shape
+    /// that made every scan spawn rustindex and look for csindex.
+    fn polyglot_with_fixtures() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("go.mod"), "module x\n").unwrap();
+        std::fs::write(root.join("main.go"), "package main\n").unwrap();
+        for (dir, file) in [("rust-pro", "rust_pro.rs"), ("csharp-pro", "csharp_pro.cs")] {
+            let d = root.join("scripts/checks/testdata/matrix").join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::write(d.join(file), "// fixture\n").unwrap();
+        }
+        tmp
+    }
+
+    #[test]
+    fn a_language_found_only_in_test_material_is_skipped_and_counted() {
+        let tmp = polyglot_with_fixtures();
+        let root = tmp.path();
+        let langs = detect_languages(root);
+        assert_eq!(langs, vec![Lang::Go, Lang::Rust, Lang::CSharp]);
+        assert_eq!(
+            test_material_only_languages(root, &langs),
+            vec![(Lang::Rust, 1), (Lang::CSharp, 1)],
+            "the fixtures are detected, and named with their file count"
+        );
+    }
+
+    #[test]
+    fn one_source_file_outside_test_paths_makes_a_language_present() {
+        let tmp = polyglot_with_fixtures();
+        let root = tmp.path();
+        // scripts/ is dev-only, not test material: real code someone runs.
+        std::fs::write(root.join("scripts/gen.rs"), "fn main() {}\n").unwrap();
+        let langs = detect_languages(root);
+        assert_eq!(
+            test_material_only_languages(root, &langs),
+            vec![(Lang::CSharp, 1)]
+        );
+    }
+
+    #[test]
+    fn a_project_file_makes_a_language_present_unless_it_is_a_fixture_too() {
+        let tmp = polyglot_with_fixtures();
+        let root = tmp.path();
+        // A manifest that ships with the fixture is part of the fixture.
+        std::fs::write(
+            root.join("scripts/checks/testdata/matrix/rust-pro/Cargo.toml"),
+            "[package]\n",
+        )
+        .unwrap();
+        let langs = detect_languages(root);
+        assert_eq!(
+            test_material_only_languages(root, &langs),
+            vec![(Lang::Rust, 2), (Lang::CSharp, 1)]
+        );
+        // A crate whose only sources are its tests is still a real crate.
+        std::fs::create_dir_all(root.join("tools/bench/tests")).unwrap();
+        std::fs::write(root.join("tools/bench/Cargo.toml"), "[package]\n").unwrap();
+        std::fs::write(root.join("tools/bench/tests/it.rs"), "\n").unwrap();
+        assert_eq!(
+            test_material_only_languages(root, &langs),
+            vec![(Lang::CSharp, 1)]
+        );
+    }
+
+    #[test]
+    fn a_repo_that_is_only_test_material_skips_nothing() {
+        // The risk in the other direction: with no language really present,
+        // the test material IS the repo, and skipping it would scan nothing.
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("testdata")).unwrap();
+        std::fs::write(root.join("testdata/a.go"), "package a\n").unwrap();
+        std::fs::write(root.join("testdata/b.cs"), "class B {}\n").unwrap();
+        let langs = detect_languages(root);
+        assert_eq!(langs, vec![Lang::Go, Lang::CSharp]);
+        assert!(test_material_only_languages(root, &langs).is_empty());
+    }
+
+    /// An executable that records that it ran and prints one honest
+    /// repo-scoped record, so the lane reads as scanned with zero sites.
+    #[cfg(unix)]
+    fn recording_helper(dir: &Path, name: &str) -> (PathBuf, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let ran = dir.join(format!("{name}.ran"));
+        let script = dir.join(name);
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\ntouch '{}'\necho '{}'\n",
+                ran.display(),
+                r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"x","constructions":[]}"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        (script, ran)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_scan_does_not_spawn_the_helper_of_a_test_material_only_language() {
+        let _guard = env_lock();
+        let tmp = polyglot_with_fixtures();
+        let helpers = tempfile::tempdir().unwrap();
+        let (go, go_ran) = recording_helper(helpers.path(), "goindex");
+        let (rs, rs_ran) = recording_helper(helpers.path(), "rustindex");
+        let (cs, cs_ran) = recording_helper(helpers.path(), "csindex");
+        std::env::set_var("RVL_GOINDEX", &go);
+        std::env::set_var("RVL_RUSTINDEX", &rs);
+        std::env::set_var("RVL_CSINDEX", &cs);
+        let default = resolve_packet_stream(None, tmp.path(), false, false);
+        let default_ran = (go_ran.exists(), rs_ran.exists(), cs_ran.exists());
+        let with_tests = resolve_packet_stream(None, tmp.path(), false, true);
+        let with_tests_ran = (go_ran.exists(), rs_ran.exists(), cs_ran.exists());
+        for v in ["RVL_GOINDEX", "RVL_RUSTINDEX", "RVL_CSINDEX"] {
+            std::env::remove_var(v);
+        }
+
+        let stream = default.expect("the scan completes");
+        assert_eq!(
+            default_ran,
+            (true, false, false),
+            "only the language that is really present runs its helper"
+        );
+        // NOT SILENT. The skipped languages are in the roll-call, by name and
+        // with a count, and they are not degradations: nothing went wrong.
+        let skipped: Vec<(&str, &str)> = stream
+            .status
+            .iter()
+            .filter(|s| s.state == render::LangState::Skipped)
+            .map(|s| (s.lang.as_str(), s.detail.as_str()))
+            .collect();
+        assert_eq!(skipped, vec![("Rust", "1 file"), ("C#", "1 file")]);
+        assert!(stream.degraded.is_empty(), "{:?}", stream.degraded);
+        assert!(stream.total_failure.is_none());
+        assert_eq!(
+            stream.retrievers.len(),
+            1,
+            "no retriever was resolved for a skipped lane"
+        );
+
+        // --include-tests asks for test material, so the skip is off.
+        let stream = with_tests.expect("the scan completes");
+        assert_eq!(with_tests_ran, (true, true, true));
+        assert!(stream
+            .status
+            .iter()
+            .all(|s| s.state != render::LangState::Skipped));
+    }
 
     // --- Changed-only scoping ---
 
@@ -7555,6 +8271,30 @@ mod tests {
         assert!(out.contains("/opt/rvl/goindex (bundled)"), "got: {out}");
     }
 
+    /// cindex's stats for the SAME call with and without its
+    /// header. The clean record is not a partial parse; the truncated one is,
+    /// and the note says how much was lost and why.
+    #[test]
+    fn an_incomplete_parse_is_read_off_the_retrieval_stats_record() {
+        let clean = r#"{"kind":"retrieval_stats","packet_schema":2,"snapshot_id":"x","lang":"c_cpp","mode":"allowlist","tus_total":1,"tus_parsed":1,"tus_failed":0,"tus_incomplete":0,"tus_incomplete_paths":[],"includes_missing":0,"decls_unresolved":0,"calls_callee_unresolved":0,"cpp_files_skipped_no_db":0}"#;
+        assert_eq!(incomplete_parse_note(clean), None);
+        // A helper that predates the field is not accused of anything.
+        let old = r#"{"kind":"retrieval_stats","packet_schema":2,"snapshot_id":"x","lang":"python","files_total":1,"files_parsed":1,"files_failed":0,"sites":0}"#;
+        assert_eq!(incomplete_parse_note(old), None);
+
+        let truncated = r#"{"kind":"retrieval_stats","packet_schema":2,"snapshot_id":"x","lang":"c_cpp","mode":"allowlist","tus_total":1,"tus_parsed":1,"tus_failed":0,"tus_incomplete":1,"tus_incomplete_paths":["src/a.c"],"includes_missing":1,"decls_unresolved":7,"calls_callee_unresolved":0,"cpp_files_skipped_no_db":0}"#;
+        let note = incomplete_parse_note(truncated).expect("a truncated parse is reported");
+        assert!(note.contains("1 of 1 translation unit"), "{note}");
+        assert!(note.contains("1 header not found"), "{note}");
+        assert!(note.contains("7 undeclared identifiers"), "{note}");
+
+        // A batched run carries one record per batch: they SUM.
+        let batched = format!("{truncated}\n{truncated}\n");
+        let note = incomplete_parse_note(&batched).unwrap();
+        assert!(note.contains("2 of 2 translation units"), "{note}");
+        assert!(note.contains("2 headers not found"), "{note}");
+    }
+
     #[test]
     fn degraded_languages_are_named_in_the_coverage_block() {
         // Silence would trade a loud crash for a quiet false pass. The user has
@@ -7662,6 +8402,55 @@ mod tests {
             fs.iter().any(|f| f.control == "RC-033"),
             "an untested live tree must surface RC-033: {fs:?}"
         );
+    }
+
+    /// the `--out` rows carry EVERY control's verdict, not just
+    /// the violations the ladder shows, under one repo-level site id.
+    #[test]
+    fn structure_lane_emits_one_eval_row_per_control() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("go.mod"), "module example.com/x\n").unwrap();
+        for i in 0..6 {
+            std::fs::write(
+                dir.path().join(format!("f{i}.go")),
+                "package x\nfunc F() {}\n",
+            )
+            .unwrap();
+        }
+        let lane = resolve_structure_lane(None, "", dir.path());
+        let classes: Vec<&str> = lane.rows.iter().map(|r| r.class.as_str()).collect();
+        assert_eq!(
+            classes,
+            [
+                "repo_structure.RC-033",
+                "repo_structure.RC-057",
+                "repo_structure.RC-058",
+                "repo_structure.RC-034",
+                "repo_structure.RC-070",
+                "repo_structure.RC-006",
+            ]
+        );
+        let snapshot = snapshot_name(dir.path());
+        for r in &lane.rows {
+            assert_eq!(r.site_id, out_doc::STRUCTURE_SITE_ID);
+            assert_eq!(r.snapshot_id, snapshot);
+            assert!(!r.reason.is_empty(), "every verdict states why: {r:?}");
+        }
+        assert_eq!(lane.rows[0].verdict, "violates");
+        // The ladder keeps its violations-only view of the same verdicts.
+        let violating = lane.rows.iter().filter(|r| r.verdict == "violates").count();
+        assert_eq!(lane.ladder.len(), violating);
+        assert!(violating < lane.rows.len(), "non-violations are rows too");
+    }
+
+    #[test]
+    fn retrieved_stream_without_a_record_yields_no_structure_rows() {
+        let lane = resolve_structure_lane(
+            Some(Path::new("prebuilt.jsonl")),
+            r#"{"file_path":"a.go","line_number":1,"func":"Do","client_type":"c"}"#,
+            Path::new("."),
+        );
+        assert!(lane.rows.is_empty(), "no record, no rows: {:?}", lane.rows);
     }
 
     #[test]
@@ -8162,8 +8951,8 @@ mod tests {
         assert_eq!(lang_of_path(Path::new("src/io.cc")), Some(Lang::CCpp));
         assert_eq!(lang_of_path(Path::new("src/io.cpp")), Some(Lang::CCpp));
         assert_eq!(lang_of_path(Path::new("src/io.cxx")), Some(Lang::CCpp));
-        // Headers map to no helper: invalidating the right TUs needs the
-        // include graph (follow-up), so header edits take the full-rescan path.
+        // Headers map to no helper: a header edit reaches the scan through
+        // the TUs that include it (the include graph in the packet index).
         assert_eq!(lang_of_path(Path::new("src/io.h")), None);
         assert_eq!(lang_of_path(Path::new("src/io.hpp")), None);
     }
@@ -8327,6 +9116,48 @@ mod tests {
         }
     }
 
+    // the split is by the language whose retriever reads the file,
+    // so it lines up with the roll-call, and only a no-spec abstain counts
+    // toward the corpus lever.
+    #[test]
+    fn lang_coverage_splits_resolved_and_no_spec_by_file_language() {
+        let fnd = |verdict, reason: &str| rvl_propagate::Finding {
+            site_id: String::new(),
+            verdict,
+            reason: reason.into(),
+        };
+        let sites = vec![
+            site_at("svc/a.go", 1, "http.Client", "Do"),
+            site_at("app/b.py", 2, "requests", "get"),
+            site_at("app/c.py", 3, "httpx", "get"),
+            site_at("svc/d.go", 4, "http.Client", "Do"),
+            site_at("app/e.py", 5, "redis.Redis", "get"),
+            site_at("tpl/f.tmpl", 6, "x", "y"),
+        ];
+        let findings = vec![
+            fnd(rvl_core::Verdict::Violates, "unbounded"),
+            fnd(rvl_core::Verdict::Abstain, "no spec for requests.get"),
+            fnd(rvl_core::Verdict::Abstain, "no spec for httpx.get"),
+            fnd(rvl_core::Verdict::NotApplicable, "non-blocking"),
+            fnd(rvl_core::Verdict::Abstain, "search truncated at depth 3"),
+            fnd(rvl_core::Verdict::Abstain, "no spec for x.y"),
+        ];
+        let lc = |lang: &str, resolved, total, no_spec| render::LangCoverage {
+            lang: lang.into(),
+            resolved,
+            total,
+            no_spec,
+        };
+        assert_eq!(
+            lang_coverage(&findings, &sites),
+            vec![
+                lc("Go", 2, 2, 0),
+                lc("Python", 0, 3, 2),
+                lc("other", 0, 1, 1)
+            ]
+        );
+    }
+
     #[test]
     fn merge_keeps_two_sites_sharing_a_location() {
         // one file:line resolves to two sites with different client
@@ -8429,6 +9260,108 @@ mod tests {
         assert_eq!(scan2.reused_files, 2, "both files now reused");
         assert_eq!(scan2.retrieved_files, 0);
         assert_eq!(calls2.get(), 0, "no helper run when nothing changed");
+    }
+
+    /// A fake cindex for the header tests: one site per changed TU, plus
+    /// the site inside `api.h` and the include edge when the TU is `a.c`.
+    fn fake_c_retrieve(root: &Path, changed: &[PathBuf]) -> RetrieveResult {
+        let mut rr = RetrieveResult::default();
+        for c in changed {
+            let rel = repo_relative(root, c);
+            let includes = if rel == "a.c" {
+                rr.sites.push(site_at("api.h", 2, "posix.socket", "send"));
+                vec!["api.h".to_string()]
+            } else {
+                Vec::new()
+            };
+            rr.sites.push(site_at(&rel, 1, "libcurl.CURL", "perform"));
+            rr.repo_cfg.tu_includes.push(rvl_core::TuIncludes {
+                file: rel,
+                includes,
+            });
+        }
+        rr
+    }
+
+    /// a header edit leaves the TU's own bytes unchanged, so
+    /// the hash gate alone reused a stale shard. The TU's entry records the
+    /// headers it includes, and holds the sites located in them.
+    #[test]
+    fn a_header_edit_re_retrieves_only_the_tus_that_include_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+        std::fs::write(dir.path().join("a.c"), "#include \"api.h\"\n").unwrap();
+        std::fs::write(dir.path().join("b.c"), "int b;\n").unwrap();
+        std::fs::write(dir.path().join("api.h"), "int f(void);\n").unwrap();
+        let candidates = walk_source_files(dir.path());
+        assert_eq!(candidates.len(), 2, "a header is not a candidate itself");
+
+        let cold = incremental_sites(&idx, dir.path(), &candidates, |changed| {
+            Ok(fake_c_retrieve(dir.path(), changed))
+        })
+        .unwrap();
+        assert_eq!(cold.retrieved_files, 2);
+        assert_eq!(cold.sites.len(), 3);
+
+        // Warm, nothing changed: no helper run, and the site inside the
+        // header is still reported, out of a.c's shard.
+        let warm = incremental_sites(&idx, dir.path(), &candidates, |_| {
+            panic!("nothing changed, the helper must not run")
+        })
+        .unwrap();
+        assert_eq!(warm.reused_files, 2);
+        assert!(warm.sites.iter().any(|s| s.file_path == "api.h"));
+        assert_eq!(warm.sites.len(), 3);
+
+        // The header changes. Only a.c includes it, so only a.c is re-parsed.
+        std::fs::write(dir.path().join("api.h"), "long f(void);\n").unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let edited = incremental_sites(&idx, dir.path(), &candidates, |changed| {
+            asked.borrow_mut().extend(
+                changed
+                    .iter()
+                    .map(|c| repo_relative(dir.path(), c))
+                    .collect::<Vec<_>>(),
+            );
+            Ok(fake_c_retrieve(dir.path(), changed))
+        })
+        .unwrap();
+        assert_eq!(*asked.borrow(), vec!["a.c".to_string()]);
+        assert_eq!(edited.reused_files, 1);
+        assert_eq!(edited.sites.len(), 3);
+    }
+
+    /// `index reindex --files` is what the background warm runs. A header in
+    /// that list maps to the TUs the index knows include it.
+    #[test]
+    fn a_header_in_the_reindex_list_brings_in_the_tus_that_include_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+        let a = dir.path().join("a.c");
+        let b = dir.path().join("b.c");
+        let header = dir.path().join("api.h");
+        for f in [&a, &b, &header] {
+            std::fs::write(f, "x\n").unwrap();
+        }
+        idx.put_with_deps(
+            &a,
+            &rvl_index::hash_file(&a).unwrap(),
+            &[],
+            std::slice::from_ref(&header),
+        )
+        .unwrap();
+        idx.put(&b, &rvl_index::hash_file(&b).unwrap(), &[])
+            .unwrap();
+
+        let got = with_header_dependents(&idx, vec![header.clone()]).unwrap();
+        assert_eq!(got, vec![header.clone(), a.canonicalize().unwrap()]);
+        // A source file brings in nothing, and nothing is listed twice.
+        let got = with_header_dependents(&idx, vec![a.canonicalize().unwrap(), header]).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            with_header_dependents(&idx, vec![b.clone()]).unwrap(),
+            vec![b]
+        );
     }
 
     /// One language's record becomes one line, named for the lane, and a

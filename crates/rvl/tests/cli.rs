@@ -43,6 +43,10 @@ fn bin() -> Command {
     ] {
         c.env_remove(k);
     }
+    // THE SUITE MUST NOT REACH THE NETWORK. A scan on the
+    // signed cache now starts a background cache check; offline turns it
+    // off. auto_sync_cli.rs covers that check against a local server.
+    c.env("RVL_OFFLINE", "1");
     c
 }
 
@@ -168,6 +172,57 @@ fn write_scan_fixtures(dir: &std::path::Path) -> (std::path::PathBuf, std::path:
     let specs = dir.join("specs.json");
     std::fs::write(&specs, r#"{"apis":[{"type":"github.com/jackc/pgx/v5.Tx","method":"Query","site_count":1,"blocking":"yes","bounded_by":["context"],"confidence":0.95,"rationale":"pgx query blocks"}],"configs":[]}"#).unwrap();
     (packets, specs)
+}
+
+/// the structure lane's verdicts reach `--out` as their own
+/// array, every control included, and the call-site fields do not move.
+#[test]
+fn scan_out_carries_the_structure_lane_in_its_own_array() {
+    let dir = tempfile::tempdir().unwrap();
+    let (packets, specs) = write_scan_fixtures(dir.path());
+    let mut stream = std::fs::read_to_string(&packets).unwrap();
+    stream.push_str(
+        r#"{"kind":"repo_structure","snapshot_id":"fixture","ecosystems":[],"walk_complete":true}"#,
+    );
+    stream.push('\n');
+    std::fs::write(&packets, stream).unwrap();
+    let out_path = dir.path().join("scan.json");
+    let out = bin()
+        .args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains("structure: 6 repo controls"),
+        "COVERAGE must summarize the structure lane: {stdout}"
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let rows = doc["structure"].as_array().expect("structure array");
+    assert_eq!(rows.len(), 6, "one row per control: {rows:?}");
+    for r in rows {
+        assert_eq!(r["site_id"], "repo");
+        assert_eq!(r["snapshot_id"], "fixture");
+        assert!(r["class"]
+            .as_str()
+            .unwrap()
+            .starts_with("repo_structure.RC-"));
+    }
+    assert_eq!(doc["coverage"]["structure"]["total"], 6);
+    // The call-site lane is exactly what it was without the record.
+    assert_eq!(doc["sites"].as_array().unwrap().len(), 2);
+    assert_eq!(doc["coverage"]["total"], 2);
+    assert!(doc["undecided"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|u| !u["class"].as_str().unwrap().starts_with("repo_structure.")));
 }
 
 #[test]
@@ -457,6 +512,17 @@ fn force_next_outside_a_repo_is_refused() {
 
 // --- single-command scan: helper orchestration ---
 
+/// `go build`, with any inherited GOROOT dropped. A `go` binary locates its
+/// own root; an exported GOROOT that names another release (a gvm shell whose
+/// PATH resolves to an auto-switched toolchain) makes every std package fail
+/// with "compile: version ... does not match go tool version ...", which is
+/// the host's toolchain and not our helper failing to build.
+fn go_build_command() -> Command {
+    let mut cmd = Command::new("go");
+    cmd.arg("build").env_remove("GOROOT");
+    cmd
+}
+
 /// End-to-end: `rvl scan <dir>` with NO `--retrieved` must detect the Go
 /// source, run goindex itself, and feed the packets into the pipeline. Requires
 /// a `go` toolchain to build the helper; if `go` is absent the test is skipped
@@ -473,8 +539,8 @@ fn scan_without_retrieved_runs_the_go_helper() {
     // Build goindex from source so the test exercises a real helper run.
     let dir = tempfile::tempdir().unwrap();
     let goindex_bin = dir.path().join("goindex");
-    let build = Command::new("go")
-        .args(["build", "-o"])
+    let build = go_build_command()
+        .args(["-o"])
         .arg(&goindex_bin)
         .arg(".")
         .current_dir(&goindex_src)
@@ -1059,8 +1125,8 @@ fn build_goindex(dir: &std::path::Path) -> Option<std::path::PathBuf> {
     let workspace = manifest.parent().and_then(|p| p.parent()).unwrap();
     let goindex_src = workspace.join("helpers").join("goindex");
     let goindex_bin = dir.join("goindex");
-    match Command::new("go")
-        .args(["build", "-o"])
+    match go_build_command()
+        .args(["-o"])
         .arg(&goindex_bin)
         .arg(".")
         .current_dir(&goindex_src)
@@ -1264,6 +1330,51 @@ fn wait_for_indexed(index_dir: &std::path::Path, cache_dir: &std::path::Path, se
         );
         std::thread::sleep(std::time::Duration::from_millis(500));
     }
+}
+
+/// An index written before the redb 2 -> 4 bump is in a file format the new
+/// engine refuses to open. Every user has one, so the first command after an
+/// upgrade must work AND say why the index is cold, not fail with the storage
+/// engine's "manual upgrade required".
+#[test]
+fn index_status_rebuilds_an_old_format_index_and_says_so() {
+    use std::io::Read;
+    let dir = tempfile::tempdir().unwrap();
+    let index_dir = dir.path().join("index");
+    std::fs::create_dir_all(&index_dir).unwrap();
+    // A real index written by redb 2.6.3; shared with the rvl-index tests.
+    let gz = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../rvl-index/tests/testdata/packets-redb2.redb.gz");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(std::fs::File::open(gz).unwrap())
+        .read_to_end(&mut bytes)
+        .unwrap();
+    std::fs::write(index_dir.join("packets.redb"), bytes).unwrap();
+
+    let status = || {
+        bin()
+            .args(["index", "status"])
+            .env("RVL_INDEX_DIR", &index_dir)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .output()
+            .expect("failed to run rvl")
+    };
+    let out = status();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "status must succeed: {stderr}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).starts_with("0 file(s) indexed"),
+        "a rebuilt index is empty"
+    );
+    assert!(
+        stderr.contains("older on-disk format") && stderr.contains("rebuilt"),
+        "the rebuild must be reported, got: {stderr}"
+    );
+
+    // Once rebuilt, the note does not repeat.
+    let again = status();
+    assert!(again.status.success());
+    assert!(!String::from_utf8_lossy(&again.stderr).contains("rebuilt"));
 }
 
 /// The detached child's log, or a marker when it never wrote one. A detached
@@ -1581,11 +1692,12 @@ fn scan_runs_the_prometheus_family_and_surfaces_missing_for_and_severity() {
         stdout.contains("RC-001"),
         "the seed spec's control rides into the ladder: {stdout}"
     );
-    // The sloth file contributes packets (unspecced: abstentions), and the
-    // alertmanager config is identified without being inventoried.
+    // The sloth file and the alertmanager config contribute packets
+    // (unspecced: abstentions). Alertmanager is an inventoried family,
+    // so it is no longer sighted as an unsupported format.
     assert!(
-        stdout.contains("unsupported config formats sighted: alertmanager (1)"),
-        "alertmanager identity sighting: {stdout}"
+        !stdout.contains("unsupported config formats sighted"),
+        "alertmanager is a supported format: {stdout}"
     );
 }
 
@@ -1677,6 +1789,108 @@ fn scan_runs_the_terraform_family_with_seed_specs() {
     assert!(
         !stdout.contains("unsupported config formats sighted: terraform"),
         "supported formats must not be sighted: {stdout}"
+    );
+}
+
+/// A repo with NO supported language: a planted (fake) token so the content
+/// lane has a finding, and Terraform with an unpinned provider and no state
+/// backend. This is the content-only early return in `run_scan`.
+fn write_content_only_terraform_repo(dir: &std::path::Path) -> std::path::PathBuf {
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    // Fake token, assembled so no token-shaped literal sits in this source.
+    let token = ["ghp", "_", "AbCd1234EfGh5678IjKl9012MnOp3456QrSt"].concat();
+    std::fs::write(repo.join("prod.env"), format!("GH_TOKEN=\"{token}\"\n")).unwrap();
+    std::fs::write(
+        repo.join("main.tf"),
+        "terraform {\n  required_providers {\n    aws = { source = \"hashicorp/aws\" }\n  }\n}\n",
+    )
+    .unwrap();
+    repo
+}
+
+/// the content-only path used to return before any spec cache
+/// was resolved, so the config lane never ran on the repos it was built for
+/// (pure terraform/.env trees). Both lanes must report in one scan.
+#[test]
+fn content_only_repo_runs_the_config_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = write_content_only_terraform_repo(dir.path());
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, r#"{
+        "apis":[],
+        "configs":[],
+        "config_keys":[
+            {"format":"terraform","key":"provider.version-constraint","expect":{"kind":"present"},"confidence":0.9,"control":"RC-045","severity":"medium","fix":"pin provider versions in required_providers","rationale":"an unconstrained provider floats to the newest release"},
+            {"format":"terraform","key":"terraform.backend","expect":{"kind":"present"},"confidence":0.9,"control":"RC-030","severity":"medium","fix":"configure a remote state backend in the terraform block","rationale":"local state cannot be shared, locked, or recovered"}
+        ]
+    }"#).unwrap();
+    let out = bin()
+        .arg("scan")
+        .arg(&repo)
+        .arg("--specs-file")
+        .arg(&specs)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    // The content lane still reports and still blocks...
+    assert_eq!(
+        out.status.code(),
+        Some(EXIT_BLOCKED),
+        "the planted token must still block: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("secret.github_token"),
+        "content lane must still report: {stdout}"
+    );
+    // ...and the config lane now runs beside it.
+    assert!(
+        stdout.contains("terraform provider.version-constraint"),
+        "unpinned provider must surface on the content-only path: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("terraform terraform.backend"),
+        "missing remote state must surface on the content-only path: {stdout}"
+    );
+    assert!(
+        stdout.contains("RC-030"),
+        "the config spec's control rides into the ladder: {stdout}"
+    );
+    assert!(
+        stdout.contains("settings resolved"),
+        "config coverage line: {stdout}"
+    );
+}
+
+/// With no spec cache at all the config lane cannot run, but that must not
+/// cost the content lane its verdict (a fresh install must still catch a
+/// committed token), and the skipped lane must be named, not left silent.
+#[test]
+fn content_only_repo_without_a_spec_cache_still_blocks_and_names_the_skipped_lane() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = write_content_only_terraform_repo(dir.path());
+    let out = bin()
+        .arg("scan")
+        .arg(&repo)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(EXIT_BLOCKED),
+        "a missing spec cache must not cost the content lane its verdict: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("secret.github_token"),
+        "content lane must still report: {stdout}"
+    );
+    assert!(
+        stderr.contains("config lane did not run"),
+        "the skipped lane must be named on stderr: {stderr}"
     );
 }
 
@@ -2014,6 +2228,526 @@ fn scan_surfaces_emission_findings_and_keeps_them_out_of_g1_coverage() {
     assert_eq!(rows.len(), 1, "only G1 findings belong in --out: {rows:?}");
 }
 
+// --- misuse lane (error handling and async misuse) ---
+
+/// A `--retrieved` stream carrying misuse-shape packets surfaces one advisory
+/// `misuse.<class>` item per class, under the control its spec names. An
+/// identity the spec allows is not a finding, a class with no spec is not
+/// judged, and the packets stay out of the G1 site count and `--out` rows.
+#[test]
+fn scan_surfaces_misuse_shapes_and_keeps_them_out_of_g1_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("svc");
+    std::fs::create_dir_all(&src).unwrap();
+    let db_go = src.join("db.go");
+    std::fs::write(&db_go, "package svc\n\nfunc q() { tx.Query(ctx, q) }\n").unwrap();
+    let db = db_go.to_str().unwrap();
+
+    let misuse_packet = |line: u32, class: &str, identity: &str, count: u32| {
+        format!(
+            r#"{{"snapshot_id":"fx","file_path":{db:?},"line_number":{line},"symbol":"f{line}","func":"x","client_type":{identity:?},"site_kind":"misuse_shape","const_args":[{{"index":0,"name":"misuse_class","value":{class:?},"how":"aggregate"}},{{"index":0,"name":"misuse_count","value":"{count}","how":"aggregate"}}],"lang":"go"}}"#
+        )
+    };
+    let packets = dir.path().join("retrieved.jsonl");
+    std::fs::write(
+        &packets,
+        [
+            format!(
+                r#"{{"snapshot_id":"fx","file_path":{db:?},"line_number":10,"func":"Query","client_type":"github.com/jackc/pgx/v5.Tx","snippet":"tx.Query(ctx, q)","lang":"go"}}"#
+            ),
+            misuse_packet(20, "discarded_error", "os.Remove", 2),
+            misuse_packet(30, "discarded_error", "encoding/json.Unmarshal", 1),
+            // An identity the spec allows: not a finding, not counted.
+            misuse_packet(40, "discarded_error", "os.File.Close", 7),
+            // A class no spec names: not judged.
+            misuse_packet(50, "missing_await", "coroutine", 1),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, concat!(
+        r#"{"apis":[{"type":"github.com/jackc/pgx/v5.Tx","method":"Query","site_count":1,"blocking":"yes","bounded_by":["context"],"confidence":0.95,"rationale":"pgx query blocks"}],"#,
+        r#""configs":[],"#,
+        r#""misuse_shapes":["#,
+        r#"{"class":"discarded_error","type":"*","control":"RC-029","role":"violates","confidence":0.9,"rationale":"a discarded error hides a failure"},"#,
+        r#"{"class":"discarded_error","type":"os.File.Close","role":"allowed","confidence":0.9,"rationale":"Close on a file opened for reading"}"#,
+        r#"]}"#,
+    )).unwrap();
+
+    let out_path = dir.path().join("findings.json");
+    let out = bin()
+        .args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout} {stderr}");
+
+    assert!(
+        stdout.contains("misuse.discarded_error") && stdout.contains("3 error value(s)"),
+        "the two judged identities collapse into one finding of 3, the allowed one is left out: {stdout}"
+    );
+    assert!(
+        stdout.contains("RC-029"),
+        "the finding carries the control its spec names: {stdout}"
+    );
+    assert!(
+        !stdout.contains("misuse.missing_await"),
+        "a class with no spec is not judged: {stdout}"
+    );
+    assert!(
+        !stdout.contains("BLOCKING"),
+        "misuse findings are advisory: {stdout}"
+    );
+    assert!(
+        stdout.contains("sites 1 "),
+        "misuse packets leaked into the G1 site list: {stdout}"
+    );
+    let rows: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let rows = rows["sites"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "only G1 findings belong in --out: {rows:?}");
+}
+
+/// The hand-authored SEED misuse-shape corpus (test-grade).
+fn misuse_seed_specs() -> std::path::PathBuf {
+    manifest_dir()
+        .join("tests")
+        .join("fixtures")
+        .join("misuse_seed_specs.json")
+}
+
+/// Go, live end to end: goindex inventories the misuse fixture's discarded
+/// errors, the seed specs judge them, and the ladder surfaces one advisory
+/// item. The count pins the rules: only an error-typed discard is counted, a
+/// tuple and a parallel assignment count each error, and the identity the
+/// seed allows (`os.File.Close`) is left out.
+#[test]
+fn live_go_scan_surfaces_discarded_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(goindex_bin) = build_goindex(dir.path()) else {
+        return;
+    };
+    let out = bin()
+        .arg("scan")
+        .arg(goindex_fixture().with_file_name("misusefixture"))
+        .arg("--specs-file")
+        .arg(misuse_seed_specs())
+        .env("RVL_GOINDEX", &goindex_bin)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("misuse.discarded_error")
+            && stdout.contains("7 error value(s) are assigned to a discard, in 5 function(s)"),
+        "eight discards, one of them an allowed Close: {stdout}"
+    );
+    assert!(
+        stdout.contains("RC-029"),
+        "the finding carries the control its spec names: {stdout}"
+    );
+    assert!(
+        !stdout.contains("BLOCKING"),
+        "misuse findings are advisory: {stdout}"
+    );
+}
+
+/// Python, live end to end: pyindex inventories the misuse fixture, and the
+/// seed specs judge it. One item per class, each with the total count. The
+/// counts pin the rules that keep the lane honest: a handler that re-raises
+/// and a handler the emission lane counts as a swallow are not overbroad
+/// catches, a call handed to a worker is not on the event loop, a held task
+/// is not forgotten, and an awaited or returned coroutine is not missing its
+/// await.
+#[test]
+fn live_python_scan_surfaces_misuse_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let pyindex = helpers_dir().join("pyindex");
+    let out = bin()
+        .arg("scan")
+        .arg(pyindex.join("testdata").join("fixture_misuse"))
+        .arg("--specs-file")
+        .arg(misuse_seed_specs())
+        .env("RVL_PYINDEX", pyindex.join("pyindex.py"))
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout}\n{stderr}");
+    for (class, why) in [
+        (
+            "misuse.overbroad_catch",
+            "4 handler(s) catch the root exception type and do not re-raise, in 3 function(s)",
+        ),
+        (
+            "misuse.blocking_in_async",
+            "4 blocking call(s) inside an async function, in 1 function(s)",
+        ),
+        (
+            "misuse.sync_over_async",
+            "3 synchronous wait(s) on async work inside an async function, in 1 function(s)",
+        ),
+        (
+            "misuse.fire_and_forget",
+            "2 async task(s) are started and the result is not held, in 1 function(s)",
+        ),
+        (
+            "misuse.missing_await",
+            "3 async call(s) are never awaited, in 2 function(s)",
+        ),
+    ] {
+        assert!(
+            stdout.contains(class) && stdout.contains(why),
+            "want {class}: {why}\n{stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("BLOCKING"),
+        "misuse findings are advisory: {stdout}"
+    );
+}
+
+/// Go, live end to end, for the local shapes: a retry delay, SQL text built
+/// in a query call, print-style output and a latency metric that is not a
+/// histogram. The counts pin what must NOT be reported: a jittered delay, a
+/// delay that a function computes, a loop over items, a poll interval, a
+/// query with a parameter, SQL text from another statement, a write to a
+/// writer, and a gauge that is not a latency.
+#[test]
+fn live_go_scan_surfaces_local_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(goindex_bin) = build_goindex(dir.path()) else {
+        return;
+    };
+    let out = bin()
+        .arg("scan")
+        .arg(goindex_fixture().with_file_name("misusefixture"))
+        .arg("--specs-file")
+        .arg(misuse_seed_specs())
+        .env("RVL_GOINDEX", &goindex_bin)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout}\n{stderr}");
+    for (class, why, control) in [
+        (
+            "misuse.retry_shape",
+            "6 retry delay shape(s) with a constant delay, no random term or no limit on \
+             attempts, in 5 function(s)",
+            "RC-022",
+        ),
+        (
+            "misuse.sql_concat_in_call",
+            "2 query call(s) take SQL text that is built in the call, in 2 function(s)",
+            "RC-029",
+        ),
+        (
+            "misuse.print_logging",
+            "4 print-style output call(s), in 1 function(s)",
+            "RC-029",
+        ),
+        (
+            "misuse.latency_scalar_metric",
+            "3 latency metric(s) are registered as a gauge or a counter, in 2 function(s)",
+            "RC-026",
+        ),
+    ] {
+        assert!(
+            stdout.contains(class) && stdout.contains(why) && stdout.contains(control),
+            "want {class}: {why} ({control})\n{stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("misuse.loop_variable_query"),
+        "goindex has no loop-variable query form: {stdout}"
+    );
+    assert!(
+        !stdout.contains("BLOCKING"),
+        "misuse findings are advisory: {stdout}"
+    );
+}
+
+/// Python, live end to end, for the local shapes. The counts pin the same
+/// limits as the Go test, and two more: a query method on a name that is not
+/// the loop variable is not reported, and a `print` to a file object is a
+/// write.
+#[test]
+fn live_python_scan_surfaces_local_shapes() {
+    let dir = tempfile::tempdir().unwrap();
+    let pyindex = helpers_dir().join("pyindex");
+    let out = bin()
+        .arg("scan")
+        .arg(pyindex.join("testdata").join("fixture_misuse"))
+        .arg("--specs-file")
+        .arg(misuse_seed_specs())
+        .env("RVL_PYINDEX", pyindex.join("pyindex.py"))
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout}\n{stderr}");
+    for (class, why, control) in [
+        (
+            "misuse.retry_shape",
+            "9 retry delay shape(s) with a constant delay, no random term or no limit on \
+             attempts, in 7 function(s)",
+            "RC-022",
+        ),
+        (
+            "misuse.loop_variable_query",
+            "4 query call(s) on a relation of a loop variable, in 3 function(s)",
+            "RC-073",
+        ),
+        (
+            "misuse.sql_concat_in_call",
+            "5 query call(s) take SQL text that is built in the call, in 2 function(s)",
+            "RC-029",
+        ),
+        (
+            "misuse.print_logging",
+            "2 print-style output call(s), in 1 function(s)",
+            "RC-029",
+        ),
+        (
+            "misuse.latency_scalar_metric",
+            "2 latency metric(s) are registered as a gauge or a counter, in 1 function(s)",
+            "RC-026",
+        ),
+    ] {
+        assert!(
+            stdout.contains(class) && stdout.contains(why) && stdout.contains(control),
+            "want {class}: {why} ({control})\n{stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("BLOCKING"),
+        "misuse findings are advisory: {stdout}"
+    );
+}
+
+// --- construction-bounds lane (pool, queue, cache, whole-body read) ---
+
+/// A `--retrieved` stream carrying unsized-construction packets surfaces one
+/// advisory `unsized.<class>` item per class with an unbounded construction,
+/// under the control its spec names. A bound set through a non-constant is
+/// credited, and the packets stay out of the G1 site count and `--out` rows.
+#[test]
+fn scan_surfaces_unsized_constructions_and_keeps_them_out_of_g1_coverage() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("svc");
+    std::fs::create_dir_all(&src).unwrap();
+    let db_go = src.join("db.go");
+    std::fs::write(&db_go, "package svc\n\nfunc q() { tx.Query(ctx, q) }\n").unwrap();
+    let db = db_go.to_str().unwrap();
+
+    let unsized_packet = |line: u32, t: &str, class: &str, seen: &str| {
+        format!(
+            r#"{{"snapshot_id":"fx","file_path":{db:?},"line_number":{line},"symbol":"open","func":"New","client_type":{t:?},"site_kind":"unsized_construction","const_args":[{{"index":0,"name":"bound_class","value":{class:?},"how":"aggregate"}}{seen}],"lang":"go"}}"#
+        )
+    };
+    let packets = dir.path().join("retrieved.jsonl");
+    std::fs::write(
+        &packets,
+        [
+            format!(
+                r#"{{"snapshot_id":"fx","file_path":{db:?},"line_number":10,"func":"Query","client_type":"github.com/jackc/pgx/v5.Tx","snippet":"tx.Query(ctx, q)","lang":"go"}}"#
+            ),
+            // A pool with no setter: unbounded.
+            unsized_packet(20, "database/sql.DB", "pool", ""),
+            // A pool bounded through a non-constant: a name, credited.
+            unsized_packet(
+                30,
+                "database/sql.DB",
+                "pool",
+                r#",{"index":0,"name":"SetMaxOpenConns","value":"cfg.Max","how":"name"}"#,
+            ),
+            // A read wrapped in a limiter: bounded, so no `unsized.read`.
+            unsized_packet(
+                40,
+                "io.ReadAll",
+                "read",
+                r#",{"index":0,"name":"io.LimitReader","value":"","how":"call"}"#,
+            ),
+            // A cache no spec names: not judged.
+            unsized_packet(50, "example.com/x.Cache", "cache", ""),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, concat!(
+        r#"{"apis":[{"type":"github.com/jackc/pgx/v5.Tx","method":"Query","site_count":1,"blocking":"yes","bounded_by":["context"],"confidence":0.95,"rationale":"pgx query blocks"}],"#,
+        r#""configs":[],"#,
+        r#""construction_bounds":["#,
+        r#"{"type":"database/sql.DB","class":"pool","control":"RC-055","bounded_by":["SetMaxOpenConns"],"unbounded_values":["0"],"confidence":0.9,"rationale":"sql.DB opens connections without limit by default"},"#,
+        r#"{"type":"io.ReadAll","class":"read","control":"RC-067","bounded_by":["io.LimitReader","net/http.MaxBytesReader"],"confidence":0.9,"rationale":"ReadAll reads until EOF"}"#,
+        r#"]}"#,
+    )).unwrap();
+
+    let out_path = dir.path().join("findings.json");
+    let out = bin()
+        .args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout} {stderr}");
+
+    assert!(
+        stdout.contains("unsized.pool") && stdout.contains("1 of 2 connection pool(s)"),
+        "the unbounded pool must surface, and the named bound must be credited: {stdout}"
+    );
+    assert!(
+        stdout.contains("RC-055"),
+        "the finding carries the control its spec names: {stdout}"
+    );
+    assert!(
+        !stdout.contains("unsized.read") && !stdout.contains("unsized.cache"),
+        "a bounded read and an unspecced cache are not findings: {stdout}"
+    );
+    assert!(
+        !stdout.contains("cfg.Max"),
+        "a non-constant bound is a name, its value is never reported: {stdout}"
+    );
+    assert!(
+        !stdout.contains("BLOCKING"),
+        "construction-bound findings are advisory: {stdout}"
+    );
+    assert!(
+        stdout.contains("sites 1 "),
+        "unsized-construction packets leaked into the G1 site list: {stdout}"
+    );
+    let rows: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let rows = rows["sites"].as_array().unwrap();
+    assert_eq!(rows.len(), 1, "only G1 findings belong in --out: {rows:?}");
+}
+
+/// The hand-authored SEED construction-bound corpus (test-grade).
+fn construction_bound_seed_specs() -> std::path::PathBuf {
+    manifest_dir()
+        .join("tests")
+        .join("fixtures")
+        .join("construction_bound_seed_specs.json")
+}
+
+/// Go, live end to end: goindex inventories the bounds fixture's pools, caches
+/// and whole-body reads, the seed specs judge them, and the ladder surfaces
+/// one advisory item per class. The counts pin the three rules that keep the
+/// lane honest: a non-constant bound is credited, a value that leaves the
+/// function with a setter on its type elsewhere is not a finding, and an
+/// unbuffered channel is not a queue.
+#[test]
+fn live_go_scan_surfaces_unsized_constructions() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(goindex_bin) = build_goindex(dir.path()) else {
+        return;
+    };
+    let fixture = goindex_fixture().with_file_name("boundsfixture");
+    let out = bin()
+        .arg("scan")
+        .arg(fixture)
+        .arg("--specs-file")
+        .arg(construction_bound_seed_specs())
+        .env("RVL_GOINDEX", &goindex_bin)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout}\n{stderr}");
+    // Seven sql.Open calls: one unbounded in scope, two bounded (a literal
+    // and a name), four that leave the function and abstain.
+    assert!(
+        stdout.contains("unsized.pool") && stdout.contains("1 of 7 connection pool(s)"),
+        "only the in-scope unbounded pool is a finding: {stdout}"
+    );
+    assert!(
+        stdout.contains("unsized.cache") && stdout.contains("1 of 3 cache(s)"),
+        "only the NoExpiration cache is a finding: {stdout}"
+    );
+    assert!(
+        stdout.contains("unsized.read") && stdout.contains("2 of 5 whole-body read(s)"),
+        "the bare body and the bufio-wrapped body are findings, the three limited reads are not: {stdout}"
+    );
+    assert!(
+        !stdout.contains("unsized.queue"),
+        "make(chan T) is a rendezvous, not an unbounded queue: {stdout}"
+    );
+    assert!(
+        !stdout.contains("BLOCKING"),
+        "construction-bound findings are advisory: {stdout}"
+    );
+}
+
+/// Python, live end to end: pyindex inventories the bounds fixture's queues,
+/// pools and caches, and the seed specs judge them. The counts pin the rules:
+/// a literal 0 or None is "no limit", a non-constant is credited, `**opts` and
+/// a finite library default are not findings.
+#[test]
+fn live_python_scan_surfaces_unsized_constructions() {
+    let dir = tempfile::tempdir().unwrap();
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        eprintln!("SKIP live_python_scan_surfaces_unsized_constructions: no python3");
+        return;
+    }
+    let pyindex = helpers_dir().join("pyindex");
+    let out = bin()
+        .arg("scan")
+        .arg(pyindex.join("testdata").join("fixture_bounds"))
+        .arg("--specs-file")
+        .arg(construction_bound_seed_specs())
+        .env("RVL_PYINDEX", pyindex.join("pyindex.py"))
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("unsized.queue") && stdout.contains("3 of 8 queue(s)"),
+        "Queue(), Queue(maxsize=0) and deque() are the unbounded queues: {stdout}"
+    );
+    assert!(
+        stdout.contains("unsized.pool") && stdout.contains("1 of 2 connection pool(s)"),
+        "the bare ConnectionPool() is the unbounded pool: {stdout}"
+    );
+    assert!(
+        stdout.contains("unsized.cache") && stdout.contains("2 of 3 cache(s)"),
+        "lru_cache(maxsize=None) and functools.cache are unbounded, bare lru_cache is not: {stdout}"
+    );
+    assert!(
+        !stdout.contains("settings."),
+        "a non-constant bound is a name, its text is never reported as a value: {stdout}"
+    );
+}
+
 fn g4_seed_specs() -> std::path::PathBuf {
     manifest_dir()
         .join("tests")
@@ -2312,6 +3046,94 @@ fn cindex_helper(test: &str) -> Option<std::path::PathBuf> {
     }
 }
 
+/// Copy a fixture tree into a scratch directory the test can edit.
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for entry in std::fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let dest = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &dest);
+        } else {
+            std::fs::copy(entry.path(), &dest).unwrap();
+        }
+    }
+}
+
+/// Header -> TU invalidation, end to end with the real cindex.
+/// A header edit changes no `.c` file, so the hash gate alone reused every
+/// TU. The index now holds each TU's include list: the edit re-parses the
+/// TUs that include the header, and a header named to `--files` (what the
+/// background warm passes) maps to those TUs.
+#[test]
+fn a_c_header_edit_re_parses_the_tus_that_include_it() {
+    let Some(cindex) = cindex_helper("a_c_header_edit_re_parses_the_tus_that_include_it") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = manifest_dir();
+    let workspace = manifest.parent().and_then(|p| p.parent()).unwrap();
+    let repo = dir.path().join("repo");
+    copy_tree(
+        &workspace
+            .join("crates")
+            .join("cindex")
+            .join("testdata")
+            .join("fixture-fd"),
+        &repo,
+    );
+    let reindex = |files: Option<&str>| -> String {
+        let mut cmd = bin();
+        cmd.args(["index", "reindex"]).arg(&repo);
+        if let Some(files) = files {
+            cmd.args(["--files", files]);
+        }
+        let out = cmd
+            .env("RVL_CINDEX", &cindex)
+            .env("RVL_INDEX_DIR", dir.path().join("index"))
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .output()
+            .expect("failed to run rvl");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            out.status.success(),
+            "reindex failed: {stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    };
+    let header = repo.join("include").join("proto.h");
+    let edit = |note: &str| {
+        let mut text = std::fs::read_to_string(&header).unwrap();
+        text.push_str(&format!("/* {note} */\n"));
+        std::fs::write(&header, text).unwrap();
+    };
+
+    let cold = reindex(None);
+    assert!(cold.contains("retrieved 2 changed"), "{cold}");
+    let warm = reindex(None);
+    assert!(warm.contains("reused 2 unchanged, retrieved 0"), "{warm}");
+
+    // Both TUs include proto.h: its edit makes both stale.
+    edit("first edit");
+    let after_edit = reindex(None);
+    assert!(
+        after_edit.contains("reused 0 unchanged, retrieved 2 changed"),
+        "a header edit must re-parse the TUs that include it: {after_edit}"
+    );
+
+    // The background warm names the changed file. The two TUs come in
+    // through the index's include graph (the third file is the header).
+    edit("second edit");
+    let named = reindex(Some("include/proto.h"));
+    assert!(named.contains("retrieved 3 changed"), "{named}");
+    let settled = reindex(None);
+    assert!(
+        settled.contains("reused 2 unchanged, retrieved 0"),
+        "{settled}"
+    );
+}
+
 /// C e2e: cindex retrieves the compile-db fixture LIVE (detection via
 /// compile_commands.json, helper via RVL_CINDEX), the seed specs judge
 /// the C identities, and the judgments map the surfaced classes to RC-019 /
@@ -2392,6 +3214,102 @@ fn scan_decides_c_sites_end_to_end_with_seed_specs() {
     assert!(
         stdout.contains("RC-022"),
         "the hiredis retry class must surface control-mapped: {stdout}"
+    );
+}
+
+/// C G3 e2e: the `pthread_create` registration cindex emits as
+/// a background_job site is decided by the job-altitude seed spec and by
+/// nothing else. The seed is `depends` (the retriever does no loop-body
+/// analysis), so the site routes to per-site judgment.
+#[test]
+fn scan_decides_c_background_job_sites_end_to_end() {
+    let Some(cindex) = cindex_helper("scan_decides_c_background_job_sites_end_to_end") else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = manifest_dir();
+    let workspace = manifest.parent().and_then(|p| p.parent()).unwrap();
+    let fixture = workspace
+        .join("crates")
+        .join("cindex")
+        .join("testdata")
+        .join("fixture-c");
+    let out_path = dir.path().join("findings.json");
+    let out = bin()
+        .arg("scan")
+        .arg(&fixture)
+        .arg("--specs-file")
+        .arg(manifest.join("tests/fixtures/c_seed_specs.json"))
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CINDEX", &cindex)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    assert!(
+        scan_reached_a_verdict(&out) || out.status.code() == Some(1),
+        "scan errored: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rows: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let rows = rows["sites"]
+        .as_array()
+        .expect("sites must be an array")
+        .clone();
+    let workers = verdicts_for(&rows, "src/workers.c");
+    assert_eq!(workers.len(), 1, "one registration site: {workers:?}");
+    assert!(
+        workers[0].0 == "abstain" && workers[0].1.contains("depends"),
+        "the thread start must abstain on the depends spec: {workers:?}"
+    );
+}
+
+/// C G2, live end to end: cindex inventories the civetweb and
+/// mongoose registrations as server entries, rvl routes them to the G2 lane
+/// and keeps them out of the G1 site count. The fixture registers `/healthz`,
+/// so RC-020 is satisfied and stays off the ladder; it attaches no rate
+/// limiter, so RC-069 surfaces.
+#[test]
+fn live_c_scan_judges_civetweb_and_mongoose_server_entries() {
+    let Some(cindex) = cindex_helper("live_c_scan_judges_civetweb_and_mongoose_server_entries")
+    else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = manifest_dir();
+    let workspace = manifest.parent().and_then(|p| p.parent()).unwrap();
+    let fixture = workspace
+        .join("crates")
+        .join("cindex")
+        .join("testdata")
+        .join("fixture-server");
+    let specs = dir.path().join("server_specs.json");
+    std::fs::write(&specs, SERVER_SPECS_SEED).unwrap();
+    let out = bin()
+        .arg("scan")
+        .arg(&fixture)
+        .arg("--specs-file")
+        .arg(&specs)
+        .env("RVL_CINDEX", &cindex)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "scan failed: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("sites 0") && stdout.contains("server-entry 5"),
+        "the five registrations are server entries, not G1 sites: {stdout}"
+    );
+    assert!(
+        !stdout.contains("RC-020"),
+        "the registered /healthz endpoint satisfies the health control: {stdout}"
+    );
+    assert!(
+        stdout.contains("RC-069"),
+        "no rate limiter is attached, so RC-069 must surface: {stdout}"
     );
 }
 
@@ -6081,24 +6999,13 @@ fn an_unstaged_edit_cannot_block_a_pre_commit_scan() {
     );
 }
 
-/// PARTIAL STAGING, and the limit of this fix stated out loud. The staged hunk
-/// puts the file in scope; the retrievers still read WORKING-TREE bytes, so the
-/// unstaged hunk is judged too. That is a known gap — what the scan must never
-/// do is carry it silently, so it names the partially staged files.
-#[test]
-fn a_partially_staged_file_is_reported_as_judged_on_working_tree_bytes() {
-    let dir = tempfile::tempdir().unwrap();
-    let root = git_repo_with_pre_existing_blocking_finding(dir.path());
-    std::fs::write(root.join("half.py"), "VALUE = 1\n").unwrap();
-    stage(&root, &["add", "half.py"]);
-    // Further edit, deliberately NOT staged.
-    std::fs::write(root.join("half.py"), "VALUE = 1\nOTHER = 2\n").unwrap();
-    let specs = dir.path().join("specs.json");
+/// Run the pre-commit gate over `root`, exactly as the installed shim does.
+fn pre_commit_gate(dir: &std::path::Path, root: &std::path::Path) -> std::process::Output {
+    let specs = dir.join("specs.json");
     std::fs::write(&specs, r#"{"apis":[],"configs":[]}"#).unwrap();
-
-    let out = bin()
+    bin()
         .arg("scan")
-        .arg(&root)
+        .arg(root)
         .args([
             "--incremental",
             "--changed-only",
@@ -6107,17 +7014,117 @@ fn a_partially_staged_file_is_reported_as_judged_on_working_tree_bytes() {
             "--specs-file",
         ])
         .arg(&specs)
-        .env("RVL_CACHE_DIR", dir.path().join("cache"))
-        .env("RVL_INDEX_DIR", dir.path().join("index"))
-        .env("HOME", dir.path().join("home"))
+        .env("RVL_CACHE_DIR", dir.join("cache"))
+        .env("RVL_INDEX_DIR", dir.join("index"))
+        .env("HOME", dir.join("home"))
+        .env_remove("RVL_FORCE")
         .output()
-        .expect("failed to run rvl");
+        .expect("failed to run rvl")
+}
+
+/// PARTIAL STAGING IS REFUSED. The staged hunk puts the file in
+/// scope, but every lane reads WORKING-TREE bytes, so the scan would judge
+/// content that is not the content being committed. That used to be a note on
+/// stderr over a verdict the commit did not earn; it is now an error. Exit 1,
+/// not `EXIT_BLOCKED`: the code was never judged.
+#[test]
+fn a_partially_staged_file_is_refused_not_judged_on_working_tree_bytes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = git_repo_with_pre_existing_blocking_finding(dir.path());
+    std::fs::write(root.join("half.py"), "VALUE = 1\n").unwrap();
+    stage(&root, &["add", "half.py"]);
+    // Further edit, deliberately NOT staged.
+    std::fs::write(root.join("half.py"), "VALUE = 1\nOTHER = 2\n").unwrap();
+
+    let out = pre_commit_gate(dir.path(), &root);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a partially staged file must fail the gate as 'not judged':\n{stdout}\n{stderr}"
+    );
     assert!(
         stderr.contains("half.py") && stderr.contains("unstaged edits"),
-        "a partially staged file must be named, not silently judged on \
-         working-tree bytes: {stderr}"
+        "the refusal must name the partially staged file: {stderr}"
     );
+    assert!(
+        stderr.contains("git stash --keep-index"),
+        "the refusal must say how to get the staged content judged: {stderr}"
+    );
+    assert!(
+        !stdout.contains("commit clean"),
+        "a refused scan must not print a verdict: {stdout}"
+    );
+}
+
+/// THE RACE THE REFUSAL CLOSES. The author stages a secret, then deletes it
+/// from the working tree without staging the deletion. The working tree is
+/// clean, the commit is not. A gate that read working-tree bytes passed this
+/// commit; the verdict must never be `0` here.
+#[test]
+fn a_staged_secret_hidden_by_an_unstaged_edit_cannot_pass_the_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = git_repo_with_pre_existing_blocking_finding(dir.path());
+    std::fs::write(
+        root.join("leak.py"),
+        "GITHUB_TOKEN = \"ghp_SG7jb0Qq2ZrvlScAn9xKdTm4Wp6Yh1Bc3Nf5\"\n",
+    )
+    .unwrap();
+    stage(&root, &["add", "leak.py"]);
+    std::fs::write(root.join("leak.py"), "VALUE = 1\n").unwrap();
+
+    let out = pre_commit_gate(dir.path(), &root);
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "the staged secret is what gets committed; a clean working tree must \
+         not buy a clean verdict:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The refusal is scoped to the gap, not to staging in general: once the
+/// working tree and the index agree on the file, the same commit is judged.
+#[test]
+fn a_fully_staged_file_is_still_judged_by_the_pre_commit_gate() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = git_repo_with_pre_existing_blocking_finding(dir.path());
+    std::fs::write(root.join("half.py"), "VALUE = 1\n").unwrap();
+    stage(&root, &["add", "half.py"]);
+    std::fs::write(root.join("half.py"), "VALUE = 1\nOTHER = 2\n").unwrap();
+    stage(&root, &["add", "half.py"]);
+
+    let out = pre_commit_gate(dir.path(), &root);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "index and working tree agree, so the scan must run:\n{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// THE REFERENCE CI JOB SHIPS, and the copy in the docs is the file.
+/// docs/gating.md names the required CI check as the guard and
+/// the hook as the fast path; a guard nobody can copy is not a guard.
+#[test]
+fn gating_docs_ship_the_reference_ci_job_verbatim() {
+    let docs = std::path::PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into()),
+    )
+    .join("../../docs");
+    let job = std::fs::read_to_string(docs.join("examples/rvl-gate.yml"))
+        .expect("docs/examples/rvl-gate.yml must exist");
+    let gating = std::fs::read_to_string(docs.join("gating.md")).unwrap();
+    assert!(
+        gating.contains(job.trim_end()),
+        "docs/gating.md must carry docs/examples/rvl-gate.yml verbatim"
+    );
+    for needle in ["pull_request", "merge_group", "--strict", "lang_status"] {
+        assert!(job.contains(needle), "reference job must mention {needle}");
+    }
 }
 
 /// PRE-PUSH picks up the commits in the pushed range, so a finding introduced
@@ -6175,6 +7182,64 @@ fn pre_push_gates_on_the_pushed_range_not_the_working_tree() {
     assert!(
         !stdout.contains("legacy.py"),
         "and the already-pushed file must stay out of scope: {stdout}"
+    );
+    // The verdict and the bypass hint name the operation that was stopped:
+    // both said "commit" here, to someone running `git push`.
+    assert!(
+        stdout.contains("blocking finding to push") && stdout.contains("push blocked; use"),
+        "a blocked pre-push must say push: {stdout}"
+    );
+    assert!(
+        !stdout.contains("to commit") && !stdout.contains("commit blocked"),
+        "a blocked pre-push must not talk about a commit: {stdout}"
+    );
+}
+
+/// The pre-commit half of an earlier change: the same block under `--hook
+/// pre-commit` keeps saying commit.
+#[test]
+fn a_blocked_pre_commit_says_commit() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = git_repo_with_pre_existing_blocking_finding(dir.path());
+    std::fs::write(
+        root.join("new_leak.py"),
+        "GITHUB_TOKEN = \"ghp_SG7jb0Qq2ZrvlScAn9xKdTm4Wp6Yh1Bc3Nf5\"\n",
+    )
+    .unwrap();
+    stage(&root, &["add", "new_leak.py"]);
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, r#"{"apis":[],"configs":[]}"#).unwrap();
+
+    let out = bin()
+        .arg("scan")
+        .arg(&root)
+        .args([
+            "--incremental",
+            "--changed-only",
+            "--hook",
+            "pre-commit",
+            "--specs-file",
+        ])
+        .arg(&specs)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .env("RVL_INDEX_DIR", dir.path().join("index"))
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(EXIT_BLOCKED),
+        "a staged secret must block the commit:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("blocking finding to commit") && stdout.contains("commit blocked; use"),
+        "a blocked pre-commit must say commit: {stdout}"
+    );
+    assert!(
+        !stdout.contains("to push") && !stdout.contains("push blocked"),
+        "a blocked pre-commit must not talk about a push: {stdout}"
     );
 }
 
@@ -6660,6 +7725,163 @@ fn an_empty_dev_spec_file_does_not_raise_the_commercial_corpus_warning() {
     );
     assert!(!stdout.contains("0 API specs"), "{stdout}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The debug-only variable that adds test verifying keys to the pinned keyset.
+/// Mirrors `TEST_KEYSET_ENV` in `crates/rvl/src/keyset.rs`.
+const TEST_KEYSET_ENV: &str = "RVL_TEST_KEYSET_HEX";
+
+/// Sign a commercial-tier envelope carrying `apis` with a fresh key and
+/// install it as the cache under `<root>/cache`. Returns the public half, hex
+/// encoded, which is the only thing a scan needs to trust the result.
+fn install_signed_commercial_tier(root: &std::path::Path, apis: &str) -> String {
+    use base64::Engine;
+    use ed25519_dalek::Signer;
+
+    let signing = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let key_hex = hex::encode(signing.verifying_key().to_bytes());
+    let keyset = rvl_cache::Keyset::from_hex(&[key_hex.as_str()]).unwrap();
+    let bytes = format!(
+        r#"{{"schema":1,"content_version":"{}.1","specs":{{"apis":{apis},"configs":[]}}}}"#,
+        rvl_cache::today_utc()
+    )
+    .into_bytes();
+    let sig = base64::engine::general_purpose::STANDARD.encode(signing.sign(&bytes).to_bytes());
+    let store = rvl_cache::CacheStore::open(&root.join("cache")).unwrap();
+    let outcome = store.install(&bytes, &sig, &keyset);
+    assert!(
+        matches!(outcome, rvl_cache::SyncOutcome::Installed { .. }),
+        "the test envelope must install: {outcome:?}"
+    );
+    key_hex
+}
+
+/// Scan the runtime Python fixture on the SIGNED cache (no `--specs-file`),
+/// trusting `key_hex` through the debug-only seam.
+fn scan_on_the_signed_cache(
+    root: &std::path::Path,
+    packets: &std::path::Path,
+    key_hex: &str,
+) -> std::process::Output {
+    bin()
+        .args(["scan", "--retrieved"])
+        .arg(packets)
+        .env("RVL_CACHE_DIR", root.join("cache"))
+        .env("HOME", root.join("home"))
+        .env(TEST_KEYSET_ENV, key_hex)
+        .output()
+        .expect("failed to run rvl")
+}
+
+/// The positive half, end to end: a commercial tier that verifies
+/// and carries `apis: []` is the 2026-08-19 artifact. `commercial_loaded`
+/// reaches `Coverage.empty_api_corpus` through the `ResolvedScan` tuple, and
+/// until this test only the compiler checked that wiring.
+#[cfg(debug_assertions)]
+#[test]
+fn a_signed_empty_commercial_tier_warns_on_stderr_and_in_coverage() {
+    let (root, packets, _) = write_runtime_python_fixture("signed-empty-corpus");
+    let key_hex = install_signed_commercial_tier(&root, "[]");
+    let out = scan_on_the_signed_cache(&root, &packets, &key_hex);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "the warning is advisory, the exit code is unchanged:\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("warning: the commercial spec cache carries 0 API specs"),
+        "{stderr}"
+    );
+    assert!(
+        stdout.contains("0/1 API surfaces resolved"),
+        "the one site must abstain as no_spec: {stdout}"
+    );
+    assert!(
+        stdout.contains("0 API specs in the commercial spec cache"),
+        "COVERAGE must name the empty corpus: {stdout}"
+    );
+    assert!(
+        stderr.contains(TEST_KEYSET_ENV),
+        "a widened keyset is never quiet: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The contrast: the same signed path with a populated tier says nothing, so
+/// the warning above comes from the empty corpus and not from the seam.
+#[cfg(debug_assertions)]
+#[test]
+fn a_signed_populated_commercial_tier_does_not_warn() {
+    let (root, packets, _) = write_runtime_python_fixture("signed-populated-corpus");
+    let key_hex = install_signed_commercial_tier(
+        &root,
+        r#"[{"type":"requests","method":"get","site_count":1,"blocking":"yes","bounded_by":["call_arg"],"confidence":0.95,"rationale":"requests defaults to no timeout"}]"#,
+    );
+    let out = scan_on_the_signed_cache(&root, &packets, &key_hex);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert_eq!(out.status.code(), Some(0), "{stdout}\n{stderr}");
+    assert!(stdout.contains("1/1 API surfaces resolved"), "{stdout}");
+    assert!(!stderr.contains("0 API specs"), "{stderr}");
+    assert!(!stdout.contains("0 API specs"), "{stdout}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A key outside the keyset is still refused: the seam adds named keys, it
+/// does not turn verification off.
+#[cfg(debug_assertions)]
+#[test]
+fn the_test_keyset_does_not_trust_a_tier_signed_by_another_key() {
+    let (root, packets, _) = write_runtime_python_fixture("signed-other-key");
+    install_signed_commercial_tier(&root, "[]");
+    let other = hex::encode(
+        ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)
+            .verifying_key()
+            .to_bytes(),
+    );
+    let out = scan_on_the_signed_cache(&root, &packets, &other);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("no spec cache tier loadable"), "{stderr}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// THE RELEASE BINARY HAS NO KEYSET OVERRIDE. Runs under `cargo test
+/// --release` only: the variable is not read, so a tier signed by a key
+/// outside the pinned keyset does not load whatever the environment says.
+#[cfg(not(debug_assertions))]
+#[test]
+fn a_release_build_ignores_the_test_keyset_variable() {
+    let (root, packets, _) = write_runtime_python_fixture("release-ignores-keyset");
+    let key_hex = install_signed_commercial_tier(&root, "[]");
+    let out = scan_on_the_signed_cache(&root, &packets, &key_hex);
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("no spec cache tier loadable"), "{stderr}");
+    assert!(!stderr.contains(TEST_KEYSET_ENV), "{stderr}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The seam is gated on `debug_assertions`, so a profile that turns them on
+/// for a shipped build would ship the override. No profile may set the key.
+#[test]
+fn no_cargo_profile_turns_debug_assertions_on() {
+    for rel in ["../../Cargo.toml", "Cargo.toml"] {
+        let path = manifest_dir().join(rel);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let offenders: Vec<&str> = text
+            .lines()
+            .map(str::trim)
+            .filter(|l| l.starts_with("debug-assertions"))
+            .collect();
+        assert!(offenders.is_empty(), "{}: {offenders:?}", path.display());
+    }
 }
 
 // --- node helper heap limit ---

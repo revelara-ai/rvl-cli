@@ -22,6 +22,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"go/constant"
 	"io"
 	"io/fs"
 	"go/ast"
@@ -204,8 +205,10 @@ type RetrievedSite struct {
 	// client-call site; "server_entry" = an HTTP handler/route/middleware
 	// registration (G2); "background_job" = a G3 scheduler/queue
 	// registration or worker-loop entry; "emission_point" = a G4
-	// emission aggregate. Additive default-carrying field within
-	// the v2 packet train — not a schema bump.
+	// emission aggregate; "misuse_shape" = an error-handling
+	// shape aggregate (misuse.go); "unsized_construction" = a pool, cache
+	// or whole-body read built here (bounds.go). Additive default-carrying
+	// field within the v2 packet train — not a schema bump.
 	SiteKind string `json:"site_kind,omitempty"`
 }
 
@@ -578,7 +581,11 @@ var lastRepoConfig RepoConfig
 // The `loaded` result separates a module that HELD no Go from one that could
 // not be READ. False with a nil error means the module matched no packages --
 // it is EMPTY, and the caller must carry on to the next module.
-func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loaded bool, err error) {
+//
+// The census is this module's retrieval denominator (see RetrievalCensus),
+// counted in the same walk that emits the sites so the two cannot disagree
+// about which functions were visited.
+func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, census RetrievalCensus, loaded bool, err error) {
 	pkgs, err := packages.Load(loadConfig(moduleDir), "./...")
 	// A LOAD THAT FAILED IS NOT A SCAN THAT FOUND NOTHING.
 	// This arm used to print "load failed:" and return nil, and main then
@@ -590,13 +597,13 @@ func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loa
 	// returned packages that carry no type information: in both of those Go
 	// source EXISTS and was not read, so both stay errors.
 	if err != nil {
-		return nil, false, fmt.Errorf("go/packages could not load %s: %w", moduleDir, err)
+		return nil, census, false, fmt.Errorf("go/packages could not load %s: %w", moduleDir, err)
 	}
 	// ...BUT NEITHER IS AN EMPTY MODULE A LOAD THAT FAILED. This arm used to
 	// error too, on the reasoning that it was the same fact one depth down. It is
 	// not.
 	if len(pkgs) == 0 {
-		return nil, false, nil
+		return nil, census, false, nil
 	}
 	usable := 0
 	for _, p := range pkgs {
@@ -605,7 +612,7 @@ func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loa
 		}
 	}
 	if usable == 0 {
-		return nil, false, fmt.Errorf(
+		return nil, census, false, fmt.Errorf(
 			"go/packages returned %d package(s) under %s but none carried type information, "+
 				"so no Go source was analysed", len(pkgs), moduleDir)
 	}
@@ -714,16 +721,20 @@ func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loa
 				file, line := rel(p, cl)
 				litsByType[key] = append(litsByType[key],
 					Snippet{File: file, Line: line, Symbol: key, Source: src.text(p, cl, cl)})
-				var fields []string
+				var fields, zeroFields []string
 				for _, el := range cl.Elts {
 					if kv, ok := el.(*ast.KeyValueExpr); ok {
 						if id, ok := kv.Key.(*ast.Ident); ok {
 							fields = append(fields, id.Name)
+							if isConstantZero(p.TypesInfo, kv.Value) {
+								zeroFields = append(zeroFields, id.Name)
+							}
 						}
 					}
 				}
 				if len(fields) > 0 {
 					configFacts = append(configFacts, ConfigFact{Type: key, Fields: fields,
+						ZeroFields: zeroFields,
 						File: file, Line: line, Source: src.text(p, cl, cl)})
 				}
 				return true
@@ -836,6 +847,7 @@ func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loa
 	lastRepoConfig = RepoConfig{Kind: "repo_config", Snapshot: name, Constructions: append(lastRepoConfig.Constructions, configFacts...)}
 
 	var out []RetrievedSite
+	census = newRetrievalCensus()
 	for _, p := range pkgs {
 		if p.TypesInfo == nil {
 			continue
@@ -880,6 +892,9 @@ func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loa
 						return true
 					}
 					callee, _ := info.Uses[sel.Sel].(*types.Func)
+					if callee != nil {
+						census.CallsResolved++
+					}
 					// G2 server-entry registrations are checked FIRST: chi's
 					// r.Get would otherwise collide with the G1 ioMethods
 					// gate and emit a route registration as a client call. A
@@ -898,6 +913,7 @@ func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loa
 							SiteKind:   siteKindServerEntry,
 							Prov:       Provenance{ClientTypeKnown: true},
 						})
+						census.Candidates++
 						return true
 					}
 					if callee == nil {
@@ -907,6 +923,9 @@ func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loa
 					// I/O call (G1); anything else is not a site.
 					jobType := jobFrameworkType(callee)
 					if jobType == "" && !ioMethods[callee.Name()] {
+						if surface, known := knownUnretrieved(callee); known {
+							census.Unretrieved[surface]++
+						}
 						return true
 					}
 					if jobType == "" && len(c.Args) == 0 && (callee.Name() == "Query" ||
@@ -1067,6 +1086,7 @@ func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loa
 						rs.ConstructionScope = "type"
 					}
 					out = append(out, rs)
+					census.Candidates++
 					return true
 				})
 			}
@@ -1075,7 +1095,13 @@ func runRetrieveModule(moduleDir, root, name string) (sites []RetrievedSite, loa
 	// G4 emission inventory: aggregate emission-point packets
 	// ride the same stream, stamped site_kind: "emission_point".
 	out = append(out, collectEmissions(pkgs, src, root, name)...)
-	return out, true, nil
+	// Misuse-shape inventory: discarded error values, stamped
+	// site_kind: "misuse_shape".
+	out = append(out, collectMisuse(pkgs, src, root, name)...)
+	// Unsized-construction inventory: pools, caches and whole-body reads,
+	// stamped site_kind: "unsized_construction".
+	out = append(out, collectUnsized(pkgs, src, root, name)...)
+	return out, census, true, nil
 }
 
 // RepoConfig is repo-scoped, not site-scoped, and that is the point. An
@@ -1087,14 +1113,36 @@ type RepoConfig struct {
 	Kind          string        `json:"kind"`
 	Snapshot      string        `json:"snapshot_id"`
 	Constructions []ConfigFact  `json:"constructions"`
+	// The retrieval denominator, whole-repo: computed before
+	// any --files filter, because goindex loads every module either way.
+	Retrieval []RetrievalCensus `json:"retrieval"`
 }
 
 type ConfigFact struct {
 	Type   string   `json:"type"`
 	Fields []string `json:"fields"`
+	// ZeroFields is the subset of Fields set to a constant zero.
+	// `http.Client{Timeout: 0}` names Timeout and sets no timeout, so the
+	// name alone is not evidence of a bound.
+	ZeroFields []string `json:"zero_fields,omitempty"`
 	File   string   `json:"file"`
 	Line   int      `json:"line"`
 	Source string   `json:"source"`
+}
+
+// isConstantZero reports whether the type checker folded e to a numeric
+// zero: `0`, `0 * time.Second`, a named zero constant. A value it could not
+// fold is unknown, and unknown is never reported as zero.
+func isConstantZero(info *types.Info, e ast.Expr) bool {
+	tv, ok := info.Types[e]
+	if !ok || tv.Value == nil {
+		return false
+	}
+	switch tv.Value.Kind() {
+	case constant.Int, constant.Float:
+		return constant.Sign(tv.Value) == 0
+	}
+	return false
 }
 
 // filterToFiles keeps only sites from the named files (exact path match,
@@ -1217,6 +1265,16 @@ type moduleScan struct {
 	Empty      []string // modules that matched no packages at all
 	FailedDir  string   // the module behind Err, named so the operator can go there
 	Err        error    // the FIRST genuine load failure, if any
+	Census     RetrievalCensus // summed over the Loaded modules
+}
+
+// repoConfigFor is the repo-scoped record for one run: the construction facts
+// every module contributed, and the run's retrieval census.
+func repoConfigFor(scan moduleScan, name string) RepoConfig {
+	rc := lastRepoConfig
+	rc.Kind, rc.Snapshot = "repo_config", name
+	rc.Retrieval = []RetrievalCensus{scan.Census}
+	return rc
 }
 
 // runRetrieveAll loads every discovered module and returns their sites with
@@ -1233,10 +1291,10 @@ type moduleScan struct {
 // going after a genuine error too, but only to finish counting: the error is
 // retained and main still treats it as fatal.
 func runRetrieveAll(root, name string) ([]RetrievedSite, moduleScan) {
-	scan := moduleScan{Discovered: discoverModules(root)}
+	scan := moduleScan{Discovered: discoverModules(root), Census: newRetrievalCensus()}
 	var all []RetrievedSite
 	for _, m := range scan.Discovered {
-		sites, loaded, err := runRetrieveModule(m, root, name)
+		sites, census, loaded, err := runRetrieveModule(m, root, name)
 		switch {
 		case err != nil:
 			if scan.Err == nil {
@@ -1247,6 +1305,7 @@ func runRetrieveAll(root, name string) ([]RetrievedSite, moduleScan) {
 		default:
 			scan.Loaded = append(scan.Loaded, m)
 			all = append(all, sites...)
+			scan.Census.add(census)
 		}
 	}
 	return all, scan

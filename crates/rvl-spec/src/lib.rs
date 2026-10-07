@@ -515,6 +515,47 @@ pub struct EmissionSpec {
     pub rationale: String,
 }
 
+/// A construction-bound spec: which setters and options BOUND an object of
+/// this type, for the unsized-construction lane (connection pools, queues,
+/// caches, whole-body reads).
+///
+/// The retriever reports what it saw in the constructing function
+/// (`SetMaxOpenConns`, `maxsize`, `io.LimitReader`). Only this spec says
+/// which of those names is a bound, which values of it mean "no limit", and
+/// which control a construction with no bound violates. A site whose type and
+/// class no spec names is not judged.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConstructionBoundSpec {
+    /// The identity the retriever stamped on the construction
+    /// (`database/sql.DB`, `queue.Queue`, `io.ReadAll`).
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// `pool` | `queue` | `cache` | `read`.
+    pub class: String,
+    /// The control an unbounded construction of this type violates.
+    pub control: String,
+    /// Observation names that bound the object. A positional constructor
+    /// argument is named `arg<N>` (`arg0`), a keyword by its keyword, a
+    /// setter by its method name, a wrapping call by its qualified name.
+    #[serde(default)]
+    pub bounded_by: Vec<String>,
+    /// Renderings of a bound's value that mean "no limit" (`0`, `-1`,
+    /// `None`). Compared only against a value the retriever resolved: a
+    /// non-constant is a name, and a name is credited as a bound.
+    #[serde(default)]
+    pub unbounded_values: Vec<String>,
+    /// Whether the library's DEFAULT is a finite bound, so a construction
+    /// that sets none of `bounded_by` is still bounded (`lru_cache` keeps 128
+    /// entries, SQLAlchemy's pool holds 5 connections). Absent is `false`: the
+    /// default is no limit.
+    #[serde(default)]
+    pub default_bounded: bool,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub rationale: String,
+}
+
 /// What a client's configuration TYPE proves about the calls made through it.
 ///
 /// The key is a type, but the bound almost always lives in a FIELD of it that
@@ -692,6 +733,24 @@ pub enum ConfigExpect {
     DurationAtLeast { value: String },
     /// The resolved value, parsed as a duration, must be <= `value`.
     DurationAtMost { value: String },
+    /// `then` is expected ONLY WHERE `guard` holds.
+    ///
+    /// WHY THIS EXISTS. Some controls are true of a subset of the units a key
+    /// appears on, and the unconditional form is wrong on the rest. A
+    /// `workflow.concurrency` spec was rejected for exactly this: a concurrency
+    /// group matters on a workflow that publishes or deploys, and demanding it
+    /// of every lint workflow is noise that teaches people to waive the class.
+    ///
+    /// The guard is judged against a PREDICATE the retriever emitted for the
+    /// packet's unit, never against the packet's own value. Where the guard
+    /// does not hold the control does not apply (not-applicable, not
+    /// satisfied). Where the retriever emitted no such predicate the lane
+    /// ABSTAINS: a spec whose guard this scanner cannot read must not fire
+    /// unconditionally, and must not be silently dropped either.
+    When {
+        guard: ConfigGuard,
+        then: Box<ConfigExpect>,
+    },
     /// A `kind` this binary does not know. The one key abstains instead of
     /// the whole artifact failing to parse, so an expectation added by a
     /// newer scanner degrades the way an unknown pattern name does. Binaries
@@ -699,6 +758,17 @@ pub enum ConfigExpect {
     /// artifact must not carry a kind older than its scanner floor.
     #[serde(other)]
     Unknown,
+}
+
+/// The condition of a [`ConfigExpect::When`]: it holds when the predicate
+/// `key` carries at least one of `any_of`. A predicate is a SET of values
+/// (the events that trigger a workflow), so membership is the one comparison;
+/// a boolean predicate is the set `["true"]` or `["false"]`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigGuard {
+    /// The predicate key within the spec's format, e.g. "workflow.triggers".
+    pub key: String,
+    pub any_of: Vec<String>,
 }
 
 /// A spec about one config key in one config format — the G6 analog of
@@ -768,6 +838,42 @@ pub struct ServerSpec {
     pub rationale: String,
 }
 
+/// What a DECORATOR's own arguments mean, keyed on the decorator's identity.
+///
+/// The decorator mechanism is AMBIENT: `@shared_task(time_limit=120)` bounds
+/// every call in the task, so propagation credits it for any blocking site
+/// whatever the site's own [`ApiSpec`] lists. That is also why the values that
+/// switch such a bound off cannot ride the site's spec the way
+/// [`ApiSpec::unbounded_sentinels`] do for call arguments -- a DB call inside a
+/// celery task has no reason to mention celery. They belong to the decorator,
+/// and this is the spec that carries them: `celery.shared_task` declares
+/// `time_limit=0` and `time_limit=None` as "no limit".
+///
+/// The retrievers emit decorators as raw text, so the only identity a
+/// decorator carries is the callable as written (`@shared_task(`,
+/// `@app.task(`). A spec governs the decorators whose written callable ends in
+/// one of `names`. That is loose -- another library's `@x.task` matches a
+/// celery spec naming `task` -- and deliberately so: the only effect of a
+/// match is that a sentinel value stops crediting a bound, which errs toward
+/// NOT crediting one, the only safe direction on this property.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecoratorSpec {
+    /// The decorator's library identity (`celery.shared_task`), the merge key.
+    pub identity: String,
+    /// The written callable's last dotted segment this spec governs
+    /// (`shared_task`, `task`).
+    #[serde(default)]
+    pub names: Vec<String>,
+    /// Values of a bounding keyword argument (`time_limit`, `timeout`, ...)
+    /// that mean NO bound. Compared like [`ApiSpec::is_unbounded_sentinel`].
+    #[serde(default)]
+    pub unbounded_sentinels: Vec<String>,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub rationale: String,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpecFile {
     #[serde(default)]
@@ -790,6 +896,63 @@ pub struct SpecFile {
     /// a pre-G4 consumer with the field ignored — compatible both ways.
     #[serde(default)]
     pub emissions: Vec<EmissionSpec>,
+    /// Construction-bound specs. Additive both ways, like the sections
+    /// above: a cache without it judges no construction.
+    #[serde(default)]
+    pub construction_bounds: Vec<ConstructionBoundSpec>,
+    /// Decorator-identity specs. Additive both ways, like the
+    /// sections above: a cache without it declares no decorator sentinels,
+    /// so every decorator bound is credited exactly as before.
+    #[serde(default)]
+    pub decorators: Vec<DecoratorSpec>,
+    /// Misuse-shape specs. Additive both ways, like the sections above: a
+    /// cache without it judges no misuse shape.
+    #[serde(default)]
+    pub misuse_shapes: Vec<MisuseSpec>,
+}
+
+/// A misuse-shape spec: what an error-handling or async shape MEANS, for the
+/// misuse lane.
+///
+/// A retriever reports the shape and the identity it was seen on: the caught
+/// type for an overbroad catch (`Exception`), the callee for a discarded
+/// error (`os.Remove`) or a blocking call in an async function
+/// (`requests.get`). Only this spec says which control the shape violates.
+/// A shape whose class no spec names is not judged.
+///
+/// `role` is how the legitimate-suppression allowlist is written:
+///   - `"violates"`: the shape on this identity is a finding under `control`.
+///   - `"allowed"`: the shape on this identity is legitimate and is never a
+///     finding (a discarded `Close` on a read-only file).
+///
+/// `type` is an exact identity, or `"*"` for every identity of the class. An
+/// exact entry beats a `"*"` entry, so one class-wide `violates` entry and a
+/// list of `allowed` identities is the usual form. A role this consumer does
+/// not know matches nothing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MisuseSpec {
+    /// `overbroad_catch` | `discarded_error` | `sync_over_async` |
+    /// `blocking_in_async` | `fire_and_forget` | `missing_await` |
+    /// `retry_shape` | `loop_variable_query` | `sql_concat_in_call` |
+    /// `print_logging` | `latency_scalar_metric`.
+    pub class: String,
+    /// The identity the retriever stamped, or `"*"`.
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// The control a `violates` entry maps the shape to. Empty on `allowed`.
+    #[serde(default)]
+    pub control: String,
+    /// `violates` | `allowed`.
+    #[serde(default)]
+    pub role: String,
+    /// `low` | `medium`. Empty, or any other value, keeps the default of the
+    /// class.
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub confidence: f64,
+    #[serde(default)]
+    pub rationale: String,
 }
 
 /// What repo-level config imposes on served requests, if anything.
@@ -812,6 +975,9 @@ pub struct SpecCache {
     config_keys: HashMap<(String, String), ConfigKeySpec>,
     server: Vec<ServerSpec>,
     emissions: Vec<EmissionSpec>,
+    construction_bounds: Vec<ConstructionBoundSpec>,
+    decorators: Vec<DecoratorSpec>,
+    misuse_shapes: Vec<MisuseSpec>,
 }
 
 impl SpecCache {
@@ -836,7 +1002,66 @@ impl SpecCache {
         }
         c.server = f.server;
         c.emissions = f.emissions;
+        c.construction_bounds = f.construction_bounds;
+        for d in f.decorators {
+            c.merge_decorator(d);
+        }
+        for m in f.misuse_shapes {
+            c.merge_misuse(m);
+        }
         c
+    }
+
+    /// Insert a misuse-shape spec, keeping the higher-confidence entry per
+    /// (class, type). The role is part of the value, not of the key: an
+    /// overlay that is more confident an identity is `allowed` replaces a
+    /// baseline `violates` entry for it.
+    fn merge_misuse(&mut self, v: MisuseSpec) {
+        match self
+            .misuse_shapes
+            .iter_mut()
+            .find(|m| m.class == v.class && m.type_name == v.type_name)
+        {
+            Some(existing) if existing.confidence >= v.confidence => {}
+            Some(existing) => *existing = v,
+            None => self.misuse_shapes.push(v),
+        }
+    }
+
+    /// The misuse-shape specs, for the misuse lane. A slice for the same
+    /// reason as [`SpecCache::emission_specs`].
+    pub fn misuse_specs(&self) -> &[MisuseSpec] {
+        &self.misuse_shapes
+    }
+
+    /// Insert a decorator spec, keeping the higher-confidence entry per
+    /// identity -- the same policy as apis.
+    fn merge_decorator(&mut self, v: DecoratorSpec) {
+        match self
+            .decorators
+            .iter_mut()
+            .find(|d| d.identity == v.identity)
+        {
+            Some(existing) if existing.confidence >= v.confidence => {}
+            Some(existing) => *existing = v,
+            None => self.decorators.push(v),
+        }
+    }
+
+    /// Whether `value`, given to a bounding argument of the decorator whose
+    /// written callable is `callable` (`shared_task`, `app.task`), is a value
+    /// some usable decorator spec declares as NO bound. Every spec governing
+    /// the name is consulted, so the answer is the union of their sentinels:
+    /// see [`DecoratorSpec`] for why a loose match is the safe one. A
+    /// decorator no spec governs declares nothing.
+    pub fn decorator_is_unbounded_sentinel(&self, callable: &str, value: &str) -> bool {
+        let name = callable.trim().rsplit('.').next().unwrap_or_default();
+        let v = value.trim();
+        self.decorators
+            .iter()
+            .filter(|d| d.confidence >= MIN_CONFIDENCE && d.names.iter().any(|n| n == name))
+            .flat_map(|d| d.unbounded_sentinels.iter())
+            .any(|s| s.trim().eq_ignore_ascii_case(v))
     }
 
     /// The usable G2 server-entry specs: everything at or above the
@@ -886,6 +1111,11 @@ impl SpecCache {
     pub fn emission_specs(&self) -> &[EmissionSpec] {
         &self.emissions
     }
+    /// The construction-bound specs, for the unsized-construction lane. A
+    /// slice for the same reason as [`SpecCache::emission_specs`].
+    pub fn construction_bound_specs(&self) -> &[ConstructionBoundSpec] {
+        &self.construction_bounds
+    }
     /// The apis section alone. `len()` sums every section, so a
     /// vocabulary-only artifact (scopes, config keys, emissions, no apis)
     /// reads as populated by it; the G1 call-site lane abstains on every
@@ -904,6 +1134,9 @@ impl SpecCache {
             + self.config_keys.len()
             + self.server.len()
             + self.emissions.len()
+            + self.construction_bounds.len()
+            + self.decorators.len()
+            + self.misuse_shapes.len()
     }
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -966,6 +1199,23 @@ impl SpecCache {
                 Some(existing) => *existing = v,
                 None => self.emissions.push(v),
             }
+        }
+        // Construction-bound specs merge on (type, class, control), same
+        // policy as emissions.
+        for v in other.construction_bounds {
+            match self.construction_bounds.iter_mut().find(|e| {
+                e.type_name == v.type_name && e.class == v.class && e.control == v.control
+            }) {
+                Some(existing) if existing.confidence >= v.confidence => {}
+                Some(existing) => *existing = v,
+                None => self.construction_bounds.push(v),
+            }
+        }
+        for v in other.decorators {
+            self.merge_decorator(v);
+        }
+        for v in other.misuse_shapes {
+            self.merge_misuse(v);
         }
     }
 
@@ -1036,9 +1286,15 @@ impl SpecCache {
             // corroborated by any construction, so it is no basis for
             // broadening either; one that names fields is corroborated only
             // by a construction that sets one of them. A literal
-            // that set only `Transport` is not a whole-call timeout.
+            // that set only `Transport` is not a whole-call timeout, and
+            // neither is one that set `Timeout: 0`: a zero duration is the
+            // field's "no timeout", so it counts as unset.
             if spec.names_no_bounding_field()
-                || (!spec.fields.is_empty() && !c.fields.iter().any(|f| spec.fields.contains(f)))
+                || (!spec.fields.is_empty()
+                    && !c
+                        .fields
+                        .iter()
+                        .any(|f| spec.fields.contains(f) && !c.zero_fields.contains(f)))
             {
                 continue;
             }
@@ -1169,6 +1425,7 @@ mod tests {
             config_keys: vec![],
             server: vec![],
             emissions: vec![],
+            construction_bounds: vec![],
             apis: vec![],
             configs: specs
                 .into_iter()
@@ -1185,6 +1442,8 @@ mod tests {
                     family: None,
                 })
                 .collect(),
+            decorators: vec![],
+            misuse_shapes: vec![],
         })
     }
 
@@ -1201,8 +1460,10 @@ mod tests {
                 .collect(),
             test_files_skipped: 0,
             test_files_skipped_paths: Vec::new(),
+            retrieval: Vec::new(),
             dependency_trees_uninstalled: 0,
             dependency_trees_uninstalled_paths: Vec::new(),
+            tu_includes: Vec::new(),
         }
     }
 
@@ -1294,8 +1555,11 @@ mod tests {
             config_keys: vec![],
             server: vec![],
             emissions: vec![],
+            construction_bounds: vec![],
             apis: vec![],
             configs,
+            decorators: vec![],
+            misuse_shapes: vec![],
         })
     }
 
@@ -1312,8 +1576,10 @@ mod tests {
                 .collect(),
             test_files_skipped: 0,
             test_files_skipped_paths: Vec::new(),
+            retrieval: Vec::new(),
             dependency_trees_uninstalled: 0,
             dependency_trees_uninstalled_paths: Vec::new(),
+            tu_includes: Vec::new(),
         }
     }
 
@@ -1500,6 +1766,43 @@ mod tests {
     }
 
     #[test]
+    fn a_named_field_set_to_zero_is_not_a_basis_for_family_broadening() {
+        let c = cache_of(vec![cfg(
+            Bounds::WholeCall,
+            Scope::ThisClient,
+            &["Timeout"],
+            false,
+        )]);
+        let repo_zeroing = |fields: &[&str], zero: &[&str]| {
+            let mut r = repo_with(&[("net/http.Client", fields)]);
+            r.constructions[0].zero_fields = zero.iter().map(|f| f.to_string()).collect();
+            r
+        };
+        // `http.Client{Timeout: 0}` is Go's "no timeout": the field is named
+        // and nothing is bounded, so no sibling may borrow a bound from it.
+        assert_eq!(
+            c.client_bound_by_family(&repo_zeroing(&["Timeout"], &["Timeout"]))
+                .get(&Family::Http),
+            None
+        );
+        // A zero on some other field takes nothing from a real Timeout.
+        assert_eq!(
+            c.client_bound_by_family(&repo_zeroing(&["Timeout", "MaxRetries"], &["MaxRetries"]))
+                .get(&Family::Http),
+            Some(&ServedBound::Agreed(Bounds::WholeCall))
+        );
+        // The zeroed literal neither vouches nor vetoes: a second literal of
+        // the same type with a real Timeout still carries the family.
+        let mut both = repo_zeroing(&["Timeout"], &["Timeout"]);
+        both.constructions
+            .extend(repo_with(&[("net/http.Client", &["Timeout"])]).constructions);
+        assert_eq!(
+            c.client_bound_by_family(&both).get(&Family::Http),
+            Some(&ServedBound::Agreed(Bounds::WholeCall))
+        );
+    }
+
+    #[test]
     fn a_bare_whole_call_spec_is_not_a_basis_for_family_broadening() {
         // The same spec the exact-type path refuses to credit must not
         // broaden its neighbours either: nothing in a construction can
@@ -1542,8 +1845,11 @@ mod tests {
             config_keys: vec![],
             server: vec![],
             emissions: vec![],
+            construction_bounds: vec![],
             apis: vec![api(Blocking::Yes, 0.7)],
             configs: vec![],
+            decorators: vec![],
+            misuse_shapes: vec![],
         });
         let mut better = api(Blocking::No, 0.95);
         better.rationale = "local".into();
@@ -1552,8 +1858,11 @@ mod tests {
             config_keys: vec![],
             server: vec![],
             emissions: vec![],
+            construction_bounds: vec![],
             apis: vec![better],
             configs: vec![],
+            decorators: vec![],
+            misuse_shapes: vec![],
         }));
         let got = base.api(&("t".into(), "Do".into())).unwrap();
         assert_eq!(got.blocking, Blocking::No);
@@ -1614,6 +1923,34 @@ mod tests {
             .is_none());
         // Counted in len() so the scan's "specs N" line reflects the lane.
         assert_eq!(cache.len(), 1);
+    }
+
+    #[test]
+    fn a_conditional_config_key_spec_parses_from_its_wire_form() {
+        let text = r#"{
+            "config_keys": [
+                {"format": "github-actions", "key": "workflow.concurrency",
+                 "expect": {"kind": "when",
+                            "guard": {"key": "workflow.publishes_image",
+                                      "any_of": ["true"]},
+                            "then": {"kind": "present"}},
+                 "confidence": 0.9, "control": "RC-014"}
+            ]
+        }"#;
+        let cache = SpecCache::load(text).unwrap();
+        let spec = cache
+            .config_key("github-actions", "workflow.concurrency")
+            .unwrap();
+        assert_eq!(
+            spec.expect,
+            ConfigExpect::When {
+                guard: ConfigGuard {
+                    key: "workflow.publishes_image".into(),
+                    any_of: vec!["true".into()],
+                },
+                then: Box::new(ConfigExpect::Present),
+            }
+        );
     }
 
     #[test]
@@ -2099,6 +2436,110 @@ mod tests {
     }
 
     #[test]
+    fn a_decorator_spec_declares_sentinels_for_the_names_it_governs() {
+        // the decorator mechanism is ambient, so its sentinels
+        // cannot ride the SITE's api spec -- a DB call inside a celery task
+        // has no reason to mention celery. They ride a spec keyed on the
+        // decorator's own identity, matched on the written callable's last
+        // dotted segment, the only identity the retrievers' raw decorator
+        // text carries.
+        let cache = SpecCache::load(
+            r#"{"apis":[],"decorators":[{"identity":"celery.shared_task",
+                 "names":["shared_task","task"],"confidence":0.9,
+                 "unbounded_sentinels":["0","None"]}]}"#,
+        )
+        .unwrap();
+        assert!(cache.decorator_is_unbounded_sentinel("shared_task", "0"));
+        assert!(cache.decorator_is_unbounded_sentinel("celery.shared_task", " none "));
+        assert!(cache.decorator_is_unbounded_sentinel("app.task", "None"));
+        assert!(!cache.decorator_is_unbounded_sentinel("shared_task", "120"));
+        assert!(
+            !cache.decorator_is_unbounded_sentinel("retry", "0"),
+            "a decorator no spec governs declares nothing"
+        );
+        assert_eq!(cache.len(), 1, "the section counts toward the cache");
+    }
+
+    #[test]
+    fn misuse_specs_load_merge_and_count() {
+        let text = r#"{"apis":[],"configs":[],"misuse_shapes":[
+            {"class":"discarded_error","type":"*","control":"RC-029","role":"violates",
+             "confidence":0.9,"rationale":"base"},
+            {"class":"discarded_error","type":"os.File.Close","control":"RC-029",
+             "role":"violates","confidence":0.7,"rationale":"base"}]}"#;
+        let mut cache = SpecCache::load(text).expect("misuse_shapes must parse");
+        assert_eq!(cache.len(), 2, "the section counts toward the cache size");
+        let overlay = r#"{"apis":[],"configs":[],"misuse_shapes":[
+            {"class":"discarded_error","type":"os.File.Close","role":"allowed",
+             "confidence":0.9,"rationale":"overlay"},
+            {"class":"missing_await","type":"*","control":"RC-029","role":"violates",
+             "severity":"low","confidence":0.9}]}"#;
+        cache.merge(SpecCache::load(overlay).unwrap());
+        let specs = cache.misuse_specs();
+        assert_eq!(
+            specs.len(),
+            3,
+            "same (class, type) merges, a new one is added"
+        );
+        let close = specs
+            .iter()
+            .find(|s| s.type_name == "os.File.Close")
+            .unwrap();
+        assert_eq!(
+            close.role, "allowed",
+            "a more confident overlay replaces the entry, role included"
+        );
+        assert!(
+            specs[0].severity.is_empty(),
+            "absent keeps the class default"
+        );
+
+        let empty = SpecCache::load(r#"{"apis":[],"configs":[]}"#).unwrap();
+        assert!(empty.misuse_specs().is_empty());
+    }
+
+    #[test]
+    fn a_cache_without_a_decorators_section_declares_nothing() {
+        let cache = SpecCache::load(r#"{"apis":[],"configs":[]}"#).unwrap();
+        assert!(!cache.decorator_is_unbounded_sentinel("shared_task", "0"));
+    }
+
+    #[test]
+    fn a_low_confidence_decorator_spec_decides_nothing() {
+        let cache = SpecCache::load(
+            r#"{"decorators":[{"identity":"celery.shared_task",
+                 "names":["shared_task"],"confidence":0.3,
+                 "unbounded_sentinels":["0"]}]}"#,
+        )
+        .unwrap();
+        assert!(!cache.decorator_is_unbounded_sentinel("shared_task", "0"));
+    }
+
+    #[test]
+    fn decorator_specs_merge_by_identity_preferring_confidence() {
+        let mk = |confidence: f64, sentinels: Vec<&str>| SpecFile {
+            decorators: vec![DecoratorSpec {
+                identity: "celery.shared_task".into(),
+                names: vec!["shared_task".into()],
+                unbounded_sentinels: sentinels.into_iter().map(String::from).collect(),
+                confidence,
+                rationale: String::new(),
+            }],
+            ..Default::default()
+        };
+        let mut base = SpecCache::from_file(mk(0.7, vec!["None"]));
+        base.merge(SpecCache::from_file(mk(0.95, vec!["0"])));
+        assert!(base.decorator_is_unbounded_sentinel("shared_task", "0"));
+        assert!(!base.decorator_is_unbounded_sentinel("shared_task", "None"));
+        base.merge(SpecCache::from_file(mk(0.6, vec!["-1"])));
+        assert!(
+            !base.decorator_is_unbounded_sentinel("shared_task", "-1"),
+            "a lower-confidence spec never displaces the winner"
+        );
+        assert_eq!(base.len(), 1);
+    }
+
+    #[test]
     fn spec_applicability_defaults_to_classic_call_sites_only() {
         // G3: every existing spec was authored against G1 client
         // call sites. An undeclared site_kinds list must therefore keep the
@@ -2130,6 +2571,9 @@ mod tests {
             config_keys: vec![],
             server: vec![],
             emissions: vec![e(0.7, "base")],
+            construction_bounds: vec![],
+            decorators: vec![],
+            misuse_shapes: vec![],
         });
         base.merge(SpecCache::from_file(SpecFile {
             apis: vec![],
@@ -2148,6 +2592,9 @@ mod tests {
                     rationale: "new".into(),
                 },
             ],
+            construction_bounds: vec![],
+            decorators: vec![],
+            misuse_shapes: vec![],
         }));
         let specs = base.emission_specs();
         assert_eq!(specs.len(), 2, "same identity merges, new identity appends");
@@ -2156,6 +2603,38 @@ mod tests {
             .find(|s| s.type_name == "log/slog.Logger")
             .unwrap();
         assert_eq!(slog.rationale, "better", "higher confidence wins");
+    }
+
+    #[test]
+    fn construction_bound_specs_load_merge_and_count() {
+        let text = r#"{
+            "apis": [],
+            "configs": [],
+            "construction_bounds": [
+                {"type": "database/sql.DB", "class": "pool", "control": "RC-055",
+                 "bounded_by": ["SetMaxOpenConns"], "unbounded_values": ["0"],
+                 "confidence": 0.7, "rationale": "base"}
+            ]
+        }"#;
+        let mut cache = SpecCache::load(text).expect("construction_bounds must parse");
+        assert_eq!(cache.len(), 1, "the section counts toward the cache size");
+        let overlay = r#"{"apis":[],"configs":[],"construction_bounds":[
+            {"type":"database/sql.DB","class":"pool","control":"RC-055",
+             "bounded_by":["SetMaxOpenConns","SetMaxIdleConns"],"confidence":0.9,"rationale":"overlay"},
+            {"type":"queue.Queue","class":"queue","control":"RC-055","bounded_by":["maxsize","arg0"],
+             "confidence":0.9,"rationale":"new"}]}"#;
+        cache.merge(SpecCache::load(overlay).unwrap());
+        let specs = cache.construction_bound_specs();
+        assert_eq!(specs.len(), 2, "same identity merges, a new one is added");
+        assert_eq!(specs[0].rationale, "overlay", "higher confidence wins");
+        assert!(specs[0].unbounded_values.is_empty());
+        assert!(
+            !specs[0].default_bounded,
+            "absent means the default is no limit"
+        );
+
+        let empty = SpecCache::load(r#"{"apis":[],"configs":[]}"#).unwrap();
+        assert!(empty.construction_bound_specs().is_empty());
     }
 
     #[test]
@@ -2206,6 +2685,13 @@ mod tests {
             },
             ConfigExpect::AtLeast { value: 2.0 },
             ConfigExpect::AtMost { value: 60.0 },
+            ConfigExpect::When {
+                guard: ConfigGuard {
+                    key: "workflow.publishes_image".into(),
+                    any_of: vec!["true".into()],
+                },
+                then: Box::new(ConfigExpect::Present),
+            },
             ConfigExpect::NotEquals {
                 value: "default".into(),
             },
@@ -2364,6 +2850,9 @@ mod tests {
             config_keys: vec![],
             server: vec![],
             emissions: vec![],
+            construction_bounds: vec![],
+            decorators: vec![],
+            misuse_shapes: vec![],
         }));
         assert_eq!(c.api_count(), 1);
         assert_eq!(c.config_count(), 1);

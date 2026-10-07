@@ -24,13 +24,15 @@
 //!     machine, so a sighting is structurally incapable of carrying it.
 //!
 //! New formats (Kubernetes, Prometheus/sloth, dependency manifests,
-//! Terraform, Argo/Flux — an earlier change-.24; operator CRs — an earlier change) plug
+//! Terraform, Argo/Flux — an earlier change-.24; operator CRs — an earlier change;
+//! Alertmanager — an earlier change) plug
 //! in by implementing
 //! [`ConfigRetriever`] and joining [`registry`].
 
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+pub mod alertmanager;
 pub mod argo_flux;
 pub mod dep_manifests;
 pub mod eval;
@@ -136,10 +138,47 @@ impl ConfigPacket {
     }
 }
 
+/// The `unit` of a [`ConfigPredicate`] that holds for every unit in its file
+/// (the events that trigger a workflow are true of each of its jobs).
+pub const FILE_SCOPE: &str = "";
+
+/// A fact a conditional spec's guard is judged against
+/// ([`rvl_spec::ConfigExpect::When`]): what a unit IS, as opposed to a setting
+/// it carries.
+///
+/// Deliberately NOT a [`ConfigPacket`]. A packet is a setting some spec may
+/// judge, and one without a spec joins the unjudged-keys queue as work for the
+/// spec factory. "This workflow runs on push" is not a setting to judge, so
+/// emitting it as a packet would queue a spec nobody should write and inflate
+/// the lane's totals with rows that can never resolve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigPredicate {
+    /// Repo-relative file the fact was read from.
+    pub file_path: String,
+    /// The unit it describes, in the packet `unit` vocabulary, or
+    /// [`FILE_SCOPE`].
+    pub unit: String,
+    /// The predicate identity within the format, e.g. "workflow.triggers".
+    /// Matches [`rvl_spec::ConfigGuard::key`].
+    pub key: String,
+    /// The set of values that hold. A boolean fact is `["true"]` or
+    /// `["false"]`.
+    pub values: Vec<String>,
+}
+
+impl ConfigPredicate {
+    /// Whether this fact describes the unit `p` belongs to.
+    pub fn applies_to(&self, p: &ConfigPacket) -> bool {
+        self.file_path == p.file_path && (self.unit == FILE_SCOPE || self.unit == p.unit)
+    }
+}
+
 /// What one retriever produced from one file.
 #[derive(Debug, Default)]
 pub struct Retrieved {
     pub packets: Vec<ConfigPacket>,
+    /// Guard facts for conditional specs; see [`ConfigPredicate`].
+    pub predicates: Vec<ConfigPredicate>,
     /// Documents that matched this format's path shape but could not be
     /// parsed or recognized. A retriever bug or a malformed file degrades
     /// coverage, never aborts a scan (same contract as `parse_stream`).
@@ -188,6 +227,7 @@ pub trait ConfigRetriever {
         for (rel, contents) in files {
             let got = self.retrieve_with_root(root, rel, contents, snapshot_id);
             out.packets.extend(got.packets);
+            out.predicates.extend(got.predicates);
             out.unparseable += got.unparseable;
             out.sightings.extend(got.sightings);
         }
@@ -216,6 +256,7 @@ pub fn registry() -> Vec<Box<dyn ConfigRetriever>> {
         Box::new(gitlab_ci::GitlabCi),
         Box::new(dep_manifests::DepManifests),
         Box::new(prometheus::PrometheusRules),
+        Box::new(alertmanager::Alertmanager),
         Box::new(argo_flux::ArgoFlux),
         Box::new(terraform::Terraform),
         Box::new(operators::OperatorCrs),
@@ -294,6 +335,8 @@ const SKIP_DIRS: &[&str] = &[
 #[derive(Debug, Default)]
 pub struct LaneRetrieval {
     pub packets: Vec<ConfigPacket>,
+    /// Guard facts for conditional specs; see [`ConfigPredicate`].
+    pub predicates: Vec<ConfigPredicate>,
     /// Files a retriever claimed but could not parse (coverage, not failure).
     pub unparseable_files: usize,
     /// Identity-only sightings of unsupported config formats, sorted by
@@ -375,9 +418,6 @@ fn non_kubernetes_api_group(v: &str) -> Option<&'static str> {
 fn sight_format(rel: &str, head: &str) -> Option<&'static str> {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     let is_yaml = rel.ends_with(".yml") || rel.ends_with(".yaml");
-    if name == "alertmanager.yml" || name == "alertmanager.yaml" {
-        return Some("alertmanager");
-    }
     if rel == ".circleci/config.yml" || rel == ".circleci/config.yaml" {
         return Some("circleci");
     }
@@ -450,9 +490,9 @@ fn sight_format(rel: &str, head: &str) -> Option<&'static str> {
             }
             return Some("prometheus-rules");
         }
-        if col0("route:") && col0("receivers:") {
-            return Some("alertmanager");
-        }
+        // Alertmanager routing config never reaches here: the Alertmanager
+        // retriever claims it by content, and sights its own templated
+        // variant.
     }
     None
 }
@@ -480,6 +520,7 @@ pub fn retrieve_repo(root: &Path, snapshot_id: &str) -> LaneRetrieval {
         got: Retrieved,
     ) {
         out.packets.extend(got.packets);
+        out.predicates.extend(got.predicates);
         out.unparseable_files += got.unparseable;
         for s in got.sightings {
             // Emitted by a retriever, so the format is handled by construction.
@@ -752,17 +793,12 @@ mod tests {
             Some("prometheus-rules")
         );
         assert_eq!(
-            sight_format("monitoring/alertmanager.yml", ""),
-            Some("alertmanager"),
-            "the canonical file name identifies alertmanager"
-        );
-        assert_eq!(
             sight_format(
-                "config/am.yaml",
-                "route:\n  receiver: default\nreceivers:\n- name: default\n"
+                "k8s/alertmanager.yaml",
+                "apiVersion: apps/v1\nkind: StatefulSet\n"
             ),
-            Some("alertmanager"),
-            "route+receivers shape identifies alertmanager"
+            Some("kubernetes"),
+            "a manifest named after alertmanager is classified by its shape, not its name"
         );
         assert_eq!(
             sight_format(
@@ -1109,10 +1145,10 @@ mod tests {
     }
 
     #[test]
-    fn retrieve_repo_sights_templated_rules_and_alertmanager() {
+    fn retrieve_repo_sights_templated_rules() {
         // A Helm-templated rule file is declined by the retriever (no
         // rendering on the scan path) and degrades to an identity-only
-        // sighting; alertmanager config is identified but not inventoried.
+        // sighting.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         std::fs::create_dir_all(root.join("chart/templates")).unwrap();
@@ -1121,27 +1157,87 @@ mod tests {
             "groups:\n- name: api\n  rules:\n  - alert: A\n    expr: up == 0\n    for: {{ .Values.forDuration }}\n",
         )
         .unwrap();
-        std::fs::write(
-            root.join("alertmanager.yml"),
-            "route:\n  receiver: default\nreceivers:\n- name: default\n",
-        )
-        .unwrap();
         let got = retrieve_repo(root, "snap");
         assert!(got.packets.is_empty(), "nothing literal to parse");
         assert_eq!(
             got.sightings,
-            vec![
-                FormatSighting {
-                    format: "alertmanager".into(),
-                    file_count: 1,
-                    retriever_exists: false,
-                },
-                FormatSighting {
-                    format: "prometheus-rules-templated".into(),
-                    file_count: 1,
-                    retriever_exists: true,
-                },
-            ]
+            vec![FormatSighting {
+                format: "prometheus-rules-templated".into(),
+                file_count: 1,
+                retriever_exists: true,
+            }]
         );
+    }
+
+    #[test]
+    fn retrieve_repo_routes_alertmanager_config_to_its_retriever() {
+        // Identified by content under any name: the canonical
+        // basename and the route+receivers shape both inventory keys, and
+        // neither is sighted as an unsupported format any more.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        let literal = "route:\n  receiver: default\nreceivers:\n- name: default\n";
+        std::fs::write(root.join("alertmanager.yml"), literal).unwrap();
+        std::fs::write(root.join("config/am.yaml"), literal).unwrap();
+        let got = retrieve_repo(root, "snap");
+        for file in ["alertmanager.yml", "config/am.yaml"] {
+            assert!(
+                got.packets.iter().any(|p| p.format == "alertmanager"
+                    && p.file_path == file
+                    && p.key == "route.receiver"),
+                "{file} routes to the Alertmanager retriever: {:?}",
+                got.packets
+            );
+        }
+        assert!(
+            got.sightings.is_empty(),
+            "a supported format is not sighted"
+        );
+        assert_eq!(got.unparseable_files, 0);
+    }
+
+    #[test]
+    fn retrieve_repo_sights_templated_alertmanager_and_leaves_manifests_to_kubernetes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("chart/templates")).unwrap();
+        std::fs::create_dir_all(root.join("k8s")).unwrap();
+        // Helm-templated routing config: declined by the retriever itself, so
+        // the sighting says a retriever exists.
+        std::fs::write(
+            root.join("chart/templates/alertmanager.yaml"),
+            "route:\n  receiver: default\n{{- if .Values.routes }}\n  routes:\n{{ toYaml .Values.routes | indent 2 }}\n{{- end }}\nreceivers:\n- name: default\n",
+        )
+        .unwrap();
+        // A workload that DEPLOYS Alertmanager shares the basename and is the
+        // Kubernetes family's.
+        std::fs::write(
+            root.join("k8s/alertmanager.yaml"),
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: alertmanager\nspec:\n  replicas: 1\n  template:\n    spec:\n      containers:\n      - name: am\n        image: prom/alertmanager:v0.27.0\n",
+        )
+        .unwrap();
+        let got = retrieve_repo(root, "snap");
+        assert!(
+            got.packets.iter().all(|p| p.format != "alertmanager"),
+            "{:?}",
+            got.packets
+        );
+        assert!(
+            got.packets
+                .iter()
+                .any(|p| p.format == "kubernetes" && p.file_path == "k8s/alertmanager.yaml"),
+            "the manifest is the Kubernetes retriever's: {:?}",
+            got.packets
+        );
+        assert_eq!(
+            got.sightings,
+            vec![FormatSighting {
+                format: "alertmanager-templated".into(),
+                file_count: 1,
+                retriever_exists: true,
+            }]
+        );
+        assert_eq!(got.unparseable_files, 0);
     }
 }

@@ -70,7 +70,10 @@ note: no API key; the commercial judgment lanes were not synced.
 Everything local works without credentials: `rvl scan`, `rvl doctor`,
 `rvl explain`, `rvl suppress`, `rvl report`, `rvl index`, `rvl hook`. Once
 synced, a scan works offline; `RVL_OFFLINE=1` disables all network fetches
-if you want to guarantee it.
+if you want to guarantee it. After that first sync the cache keeps itself
+current: `rvl init` syncs, and a scan starts a background check at most every
+six hours that applies from the next scan (see
+[Keeping the cache current](configuration.md#keeping-the-cache-current)).
 
 To set a repo up properly, run `rvl init` once. It writes `.revelara.yaml`
 (project name, and the committed home for waivers and declared bounds) and
@@ -187,6 +190,7 @@ Three things about severity:
   47/91 API surfaces resolved (51%)
   12 abstain — 8 no spec · 2 unresolved bounds · 1 need per-site judge · 1 other
   3 sites block by design — uvicorn.run (server main loop) — waiting is the contract, so no deadline is expected
+  by language: Go 47/51 resolved (0 no spec) · Python 0/40 resolved (8 no spec)
 ```
 
 The scanner reports what it did not decide, and why. Exit 0 means "nothing
@@ -196,6 +200,14 @@ difference shows up. Each abstain names what would close it:
 - `no spec`: no ruleset entry for that API yet. These are what the Revelara
   spec factory mints next (see [Privacy](#privacy) for what a shape-only
   report is).
+  The `by language` line splits the resolved and `no spec` counts by the
+  language of the file each site is in, and it prints when sites came from
+  two or more languages. When a language resolves almost nothing (under 5%
+  of at least 20 sites) and `no spec` is the cause of most of it, a further
+  line says so: `Python: 0/7184 resolved — the spec corpus carries no specs
+  matching this language's ecosystem`. That is a statement about the
+  ruleset, not about your code or the scanner. It is a hint and never
+  changes the verdict.
 - `unresolved bounds`: the call may be bounded in a way no retrieval can
   see, or its client's config spec names no field the scan can check
   (see [Client constructions and config specs](retrievers.md#client-constructions-and-config-specs)).
@@ -206,6 +218,20 @@ difference shows up. Each abstain names what would close it:
 
 Sites that resolved correctly to no finding, like a server main loop that
 blocks by design, are named so you can challenge the call if you disagree.
+
+The resolved percentage is measured over the call sites the retriever chose
+to look at, not over every call in the repo. For Go, COVERAGE prints the
+second denominator next to it:
+
+```
+  go retrieval: 118 candidate call sites of 25263 resolved calls (0.5%) · known I/O not retrieved: io.ReadAll 10
+```
+
+`resolved calls` is every call in non-test code whose target the type checker
+resolved, and most of those calls are not I/O. `known I/O not retrieved`
+counts calls that are I/O but that the retriever's tables do not collect yet,
+so they are in no other number in the report. The line is yellow when that
+count is not zero. `--out` carries the same numbers as `coverage.retrieval`.
 
 Test code is not scanned for API surfaces. The Python and TypeScript
 retrievers skip test paths (`tests/`, `e2e/`, `*.test.ts`, `conftest.py`,
@@ -229,6 +255,28 @@ them. To scan test code anyway, run a full scan with `rvl scan
 skip in place and a warm scan could only honor it for the files it
 re-parsed. Hook scans therefore never include test code; there is no
 `--include-tests` on `rvl index reindex` either.
+
+A whole language is skipped on the same principle. A full scan does not
+run a retriever for a language that is found only in test material while
+another language is really present: one Rust fixture under `testdata/` in a
+Go repository does not start `rustindex`. A language is really present
+when one source file or one project file (`go.mod`, `Cargo.toml`,
+`pyproject.toml`, `package.json`, `tsconfig.json`, a `.csproj` or `.sln`,
+`pom.xml`, `build.gradle`, `compile_commands.json`) is outside the test,
+`testdata`, `fixtures`, `examples` and `docs` paths. One file is enough;
+there is no minimum file count. The skip is named in the COVERAGE roll-call:
+
+```
+  languages: Go 412 sites · Rust skipped (1 file, test material only; --include-tests scans it)
+```
+
+`--out` carries it as a `coverage.lang_status` row with `state: "skipped"`,
+and `rvl doctor` reports the language as skipped instead of asking for its
+helper. If your test paths hold real sources, `rvl scan --include-tests`
+turns the skip off. A repository that is only test material is scanned as
+before, because there the test material is the repository. The skip applies
+to the full scan; an `--incremental` scan retrieves per changed file and
+does not apply it.
 
 The TypeScript retriever scans a workspace whose dependencies are not
 installed, but it resolves client types from import syntax instead of from
@@ -285,6 +333,13 @@ The installed shim runs
   `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, then `scanner.base_ref` in
   `.revelara.yaml`), so a GitHub PR job usually needs no flag at all.
 
+The hooks are the fast path, not the guard. `git commit --no-verify` and a
+squash-merge both produce commits no hook saw, so the authoritative gate is
+a required CI check on the merge ref:
+[Gating commits and CI](gating.md) ships the job. For the same reason the
+pre-commit scan refuses, with exit `1`, a staged file that also has unstaged
+edits: it reads the working tree, and that is not what the commit contains.
+
 `rvl index init/reindex/status` manages the incremental index directly.
 `rvl index reindex --detach` rebuilds it in the background, which is useful
 from your own post-commit hook to keep the next pre-commit scan warm.
@@ -298,6 +353,13 @@ A blocked commit prints what to do:
 ```
 ✗ blocked — fix or suppress 1 blocking finding to commit
 commit blocked; use RVL_FORCE=1 or 'rvl scan force-next' to override
+```
+
+Under the pre-push hook the same two lines name the push:
+
+```
+✗ blocked — fix or suppress 1 blocking finding to push
+push blocked; use RVL_FORCE=1 or 'rvl scan force-next' to override
 ```
 
 ## Suppressing, bounding, waiving
@@ -347,7 +409,7 @@ consumes it, so it cannot silently apply to a later one.
 
 The scan engine never calls a model; your coding agent does. Used together,
 reliability issues get found and fixed while you are still working, and the
-commit gate becomes a backstop that rarely fires.
+commit hook rarely fires.
 
 ```sh
 rvl init            # writes .revelara.yaml AND installs the agent skills
@@ -414,6 +476,9 @@ new endpoints, keys, or data flows. Consent is off by default at every
 layer and every layer must say yes; `RVL_NO_AGENT=1` is a hard kill switch.
 The hook makes one batched invocation per run, capped at 10 sites; a
 timeout or malformed output fails open and the sites stay undecided.
+When more than 10 sites are undecided, the batch takes runtime sites first,
+then migration, backfill, dev-only, and test-support sites; inside a scope,
+the API with the most call sites goes first.
 Verdicts are asymmetric: `satisfies` clears a site, while `violates` is an
 agent-tagged warning. Blocking stays deterministic-only unless the repo
 commits `scanner.agent_verdicts: gate`. Agent verdicts never enter the eval

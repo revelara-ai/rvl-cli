@@ -76,12 +76,6 @@ var wholeCallFields = map[string]bool{
 	"DialTimeout_": false,
 }
 
-var ioMethods = map[string]bool{
-	"Query": true, "QueryRow": true, "Exec": true,
-	"QueryContext": true, "QueryRowContext": true, "ExecContext": true,
-	"Get": true, "Post": true, "Do": true, "Head": true, "Send": true,
-}
-
 type funcInfo struct {
 	decl       *ast.FuncDecl
 	file       string
@@ -549,7 +543,7 @@ func main() {
 			sites = filterToFiles(sites, strings.Split(*files, ","))
 		}
 		emitRetrieved(sites)
-		emitRepoConfig(lastRepoConfig)
+		emitRepoConfig(repoConfigFor(scan, snap))
 		// REPORT THE SKIP ON EVERY PATH, not just the failing ones. Passing
 		// over an empty module is now routine, and a routine skip that says
 		// nothing is how "goindex read one module of seven" would look exactly
@@ -569,6 +563,8 @@ func main() {
 		}
 		fmt.Fprintf(os.Stderr, "%s: %d retrieved sites from %d of %d module(s)\n",
 			snap, len(sites), len(scan.Loaded), len(scan.Discovered))
+		fmt.Fprintf(os.Stderr, "%s: retrieval %d candidate call sites of %d resolved calls; known I/O not retrieved: %v\n",
+			snap, scan.Census.Candidates, scan.Census.CallsResolved, scan.Census.Unretrieved)
 		return
 	}
 

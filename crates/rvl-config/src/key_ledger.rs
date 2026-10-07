@@ -63,6 +63,12 @@ const fn vocabulary_only(
 
 /// Every key the registered retrievers emit, sorted by (format, key).
 pub const EMITTED_KEYS: &[EmittedKey] = &[
+    judged("alertmanager", "inhibit_rules"),
+    judged("alertmanager", "route.group_by"),
+    judged("alertmanager", "route.group_interval"),
+    judged("alertmanager", "route.group_wait"),
+    judged("alertmanager", "route.receiver"),
+    judged("alertmanager", "route.repeat_interval"),
     judged("argo-cd", "application.ignoreDifferences"),
     judged("argo-cd", "application.project"),
     judged("argo-cd", "application.syncPolicy.automated"),
@@ -112,10 +118,25 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("gatekeeper", "constraint.enforcementAction"),
     judged("github-actions", "job.continue-on-error"),
     judged("github-actions", "job.permissions"),
+    vocabulary_only(
+        "github-actions",
+        "job.publishes_image",
+        "a guard predicate: what the job is, for a conditional spec to ask about",
+    ),
     judged("github-actions", "job.timeout-minutes"),
     judged("github-actions", "job.uses.ref"),
     judged("github-actions", "step.uses.ref"),
     judged("github-actions", "workflow.concurrency"),
+    vocabulary_only(
+        "github-actions",
+        "workflow.publishes_image",
+        "a guard predicate: true when any job in the workflow publishes an image",
+    ),
+    vocabulary_only(
+        "github-actions",
+        "workflow.triggers",
+        "a guard predicate: the events that start the workflow",
+    ),
     judged("gitlab-ci", "job.allow_failure"),
     judged("gitlab-ci", "job.retry"),
     judged("gitlab-ci", "job.timeout"),
@@ -292,6 +313,7 @@ mod tests {
     /// The retriever sources, with their test modules cut off.
     fn retriever_sources() -> Vec<(&'static str, &'static str)> {
         [
+            ("alertmanager.rs", include_str!("alertmanager.rs")),
             ("argo_flux.rs", include_str!("argo_flux.rs")),
             ("dep_manifests.rs", include_str!("dep_manifests.rs")),
             ("github_actions.rs", include_str!("github_actions.rs")),
@@ -476,7 +498,8 @@ mod tests {
         assert_eq!(q.emitted, EMITTED_KEYS.len());
         assert_eq!(q.keys.len(), q.emitted);
         assert_eq!(q.specced, 2);
-        assert_eq!(q.vocabulary_only, 3);
+        // Three terraform raw-identity keys and three guard predicates.
+        assert_eq!(q.vocabulary_only, 6);
         assert_eq!(q.specced + q.mint_queue + q.vocabulary_only, q.emitted);
         let row = q.keys.iter().find(|r| r.key == "module.version-pin");
         assert!(
