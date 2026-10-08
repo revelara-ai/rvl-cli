@@ -84,7 +84,15 @@ enum Cmd {
     /// of those flags appear.
     // Submission mode is rvl-cli parity: same flags and wire
     // contract, so plugin skill content works against this binary verbatim.
+    //
+    // `digest`, `finalize` and `report` are real subcommands, so a directory
+    // of one of those names is scanned as `./digest`. No scan flag combines
+    // with them. clap's generated `help` subcommand is off: it would take one
+    // more name from PATH, and `scan --help` already lists the three.
+    #[command(args_conflicts_with_subcommands = true, disable_help_subcommand = true)]
     Scan {
+        #[command(subcommand)]
+        tool: Option<ScanTool>,
         /// Repo/dir to scan (default: current directory). Ignored when
         /// `--retrieved` is given.
         path: Option<PathBuf>,
@@ -3303,21 +3311,24 @@ fn findings_from_sites(
                      findings are advisory"
                 );
             }
-            for loaded in [&tiers.commercial, &tiers.oss].into_iter().flatten() {
+            for (tier, loaded) in [
+                (rvl_cache::Tier::Commercial, &tiers.commercial),
+                (rvl_cache::Tier::Oss, &tiers.oss),
+            ] {
+                let Some(loaded) = loaded else { continue };
                 if let Some(hint) = &loaded.upgrade_hint {
                     eprintln!("{hint}");
                 }
-                if let Some(note) = &loaded.staleness_note {
+                // Labeled by tier: both tiers load, and a note
+                // about the stale one must not read as the other's.
+                if let Some(note) = loaded.staleness_line(tier) {
                     eprintln!("{note}");
                 }
                 // Gated by `verbose` (like the sites|specs line below) so
                 // quiet callers such as `explain` and `report --json` keep
                 // stdout clean. Staleness/upgrade hints stay on stderr.
                 if verbose {
-                    println!(
-                        "spec cache {} (schema {}, {:?})",
-                        loaded.envelope.content_version, loaded.envelope.schema, loaded.source
-                    );
+                    println!("{}", loaded.summary_line(tier));
                 }
             }
             // Before the no-tier bail, so a CI pin over an empty cache says
@@ -6698,6 +6709,11 @@ fn run() -> anyhow::Result<ExitCode> {
     // config/exit-code contract inside rvl-data (rvl-cli parity) and never
     // touch the spec cache, so they dispatch before the store opens.
     let cmd = match cmd {
+        // `scan digest` / `scan finalize`: file transforms, so they dispatch
+        // before submission mode and before the spec store opens.
+        Cmd::Scan {
+            tool: Some(tool), ..
+        } => return run_scan_tool(tool),
         // `scan force-next` is a positional SUBCOMMAND, not a path.
         // Intercepted first, exactly as rvl-cli intercepts it
         // before flag parsing: otherwise it parses as a directory to scan and
@@ -7226,25 +7242,24 @@ fn run() -> anyhow::Result<ExitCode> {
                 // older install is normal and says how to get one.
                 let oss_store = store.subdir_store(rvl_cache::OSS_DIR)?;
                 match oss_store.load(&keyset, &rvl_cache::today_utc()) {
-                    Ok(loaded) => println!(
-                        "oss tier {} (schema {}, {:?})",
-                        loaded.envelope.content_version, loaded.envelope.schema, loaded.source
-                    ),
+                    Ok(loaded) => {
+                        println!("{}", loaded.summary_line(rvl_cache::Tier::Oss));
+                        if let Some(note) = loaded.staleness_line(rvl_cache::Tier::Oss) {
+                            println!("{note}");
+                        }
+                    }
                     Err(_) => {
                         println!("oss tier: not installed (run '{BIN} sync' - no API key needed)")
                     }
                 }
                 match store.load(&keyset, &rvl_cache::today_utc()) {
                     Ok(loaded) => {
-                        println!(
-                            "spec cache {} (schema {}, {:?})",
-                            loaded.envelope.content_version, loaded.envelope.schema, loaded.source
-                        );
+                        println!("{}", loaded.summary_line(rvl_cache::Tier::Commercial));
                         println!("artifact sha256 {}", loaded.artifact_sha256);
-                        if let Some(hint) = loaded.upgrade_hint {
+                        if let Some(hint) = &loaded.upgrade_hint {
                             println!("{hint}");
                         }
-                        if let Some(note) = loaded.staleness_note {
+                        if let Some(note) = loaded.staleness_line(rvl_cache::Tier::Commercial) {
                             println!("{note}");
                         }
                     }
@@ -7336,6 +7351,111 @@ fn restore_default_sigpipe() {
 
 #[cfg(not(unix))]
 fn restore_default_sigpipe() {}
+
+/// The mechanical steps of an orchestrated scan (the `/rvl:scan` skill),
+/// which the skill once carried as scripts and a report template. None of
+/// them scans, reads the spec cache or uses the network.
+#[derive(clap::Subcommand)]
+enum ScanTool {
+    /// Print the residual-scoping digest of a scan document.
+    ///
+    /// Reads the document that `scan --out` wrote and prints what the engine
+    /// settled (ENGINE_DIGEST, COVERED_CLASSES), the sites it left undecided
+    /// (UNDECIDED), and the ADJUDICATION_LIST of at most 20 runtime sites,
+    /// lever `judge` first, then `bounds`, then `no_spec`. A document whose
+    /// schema is not `rvl-scan/v1` is refused.
+    Digest {
+        /// The scan document (`scan --out <file>`).
+        engine_doc: PathBuf,
+    },
+    /// Rebuild the findings files of a submit directory from the lens outputs.
+    ///
+    /// Reads `<SCAN_DIR>.lens/*.json` and writes one
+    /// `03-findings-<lens>.json` per lens, plus `03-findings-engine.json`
+    /// with `--engine`. Maps lens fields to the
+    /// submission schema, assigns each finding the component of
+    /// `01-stack.json` with the longest matching path, scores it, and prints
+    /// LENS_DIGEST. Every run starts from the lens files, so it is safe to
+    /// run again with another patch. A run that fails changes nothing.
+    Finalize {
+        /// The submit directory, as later given to `scan --scan-dir`.
+        scan_dir: PathBuf,
+        /// The scan document (`scan --out <file>`). Its findings become
+        /// `03-findings-engine.json`, less the suppressed ones.
+        #[arg(long)]
+        engine: Option<PathBuf>,
+        /// Judgments to apply, as JSON: `findings` (per `<lens>#<n>`:
+        /// `control_codes`, `corroboration`, `corroboration_strength`,
+        /// `substantiation_strength`, `graph_evidence`, `extends`), `drop`
+        /// (a list of `<lens>#<n>`), `control_categories` and `catalog_meta`.
+        #[arg(long)]
+        patch: Option<PathBuf>,
+        /// The risk register (`risk list --format=json`). A finding whose
+        /// patch entry has `extends: <risk code>` takes that risk's title and
+        /// control codes; a second finding on the same risk is dropped.
+        #[arg(long)]
+        register: Option<PathBuf>,
+        /// The scan mode written to every findings file.
+        #[arg(long, default_value = "quick", value_parser = ["quick", "deep"])]
+        mode: String,
+        /// Business criticality, 0.0 to 1.0: written to every findings file,
+        /// and a factor of each lens score.
+        #[arg(long, default_value_t = 0.0)]
+        crit: f64,
+    },
+    /// Print the sections of the scan report that are pure data, as Markdown.
+    ///
+    /// Reads the document that `scan --out` wrote and prints the Gate section
+    /// (every BLOCKING, ADVISORY and SUPPRESSED row as the engine wrote it; a
+    /// suppressed row is shown with a flag, never left out) and the Coverage
+    /// engine line and language roll-call. With `--scan-dir`, also prints the
+    /// "Not Assessable From Code" rows: the practice controls among the
+    /// control codes of the findings files, with the `/rvl:assess-*` skill
+    /// for each. A document whose schema is not `rvl-scan/v1` is refused.
+    Report {
+        /// The scan document (`scan --out <file>`).
+        engine_doc: PathBuf,
+        /// The submit directory, after `scan finalize` wrote its
+        /// `03-findings-*.json` files.
+        #[arg(long)]
+        scan_dir: Option<PathBuf>,
+    },
+}
+
+/// `scan digest`, `scan finalize` and `scan report`. A failure prints one
+/// line and exits 1, with nothing on stdout.
+fn run_scan_tool(tool: ScanTool) -> anyhow::Result<ExitCode> {
+    let mut out = std::io::stdout().lock();
+    match tool {
+        ScanTool::Digest { engine_doc } => rvl_data::scan_digest::run(&engine_doc, &mut out),
+        ScanTool::Finalize {
+            scan_dir,
+            engine,
+            patch,
+            register,
+            mode,
+            crit,
+        } => rvl_data::scan_finalize::run(
+            &rvl_data::scan_finalize::FinalizeArgs {
+                scan_dir,
+                engine,
+                patch,
+                register,
+                mode,
+                crit,
+            },
+            &mut out,
+        ),
+        ScanTool::Report {
+            engine_doc,
+            scan_dir,
+        } => rvl_data::scan_report::run(&engine_doc, scan_dir.as_deref(), &mut out),
+    }
+    // `main` prints the outermost message alone; these errors carry the file
+    // in their context.
+    .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+    Ok(ExitCode::SUCCESS)
+}
 
 #[derive(clap::Subcommand)]
 enum ServiceCmd {
