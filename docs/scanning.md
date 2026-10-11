@@ -546,6 +546,10 @@ rvl report --json     # the exact JSON the wire would carry
 Reporting is local-only today: `rvl report` shows or writes the payload, it
 does not transmit it. `RVL_OFFLINE=1` disables every network fetch.
 
+The report leaves out surfaces that your repository declares itself and
+sites whose client type did not resolve. It gives a count for each. See
+[Privacy](privacy.md#what-the-report-leaves-out).
+
 Separately, `rvl scan --service <name>` is an explicit submission mode that
 sends findings, including file paths and repo metadata, to your
 organization's risk register. It is a deliberate, flag-gated operation on a
@@ -566,7 +570,7 @@ channels precisely.
 | `rvl doctor [--fix]` | Machine/repo readiness |
 | `rvl sync` | Refresh rulesets (both tiers if keyed) |
 | `rvl cache status` | Installed ruleset versions and staleness |
-| `rvl cache keys [--json]` | Every config key the retrievers emit: specced, awaiting a spec, or vocabulary only |
+| `rvl cache keys [--json]` | Every config key the retrievers emit: specced, awaiting a spec, or vocabulary only. A key that awaits a spec shows its computed quadrant and lane |
 | `rvl index init\|reindex\|status` | The incremental packet index |
 | `rvl hook install\|doctor` | The git-hook gates |
 | `rvl completion bash\|zsh\|fish` | Shell completion |

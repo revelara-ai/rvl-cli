@@ -133,6 +133,15 @@ fn cache_keys_json_accounts_for_every_emitted_key() {
     assert!(keys.iter().any(|k| k["format"] == "terraform"
         && k["key"] == "module.source"
         && k["state"] == "vocabulary_only"));
+    // A key awaiting a spec states its computed route; no other key has one.
+    for k in keys {
+        if k["state"] == "mint_queue" {
+            assert_eq!(k["routing"]["quadrant"], "deterministic_transferable");
+            assert_eq!(k["routing"]["lane"], "config_key_spec", "{k}");
+        } else {
+            assert!(k.get("routing").is_none(), "{k}");
+        }
+    }
 }
 
 #[test]
@@ -223,6 +232,71 @@ fn scan_out_carries_the_structure_lane_in_its_own_array() {
         .unwrap()
         .iter()
         .all(|u| !u["class"].as_str().unwrap().starts_with("repo_structure.")));
+}
+
+/// every `sites` row of the `--out` document carries the scope of its file,
+/// resolved rows included.
+#[test]
+fn scan_out_site_rows_carry_the_scope_of_their_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let paths = [
+        "zerver/lib/outgoing_http.py",
+        "zerver/migrations/0260_missed_message_addresses_from_redis_to_db.py",
+        "zerver/management/commands/deliver_scheduled_emails.py",
+    ]
+    .map(|rel| dir.path().join(rel));
+    let mut stream = String::new();
+    for (i, path) in paths.iter().enumerate() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "import requests\n\ndef f():\n    requests.get(u)\n").unwrap();
+        stream.push_str(&format!(
+            "{{\"snapshot_id\":\"fixture\",\"file_path\":{:?},\"line_number\":{},\"func\":\"get\",\"client_type\":\"requests\",\"snippet\":\"requests.get(u)\",\"lang\":\"python\"}}\n",
+            path.to_str().unwrap(),
+            4 + i,
+        ));
+    }
+    let packets = dir.path().join("retrieved.jsonl");
+    std::fs::write(&packets, stream).unwrap();
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, r#"{"apis":[{"type":"requests","method":"get","site_count":3,"blocking":"yes","bounded_by":["call_arg"],"confidence":0.95,"rationale":"requests has no default timeout"}],"configs":[]}"#).unwrap();
+    let out_path = dir.path().join("scan.json");
+    let out = bin()
+        .args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    assert!(
+        scan_reached_a_verdict(&out),
+        "scan did not run: {} {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let rows = doc["sites"].as_array().expect("sites array");
+    assert_eq!(rows.len(), paths.len(), "{rows:?}");
+    for (row, path) in rows.iter().zip(&paths) {
+        let path = path.to_str().unwrap();
+        assert_eq!(
+            row["scope"],
+            rvl_core::scope_of(path).as_str(),
+            "scope of {path}: {row}"
+        );
+    }
+    let scopes: Vec<_> = rows.iter().map(|r| r["scope"].as_str().unwrap()).collect();
+    assert_eq!(scopes, ["runtime", "migration", "runtime"]);
+    // Additive: the five fields a row had before are still there.
+    for field in ["site_id", "snapshot_id", "verdict", "reason", "class"] {
+        assert!(
+            rows.iter().all(|r| r[field].is_string()),
+            "{field}: {rows:?}"
+        );
+    }
 }
 
 #[test]
@@ -557,7 +631,10 @@ fn scan_without_retrieved_runs_the_go_helper() {
             );
         }
         Err(e) => {
-            eprintln!("SKIP scan_without_retrieved_runs_the_go_helper: `go` not available: {e}");
+            rvl_testgate::skip(
+                "scan_without_retrieved_runs_the_go_helper",
+                format_args!("`go` not available: {e}"),
+            );
             return;
         }
     }
@@ -988,6 +1065,86 @@ fn scan_surfaces_server_entry_findings_from_a_retrieved_stream() {
     );
 }
 
+/// a liveness probe path in a manifest of the scanned repository
+/// is joined to the route that serves it. A handler that holds an I/O call
+/// site is an advisory finding. A probe path that no route serves abstains.
+#[test]
+fn scan_joins_a_liveness_probe_path_to_a_handler_that_calls_a_dependency() {
+    let dir = tempfile::tempdir().unwrap();
+    let (packets_path, _) = write_scan_fixtures(dir.path());
+    let mut stream = std::fs::read_to_string(&packets_path).unwrap();
+    stream.push_str(&server_entry_line(
+        "routes.go",
+        10,
+        r#"mux.HandleFunc("/healthz", healthHandler)"#,
+    ));
+    stream.push('\n');
+    stream.push_str(
+        &serde_json::json!({
+            "snapshot_id": "fixture",
+            "file_path": "handlers.go",
+            "line_number": 22,
+            "symbol": "healthHandler",
+            "func": "PingContext",
+            "client_type": "database/sql.DB",
+            "snippet": "db.PingContext(ctx)",
+            "lang": "go",
+        })
+        .to_string(),
+    );
+    stream.push('\n');
+    std::fs::write(&packets_path, stream).unwrap();
+    let specs = dir.path().join("server_specs.json");
+    std::fs::write(&specs, SERVER_SPECS_SEED).unwrap();
+    let manifest = |probe_path: &str| {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  \
+             template:\n    spec:\n      containers:\n        - name: app\n          \
+             image: web:v1\n          livenessProbe:\n            httpGet:\n              \
+             path: {probe_path}\n              port: 8080\n"
+        )
+    };
+    std::fs::create_dir_all(dir.path().join("k8s")).unwrap();
+    let scan = |probe_path: &str| {
+        std::fs::write(dir.path().join("k8s/deploy.yaml"), manifest(probe_path)).unwrap();
+        let out = bin()
+            .arg("scan")
+            .arg(dir.path())
+            .arg("--retrieved")
+            .arg(&packets_path)
+            .arg("--specs-file")
+            .arg(&specs)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .output()
+            .expect("failed to run rvl");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "scan failed: {stdout} {stderr}");
+        stdout
+    };
+
+    let joined = scan("/healthz");
+    assert!(
+        joined.contains("liveness probe handler calls a dependency")
+            && joined.contains("healthHandler"),
+        "the joined probe must surface: {joined}"
+    );
+    assert!(
+        joined.contains("handlers.go:22"),
+        "the finding sits at the I/O call site: {joined}"
+    );
+    assert!(
+        !joined.contains("BLOCKING"),
+        "the finding is advisory: {joined}"
+    );
+
+    let unresolved = scan("/not-served-here");
+    assert!(
+        !unresolved.contains("liveness probe handler"),
+        "a probe path no route serves must abstain: {unresolved}"
+    );
+}
+
 /// The healthy shape: a health route plus rate-limiting middleware satisfies
 /// RC-020/RC-069 and nothing from the server lane surfaces in the ladder.
 #[test]
@@ -1141,7 +1298,10 @@ fn build_goindex(dir: &std::path::Path) -> Option<std::path::PathBuf> {
             );
         }
         Err(e) => {
-            eprintln!("SKIP: go toolchain not available: {e}");
+            rvl_testgate::skip(
+                "build_goindex",
+                format_args!("go toolchain not available: {e}"),
+            );
             None
         }
     }
@@ -1610,6 +1770,62 @@ fn scan_runs_the_dep_manifests_family_with_seed_specs() {
         stdout.contains("dep-manifests go_mod.toolchain"),
         "toolchain-less go.mod must surface: {stdout}"
     );
+}
+
+/// The Dockerfile final-stage user is a judgeable fact: a spec that wants
+/// `non-root` turns a root final stage into a finding, and stays silent on a
+/// Dockerfile whose final stage drops privileges.
+#[test]
+fn scan_judges_the_dockerfile_final_stage_user() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("api")).unwrap();
+    std::fs::create_dir_all(root.join("worker")).unwrap();
+    std::fs::write(
+        root.join("api/Dockerfile"),
+        "FROM golang:1.22 AS build\nUSER builder\nFROM alpine:3.20\nUSER root\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("worker/Dockerfile"),
+        "FROM golang:1.22 AS build\nFROM alpine:3.20\nUSER 65532:65532\n",
+    )
+    .unwrap();
+    let specs = root.join("specs.json");
+    std::fs::write(&specs, r#"{
+        "apis":[],
+        "configs":[],
+        "config_keys":[
+            {"format":"dep-manifests","key":"dockerfile.final_stage_user","expect":{"kind":"one_of","values":["non-root"]},"confidence":0.9,"control":"RC-044","severity":"medium","fix":"add a USER instruction with an unprivileged user to the final stage","rationale":"a process that runs as root in the container widens a container escape"}
+        ]
+    }"#).unwrap();
+    let doc = root.join("out.json");
+    let out = bin()
+        .arg("scan")
+        .arg(root)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&doc)
+        .env("RVL_CACHE_DIR", root.join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stdout.contains("dep-manifests dockerfile.final_stage_user"),
+        "a root final stage must surface: {stdout} {stderr}"
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&doc).unwrap()).unwrap();
+    let row = doc["coverage"]["config"]["by_key"]
+        .as_array()
+        .expect("coverage.config.by_key")
+        .iter()
+        .find(|r| r["key"] == "dockerfile.final_stage_user")
+        .unwrap_or_else(|| panic!("no by_key row for the user fact: {doc}"));
+    assert_eq!(row["violates"], 1, "api/Dockerfile runs as root: {row}");
+    assert_eq!(row["satisfies"], 1, "worker/Dockerfile does not: {row}");
 }
 
 // --- G6 Prometheus/sloth family ---
@@ -2714,7 +2930,10 @@ fn live_python_scan_surfaces_unsized_constructions() {
         .output()
         .is_err()
     {
-        eprintln!("SKIP live_python_scan_surfaces_unsized_constructions: no python3");
+        rvl_testgate::skip(
+            "live_python_scan_surfaces_unsized_constructions",
+            "no python3",
+        );
         return;
     }
     let pyindex = helpers_dir().join("pyindex");
@@ -2785,7 +3004,10 @@ fn scan_violates_a_sentinel_timeout_argument_end_to_end() {
         .output()
         .is_err()
     {
-        eprintln!("SKIP scan_violates_a_sentinel_timeout_argument_end_to_end: no python3");
+        rvl_testgate::skip(
+            "scan_violates_a_sentinel_timeout_argument_end_to_end",
+            "no python3",
+        );
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -2863,7 +3085,10 @@ fn scan_does_not_flag_put_on_an_unbounded_queue_end_to_end() {
         .output()
         .is_err()
     {
-        eprintln!("SKIP scan_does_not_flag_put_on_an_unbounded_queue_end_to_end: no python3");
+        rvl_testgate::skip(
+            "scan_does_not_flag_put_on_an_unbounded_queue_end_to_end",
+            "no python3",
+        );
         return;
     }
     let dir = tempfile::tempdir().unwrap();
@@ -2942,7 +3167,10 @@ fn scan_decides_python_background_job_sites_end_to_end() {
         .output()
         .is_err()
     {
-        eprintln!("SKIP scan_decides_python_background_job_sites_end_to_end: no python3");
+        rvl_testgate::skip(
+            "scan_decides_python_background_job_sites_end_to_end",
+            "no python3",
+        );
         return;
     }
     let manifest = manifest_dir();
@@ -2981,15 +3209,19 @@ fn scan_decides_typescript_background_job_sites_end_to_end() {
         .output()
         .is_err()
     {
-        eprintln!("SKIP scan_decides_typescript_background_job_sites_end_to_end: no node");
+        rvl_testgate::skip(
+            "scan_decides_typescript_background_job_sites_end_to_end",
+            "no node",
+        );
         return;
     }
     let manifest = manifest_dir();
     let workspace = manifest.parent().and_then(|p| p.parent()).unwrap();
     let tsindex_dir = workspace.join("helpers").join("tsindex");
     if !tsindex_dir.join("node_modules").join("typescript").is_dir() {
-        eprintln!(
-            "SKIP scan_decides_typescript_background_job_sites_end_to_end: run `npm install` in helpers/tsindex first"
+        rvl_testgate::skip(
+            "scan_decides_typescript_background_job_sites_end_to_end",
+            "run `npm install` in helpers/tsindex first",
         );
         return;
     }
@@ -3018,13 +3250,17 @@ fn scan_decides_typescript_background_job_sites_end_to_end() {
 /// verify its libclang engine loads. None (with a SKIP log line) when the
 /// binary is missing or no libclang is installed — the e2e is exercised
 /// wherever the engine exists, and the environment gap is loud, not silent.
+/// Under RVLSCAN_REQUIRE_ENGINES (CI) the gap is a failure, not a SKIP.
 fn cindex_helper(test: &str) -> Option<std::path::PathBuf> {
     let bin = std::path::Path::new(env!("CARGO_BIN_EXE_rvl"))
         .parent()
         .unwrap()
         .join("cindex");
     if !bin.is_file() {
-        eprintln!("SKIP {test}: cindex not built (run `cargo build -p rvl --bin cindex`)");
+        rvl_testgate::skip(
+            test,
+            "cindex not built (run `cargo build -p rvl --bin cindex`)",
+        );
         return None;
     }
     match std::process::Command::new(&bin)
@@ -3033,14 +3269,14 @@ fn cindex_helper(test: &str) -> Option<std::path::PathBuf> {
     {
         Ok(out) if out.status.success() => Some(bin),
         Ok(out) => {
-            eprintln!(
-                "SKIP {test}: {}",
-                String::from_utf8_lossy(&out.stderr).trim()
+            rvl_testgate::skip(
+                test,
+                format_args!("{}", String::from_utf8_lossy(&out.stderr).trim()),
             );
             None
         }
         Err(e) => {
-            eprintln!("SKIP {test}: cannot run cindex: {e}");
+            rvl_testgate::skip(test, format_args!("cannot run cindex: {e}"));
             None
         }
     }
@@ -3131,6 +3367,97 @@ fn a_c_header_edit_re_parses_the_tus_that_include_it() {
     assert!(
         settled.contains("reused 2 unchanged, retrieved 0"),
         "{settled}"
+    );
+}
+
+/// an earlier change, end to end with the real cindex: a C file whose header is
+/// missing loses its call sites to clang's error recovery. The full scan
+/// says so in its roll-call; the incremental scan (what the git hooks run)
+/// has no roll-call and reused the unit's index entry as a clean zero. It
+/// must say INCOMPLETE on the cold pass and on the warm pass that re-parses
+/// nothing.
+#[test]
+fn a_hook_scan_of_a_c_file_with_a_missing_header_says_incomplete_cold_and_warm() {
+    let test = "a_hook_scan_of_a_c_file_with_a_missing_header_says_incomplete_cold_and_warm";
+    let Some(cindex) = cindex_helper(test) else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(
+        repo.join("src").join("fetch.c"),
+        "#include <curl/no_such_header.h>\nint fetch(void) {\n  CURL *h = curl_easy_init();\n  \
+         CURLcode rc = curl_easy_perform(h);\n  curl_easy_cleanup(h);\n  return (int)rc;\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src").join("clean.c"),
+        "int clean(void) { return 0; }\n",
+    )
+    .unwrap();
+
+    for pass in ["cold", "warm"] {
+        let out_path = dir.path().join(format!("findings-{pass}.json"));
+        let out = bin()
+            .arg("scan")
+            .arg(&repo)
+            .args(["--incremental", "--specs-file"])
+            .arg(sentinel_seed_specs())
+            .arg("--out")
+            .arg(&out_path)
+            .env("RVL_CINDEX", &cindex)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .env("RVL_INDEX_DIR", dir.path().join("index"))
+            .env("HOME", dir.path().join("home"))
+            .output()
+            .expect("failed to run rvl");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            scan_reached_a_verdict(&out),
+            "{pass} scan errored: {stdout}\n{stderr}"
+        );
+        assert!(
+            stdout.contains("C/C++: 1 file INCOMPLETE: parse errors"),
+            "{pass}: the truncated parse must be visible in COVERAGE: {stdout}\n{stderr}"
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        assert_eq!(
+            doc["coverage"]["parse_incomplete_files"], 1,
+            "{pass}: {}",
+            doc["coverage"]
+        );
+        if pass == "warm" {
+            assert!(
+                stderr.contains("re-parsed 0 stale"),
+                "the warm pass must have reused the whole index, or this test \
+                 proves nothing about reuse: {stderr}"
+            );
+        }
+    }
+
+    // `rvl index reindex` builds the same index behind a commit. It flags the
+    // file the same way, and says so on the one line it prints.
+    let out = bin()
+        .args(["index", "reindex"])
+        .arg(&repo)
+        .env("RVL_CINDEX", &cindex)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .env("RVL_INDEX_DIR", dir.path().join("index2"))
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "reindex failed: {stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("1 file parsed incompletely"),
+        "the warm must say what it could not fully parse: {stdout}"
     );
 }
 
@@ -3395,11 +3722,14 @@ fn live_ts_scan_surfaces_llm_observability_gap() {
     match ready {
         Ok(out) if out.status.success() => {}
         Ok(_) => {
-            eprintln!("SKIP live_ts_scan: tsindex needs `npm install` (typescript missing)");
+            rvl_testgate::skip(
+                "live_ts_scan",
+                "tsindex needs `npm install` (typescript missing)",
+            );
             return;
         }
         Err(e) => {
-            eprintln!("SKIP live_ts_scan: node not available: {e}");
+            rvl_testgate::skip("live_ts_scan", format_args!("node not available: {e}"));
             return;
         }
     }
@@ -3449,7 +3779,7 @@ fn javaindex_ready() -> Option<std::path::PathBuf> {
     match std::process::Command::new("javac").arg("-version").output() {
         Ok(out) if out.status.success() => {}
         _ => {
-            eprintln!("SKIP java scan: no JDK (javac not available)");
+            rvl_testgate::skip("java scan", "no JDK (javac not available)");
             return None;
         }
     }
@@ -3518,6 +3848,57 @@ fn scan_decides_java_sites_end_to_end() {
     );
 }
 
+/// Java, live end to end: javaindex inventories the bounds fixture's HikariCP
+/// pools and Caffeine caches, and the seed specs judge them. The counts pin
+/// the rules: a construction with its bound set is a packet and not a finding,
+/// a non-constant bound is credited, and a value that leaves the method, or a
+/// constructor that takes its options as an argument, is not a finding.
+#[test]
+fn live_java_scan_surfaces_unsized_constructions() {
+    let Some(javaindex) = javaindex_ready() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out = bin()
+        .arg("scan")
+        .arg(
+            helpers_dir()
+                .join("javaindex")
+                .join("testdata")
+                .join("fixture_bounds"),
+        )
+        .arg("--specs-file")
+        .arg(construction_bound_seed_specs())
+        .env("RVL_JAVAINDEX", &javaindex)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout}\n{stderr}");
+    // Nine pools: a HikariConfig and a HikariDataSource with no size set,
+    // four with setMaximumPoolSize, and three the scanner abstains on (two
+    // leave the method, one takes a config it cannot see).
+    assert!(
+        stdout.contains("unsized.pool") && stdout.contains("2 of 9 connection pool(s)"),
+        "only the two pools with no size in scope are findings: {stdout}"
+    );
+    // Seven caches: the bare builder and the expiry-only builder have no
+    // size, four set maximumSize or maximumWeight, one builder is returned.
+    assert!(
+        stdout.contains("unsized.cache") && stdout.contains("2 of 7 cache(s)"),
+        "only the two builders with no size are findings: {stdout}"
+    );
+    assert!(
+        !stdout.contains("settings."),
+        "a non-constant bound is a name, its text is never reported as a value: {stdout}"
+    );
+    assert!(
+        !stdout.contains("BLOCKING"),
+        "construction-bound findings are advisory: {stdout}"
+    );
+}
+
 /// Java, live end to end: javaindex inventories the fixture's emissions (the
 /// slf4j aggregates, the swallowing catch), and the seed specs surface the
 /// RC-027 swallow gap in the ladder.
@@ -3548,6 +3929,47 @@ fn live_java_scan_surfaces_g4_emission_findings() {
     );
 }
 
+/// Java, live end to end: javaindex inventories the misuse fixture's catch
+/// clauses, and the seed specs judge them. The count pins the rules: a narrow
+/// type, a handler that throws, a handler the emission lane counts as a
+/// swallow, and a local class with the name `Exception` are not overbroad
+/// catches.
+#[test]
+fn live_java_scan_surfaces_overbroad_catches() {
+    let Some(javaindex) = javaindex_ready() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out = bin()
+        .arg("scan")
+        .arg(
+            helpers_dir()
+                .join("javaindex")
+                .join("testdata")
+                .join("fixture_misuse"),
+        )
+        .arg("--specs-file")
+        .arg(misuse_seed_specs())
+        .env("RVL_JAVAINDEX", &javaindex)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout}\n{stderr}");
+    assert!(
+        stdout.contains("misuse.overbroad_catch")
+            && stdout.contains(
+                "4 handler(s) catch the root exception type and do not re-raise, in 2 function(s)"
+            ),
+        "three catches of Exception and one of Throwable, in two methods: {stdout}"
+    );
+    assert!(
+        !stdout.contains("BLOCKING"),
+        "misuse findings are advisory: {stdout}"
+    );
+}
+
 // --- Rust G1 lane ---
 
 fn rust_seed_specs() -> std::path::PathBuf {
@@ -3567,7 +3989,10 @@ fn live_rust_scan_runs_the_rustindex_helper() {
     match Command::new("rust-analyzer").arg("--version").output() {
         Ok(o) if o.status.success() => {}
         _ => {
-            eprintln!("SKIP live_rust_scan: rust-analyzer not available (rustup component)");
+            rvl_testgate::skip(
+                "live_rust_scan",
+                "rust-analyzer not available (rustup component)",
+            );
             return;
         }
     }
@@ -3597,7 +4022,7 @@ fn live_rust_scan_runs_the_rustindex_helper() {
                 );
             }
             Err(e) => {
-                eprintln!("SKIP live_rust_scan: cargo not available: {e}");
+                rvl_testgate::skip("live_rust_scan", format_args!("cargo not available: {e}"));
                 return;
             }
         }
@@ -4091,8 +4516,10 @@ fn scan_decides_csharp_g1_sites_from_a_retrieved_stream() {
         "the C# golden is missing: regenerate it with \
          RVL_UPDATE_GOLDEN=1 cargo test -p rvl --test cli csindex_live_output",
     );
-    // Every site record gets an --out row except server_entry registrations
-    // and emission_point aggregates, which their own lanes judge.
+    // Every site record gets an --out row except server_entry registrations,
+    // the emission_point and misuse_shape aggregates and unsized
+    // constructions, which their own
+    // lanes judge.
     let g1_sites = golden
         .lines()
         .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
@@ -4100,7 +4527,9 @@ fn scan_decides_csharp_g1_sites_from_a_retrieved_stream() {
             p.get("kind").is_none()
                 && !matches!(
                     p["site_kind"].as_str(),
-                    Some("server_entry" | "emission_point")
+                    Some(
+                        "server_entry" | "emission_point" | "misuse_shape" | "unsized_construction"
+                    )
                 )
         })
         .count();
@@ -4165,6 +4594,178 @@ fn scan_decides_csharp_g1_sites_from_a_retrieved_stream() {
     );
 }
 
+/// The unsized-construction packets of the C# golden, by enclosing function.
+/// Two packets in one function fail: the fixture has one construction each.
+fn csharp_golden_unsized() -> std::collections::BTreeMap<String, serde_json::Value> {
+    let golden = std::fs::read_to_string(csharp_retrieved_golden()).unwrap();
+    let mut by_symbol = std::collections::BTreeMap::new();
+    for packet in golden
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .filter(|p| p["site_kind"] == "unsized_construction")
+    {
+        let symbol = packet["symbol"].as_str().unwrap().to_string();
+        assert!(
+            by_symbol.insert(symbol.clone(), packet).is_none(),
+            "two unsized packets for {symbol}: one per construction"
+        );
+    }
+    by_symbol
+}
+
+/// C#, the unsized-construction inventory: csindex emits one packet per named
+/// identity (a MemoryCache with no SizeLimit, Channel.CreateUnbounded,
+/// File.ReadAllText and File.ReadAllBytes) with the fields the contract in
+/// docs/retrievers.md requires, and no packet for the bounded form of each.
+/// It reads the committed golden, which
+/// `csindex_live_output_matches_the_committed_golden` binds to the helper.
+#[test]
+fn csindex_emits_one_unsized_packet_per_identity_and_none_for_a_bounded_form() {
+    const CACHE: &str = "Microsoft.Extensions.Caching.Memory.MemoryCache";
+    let sites = csharp_golden_unsized();
+    // (enclosing function, client_type, func, bound_class)
+    let want = [
+        (
+            "UnboundedChannel",
+            "System.Threading.Channels.Channel.CreateUnbounded",
+            "CreateUnbounded",
+            "queue",
+        ),
+        (
+            "WholeText",
+            "System.IO.File.ReadAllText",
+            "ReadAllText",
+            "read",
+        ),
+        (
+            "WholeBytes",
+            "System.IO.File.ReadAllBytes",
+            "ReadAllBytes",
+            "read",
+        ),
+        ("UnsizedCache", CACHE, "MemoryCache", "cache"),
+        ("NullLimitCache", CACHE, "MemoryCache", "cache"),
+        ("WrappedCache", CACHE, "MemoryCache", "cache"),
+        ("InjectedOptionsCache", CACHE, "MemoryCache", "cache"),
+        ("RegisterUnsized", CACHE, "AddMemoryCache", "cache"),
+        ("RegisterUntracked", CACHE, "AddMemoryCache", "cache"),
+    ];
+    let observed = |p: &serde_json::Value, name: &str| -> Option<(String, String)> {
+        p["const_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .map(|a| {
+                (
+                    a["value"].as_str().unwrap().to_string(),
+                    a["how"].as_str().unwrap().to_string(),
+                )
+            })
+    };
+    for (symbol, client_type, func, class) in want {
+        let p = sites
+            .get(symbol)
+            .unwrap_or_else(|| panic!("no unsized packet for {symbol}: {:?}", sites.keys()));
+        assert_eq!(p["client_type"], client_type, "{symbol}");
+        assert_eq!(p["func"], func, "{symbol}");
+        assert_eq!(
+            observed(p, "bound_class"),
+            Some((class.to_string(), "aggregate".to_string())),
+            "{symbol}"
+        );
+        assert_eq!(p["packet_schema"], 2, "{symbol}");
+        assert_eq!(p["lang"], "csharp", "{symbol}");
+        assert_eq!(p["file_path"], "Bounds.cs", "{symbol}");
+        assert_eq!(p["provenance"]["client_type_resolved"], true, "{symbol}");
+        assert!(
+            p["snippet"].as_str().unwrap().contains(func),
+            "{symbol}: the snippet is the construction: {p}"
+        );
+        assert_eq!(
+            p["site_key"].as_str().unwrap(),
+            format!("Bounds.cs:{}:{client_type}:{func}", p["line_number"]),
+            "{symbol}"
+        );
+    }
+    // The bounded form of each identity: a channel with a capacity, a read
+    // through a stream, and a cache whose options carry a SizeLimit (in the
+    // initializer, on the options object, or in the registration lambda).
+    assert_eq!(
+        sites.keys().map(String::as_str).collect::<Vec<_>>(),
+        {
+            let mut names: Vec<&str> = want.iter().map(|w| w.0).collect();
+            names.sort_unstable();
+            names
+        },
+        "BoundedChannel, StreamedRead, SizedCache, LaterSizedCache and RegisterSized \
+         must give no packet"
+    );
+
+    // What the packet says it saw. SizeLimit = null is a value, not a bound.
+    assert_eq!(
+        observed(&sites["NullLimitCache"], "SizeLimit"),
+        Some(("null".to_string(), "literal".to_string()))
+    );
+    // An option that is not a constant is a name: its source text.
+    assert_eq!(
+        observed(&sites["WrappedCache"], "ExpirationScanFrequency"),
+        Some(("ScanEvery".to_string(), "name".to_string()))
+    );
+    assert_eq!(
+        observed(&sites["RegisterUntracked"], "TrackStatistics"),
+        Some(("true".to_string(), "literal".to_string()))
+    );
+    // Options the function cannot see: the scanner abstains on bound_opaque.
+    assert_eq!(
+        observed(&sites["InjectedOptionsCache"], "bound_opaque"),
+        Some(("options".to_string(), "aggregate".to_string()))
+    );
+    for symbol in ["UnsizedCache", "RegisterUnsized", "UnboundedChannel"] {
+        assert_eq!(
+            sites[symbol]["const_args"].as_array().unwrap().len(),
+            1,
+            "{symbol} has nothing to observe but its class: {}",
+            sites[symbol]
+        );
+    }
+}
+
+/// C#, the Rust half of the same lane: the seed construction-bound specs judge
+/// the golden's packets on `client_type` and class, with no dotnet SDK.
+#[test]
+fn scan_surfaces_csharp_unsized_constructions_from_the_golden() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = bin()
+        .args(["scan", "--retrieved"])
+        .arg(csharp_retrieved_golden())
+        .arg("--specs-file")
+        .arg(construction_bound_seed_specs())
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        out.status.success() || out.status.code() == Some(1),
+        "scan errored: {stdout}\n{stderr}"
+    );
+    assert!(
+        stdout.contains("unsized.queue") && stdout.contains("1 of 1 queue(s)"),
+        "Channel.CreateUnbounded is the unbounded queue: {stdout}"
+    );
+    assert!(
+        stdout.contains("unsized.read") && stdout.contains("2 of 2 whole-body read(s)"),
+        "File.ReadAllText and File.ReadAllBytes are the whole-file reads: {stdout}"
+    );
+    // Six cache packets: five with no SizeLimit in scope, and one whose
+    // options are injected, on which the scanner abstains.
+    assert!(
+        stdout.contains("unsized.cache") && stdout.contains("5 of 6 cache(s)"),
+        "the injected-options cache is not a finding: {stdout}"
+    );
+}
+
 /// Build csindex with the dotnet SDK, or skip (returns None) when the SDK or
 /// its NuGet restore (Roslyn) is unavailable — matching the tsindex
 /// "run npm install first" skip convention.
@@ -4215,7 +4816,7 @@ fn build_csindex_with(
             if std::env::var_os("CI").is_some() {
                 return Err("no dotnet SDK under CI: the C# live tests cannot run".to_string());
             }
-            eprintln!("SKIP csindex e2e: no dotnet SDK (set CI=1 to make this fatal)");
+            rvl_testgate::skip("csindex e2e", "no dotnet SDK (set CI=1 to make this fatal)");
             return Ok(None);
         }
         Err(e) => return Err(format!("`dotnet --version` did not run: {e}")),
@@ -4277,9 +4878,10 @@ fn build_csindex_with(
                     "NuGet restore could not reach its feed (NU1301) under CI: {shown}\n{output}"
                 ));
             }
-            eprintln!(
-                "SKIP csindex e2e: NuGet restore could not reach its feed (NU1301); \
-                 run `make helpers-csindex` once with network to fill the cache"
+            rvl_testgate::skip(
+                "csindex e2e",
+                "NuGet restore could not reach its feed (NU1301); \
+                 run `make helpers-csindex` once with network to fill the cache",
             );
             return Ok(None);
         }
@@ -4456,6 +5058,172 @@ fn csindex_live_output_matches_the_committed_golden() {
     );
 }
 
+/// C#, misuse shapes: csindex over `testdata/fixture_misuse` emits one
+/// `misuse_shape` aggregate per (function, class, identity), with the fields
+/// the contract in docs/retrievers.md requires, and nothing for the bounded
+/// form of each shape.
+#[test]
+fn csindex_emits_one_misuse_packet_per_identity() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(csindex_dll) = build_csindex(dir.path()) else {
+        return;
+    };
+    let fixture = helper_fixture("csindex").with_file_name("fixture_misuse");
+    let out = std::process::Command::new("dotnet")
+        .arg(&csindex_dll)
+        .args(["--retrieve", "--root"])
+        .arg(&fixture)
+        .args(["--name", "fx"])
+        .output()
+        .expect("failed to run csindex");
+    assert!(
+        out.status.success(),
+        "csindex --retrieve failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let packets: Vec<serde_json::Value> = String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    let const_arg = |p: &serde_json::Value, name: &str| -> String {
+        p["const_args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name && a["how"] == "aggregate")
+            .unwrap_or_else(|| panic!("no aggregate const_arg {name}: {p}"))["value"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    // (symbol, class, identity) -> (packet, count)
+    let mut shapes = std::collections::BTreeMap::new();
+    for p in &packets {
+        if p["site_kind"] != "misuse_shape" {
+            continue;
+        }
+        let key = (
+            p["symbol"].as_str().unwrap().to_string(),
+            const_arg(p, "misuse_class"),
+            p["client_type"].as_str().unwrap().to_string(),
+        );
+        let count: u32 = const_arg(p, "misuse_count").parse().unwrap();
+        assert!(
+            shapes.insert(key.clone(), (p.clone(), count)).is_none(),
+            "one packet per key: {key:?}"
+        );
+    }
+
+    let task = "System.Threading.Tasks.Task";
+    let expected: [(&str, &str, String, &str, u32); 7] = [
+        (
+            "CatchesRoot",
+            "overbroad_catch",
+            "System.Exception".into(),
+            "catch",
+            2,
+        ),
+        ("CatchesBare", "overbroad_catch", "bare".into(), "catch", 1),
+        // ImplicitUsings.cs has no `using System;`: the root type is read
+        // from its written name, in the low-confidence tier.
+        (
+            "CatchesUnresolvedRoot",
+            "overbroad_catch",
+            "System.Exception".into(),
+            "catch",
+            1,
+        ),
+        (
+            "WaitsOnResult",
+            "sync_over_async",
+            format!("{task}.Result"),
+            "Result",
+            2,
+        ),
+        (
+            "WaitsOnWait",
+            "sync_over_async",
+            format!("{task}.Wait"),
+            "Wait",
+            1,
+        ),
+        (
+            "WaitsOnGetResult",
+            "sync_over_async",
+            format!("{task}.GetAwaiter.GetResult"),
+            "GetResult",
+            2,
+        ),
+        (
+            "WaitsOnValueTask",
+            "sync_over_async",
+            "System.Threading.Tasks.ValueTask.Result".into(),
+            "Result",
+            1,
+        ),
+    ];
+    for (symbol, class, identity, func, count) in &expected {
+        let key = (symbol.to_string(), class.to_string(), identity.clone());
+        let (p, got) = shapes
+            .get(&key)
+            .unwrap_or_else(|| panic!("no packet for {key:?}; have {:?}", shapes.keys()));
+        assert_eq!(got, count, "misuse_count of {key:?}");
+        assert_eq!(p["func"], *func, "{p}");
+        assert_eq!(p["packet_schema"], 2, "{p}");
+        assert_eq!(p["lang"], "csharp", "{p}");
+        let unresolved = *symbol == "CatchesUnresolvedRoot";
+        let file = if unresolved {
+            "ImplicitUsings.cs"
+        } else {
+            "Shapes.cs"
+        };
+        assert_eq!(p["file_path"], file, "{p}");
+        assert_eq!(p["enclosing_function_body"], "", "no body on an aggregate");
+        assert_eq!(p["provenance"]["client_type_resolved"], !unresolved, "{p}");
+        let line = p["line_number"].as_u64().unwrap();
+        assert_eq!(
+            p["site_key"],
+            format!("{file}:{line}:{identity}:{func}"),
+            "{p}"
+        );
+    }
+    // The line and the snippet are those of the FIRST occurrence.
+    let (root, _) = &shapes[&(
+        "CatchesRoot".to_string(),
+        "overbroad_catch".to_string(),
+        "System.Exception".to_string(),
+    )];
+    assert_eq!(root["line_number"], 48, "{root}");
+    let (result, _) = &shapes[&(
+        "WaitsOnResult".to_string(),
+        "sync_over_async".to_string(),
+        format!("{task}.Result"),
+    )];
+    assert_eq!(result["snippet"], "task.Result", "{result}");
+
+    // Nothing else: the bounded form of each shape, a handler that throws
+    // again, the emission lane's swallow, a narrow type that does not
+    // resolve, and the same member names on a type that is not a task emit
+    // no misuse packet.
+    assert_eq!(
+        shapes.len(),
+        expected.len(),
+        "unexpected misuse packets: {:?}",
+        shapes.keys()
+    );
+    // The swallow rides the stream once, as the emission lane's aggregate.
+    let swallows = packets
+        .iter()
+        .filter(|p| {
+            p["site_kind"] == "emission_point"
+                && p["symbol"] == "Swallows"
+                && p["client_type"] == "catch_clause"
+        })
+        .count();
+    assert_eq!(swallows, 1);
+}
+
 /// C#, live end to end: csindex retrieves the fixture (Roslyn engine), and
 /// the seed specs decide the same three shapes the golden-stream test pins,
 /// plus the catch_clause swallow from the fixture's emitters.
@@ -4510,6 +5278,297 @@ fn scan_decides_csharp_sites_end_to_end() {
 }
 
 // --- the shape-only report on the wire ---
+
+/// A surface the scanned repository declares itself (`provenance.api_in_repo`)
+/// stays out of the report payload, with its count stated, and so does a site
+/// whose client type never resolved. The human view says both.
+#[test]
+fn report_leaves_out_repo_internal_and_unresolved_surfaces_and_counts_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let (packets_path, specs) = write_scan_fixtures(dir.path());
+    let src = dir.path().join("svc").join("unknown.go");
+    let mut stream = std::fs::read_to_string(&packets_path).unwrap();
+    for (line, client_type, in_repo) in [
+        (31, "example.com/shop/internal/ledger.Writer", true),
+        (32, "example.com/shop/internal/ledger.Writer", true),
+        (33, "", false),
+    ] {
+        stream.push_str(
+            &serde_json::json!({
+                "snapshot_id": "fixture",
+                "file_path": src.to_str().unwrap(),
+                "line_number": line,
+                "func": "Post",
+                "client_type": client_type,
+                "snippet": "w.Post(e)",
+                "lang": "go",
+                "provenance": {"api_in_repo": in_repo},
+            })
+            .to_string(),
+        );
+        stream.push('\n');
+    }
+    std::fs::write(&packets_path, stream).unwrap();
+
+    let run = |extra: &[&str]| {
+        let out = bin()
+            .args(["report", "--retrieved"])
+            .arg(&packets_path)
+            .arg("--specs-file")
+            .arg(&specs)
+            .args(extra)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .output()
+            .expect("failed to run rvl");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "report failed: {stdout}");
+        stdout
+    };
+
+    let json = run(&["--json"]);
+    let payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(payload["repo_internal_surfaces"], 1, "{json}");
+    assert_eq!(payload["repo_internal_sites"], 2, "{json}");
+    assert_eq!(payload["unresolved_sites"], 1, "{json}");
+    let surfaces = payload["surfaces"].as_array().unwrap();
+    assert_eq!(surfaces.len(), 1, "only the dependency surface: {json}");
+    assert_eq!(surfaces[0]["client_type"], "x.Unknown");
+    assert!(
+        !json.contains("example.com/shop"),
+        "a repo-internal name left the machine: {json}"
+    );
+
+    let human = run(&[]);
+    assert!(
+        human.contains("1 repo-internal surface(s) at 2 site(s)"),
+        "{human}"
+    );
+    assert!(
+        human.contains("1 site(s) whose client type did not resolve"),
+        "{human}"
+    );
+    assert!(!human.contains("example.com/shop"), "{human}");
+}
+
+/// `rvl report --queue` lists every finding with no spec, with its computed
+/// quadrant and lane. A surface the repository declares itself is named here,
+/// as deterministic and not transferable, and routed to no spec lane.
+#[test]
+fn report_queue_shows_the_quadrant_and_lane_of_every_unknown_finding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (packets_path, specs) = write_scan_fixtures(dir.path());
+    let src = dir.path().join("svc").join("unknown.go");
+    let mut stream = std::fs::read_to_string(&packets_path).unwrap();
+    for (line, func, client_type, in_repo) in [
+        (31, "newIPQueue", "example.com/broker/server", true),
+        (32, "newIPQueue", "example.com/broker/server", true),
+        (33, "post", "", false),
+        (34, "push", "invalid type", true),
+    ] {
+        stream.push_str(
+            &serde_json::json!({
+                "snapshot_id": "fixture",
+                "file_path": src.to_str().unwrap(),
+                "line_number": line,
+                "func": func,
+                "client_type": client_type,
+                "snippet": "q := newIPQueue(s)",
+                "lang": "go",
+                "provenance": {"api_in_repo": in_repo},
+            })
+            .to_string(),
+        );
+        stream.push('\n');
+    }
+    std::fs::write(&packets_path, stream).unwrap();
+
+    let run = |extra: &[&str]| {
+        bin()
+            .args(["report", "--retrieved"])
+            .arg(&packets_path)
+            .arg("--specs-file")
+            .arg(&specs)
+            .args(extra)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .output()
+            .expect("failed to run rvl")
+    };
+
+    let out = run(&["--queue", "--json"]);
+    let json = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "report --queue failed: {json}");
+    let doc: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(doc["local_only"], true, "{json}");
+    let entries = doc["entries"].as_array().unwrap();
+    let routed: Vec<(&str, &str, u64, &str, &str)> = entries
+        .iter()
+        .map(|e| {
+            (
+                e["client_type"].as_str().unwrap(),
+                e["method"].as_str().unwrap(),
+                e["site_count"].as_u64().unwrap(),
+                e["routing"]["quadrant"].as_str().unwrap(),
+                e["routing"]["lane"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        routed,
+        vec![
+            (
+                "x.Unknown",
+                "Mystery",
+                1,
+                "deterministic_transferable",
+                "api_spec"
+            ),
+            (
+                "example.com/broker/server",
+                "newIPQueue",
+                2,
+                "deterministic_not_transferable",
+                "agent"
+            ),
+            ("", "post", 1, "transferable_not_deterministic", "agent"),
+            ("invalid type", "push", 1, "neither", "agent"),
+        ],
+        "{json}"
+    );
+    assert_eq!(entries[1]["routing"]["deterministic"], true);
+    assert_eq!(entries[1]["routing"]["transferable"], false);
+
+    let out = run(&["--queue"]);
+    let human = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{human}");
+    let row = |needle: &str| {
+        human
+            .lines()
+            .find(|l| l.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle} row in {human}"))
+    };
+    let internal = row("example.com/broker/server.newIPQueue");
+    assert!(
+        internal.contains("yes") && internal.contains("no") && internal.contains("agent"),
+        "{internal}"
+    );
+    assert!(
+        row("x.Unknown.Mystery").contains("API spec (G1)"),
+        "{human}"
+    );
+    assert!(row("(unresolved).post").contains("agent"), "{human}");
+    assert!(
+        human.contains("4 finding(s) with no spec: 1 to the API spec lane (G1), 3 to no spec."),
+        "{human}"
+    );
+    assert!(human.contains("not the report payload"), "{human}");
+
+    // The queue is not the payload, so it cannot be written as one.
+    let out = run(&["--queue", "--out", "payload.json"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "--queue with --out is a usage error"
+    );
+}
+
+/// `rvl report --combine` reads one payload per repository and ranks by how
+/// many repositories have a surface, before how many sites.
+#[test]
+fn report_combine_ranks_surfaces_by_how_many_reports_have_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a.json");
+    let b = dir.path().join("b.json");
+    std::fs::write(
+        &a,
+        r#"{"unresolved_sites":2,"repo_internal_surfaces":3,"repo_internal_sites":9,
+            "scanner_version":"1.0.0","surfaces":[
+            {"client_type":"vendor/big.Client","method":"Call","lang":"go","site_count":500},
+            {"client_type":"net/http.Client","method":"Do","lang":"go","site_count":2}]}"#,
+    )
+    .unwrap();
+    // No counts at all: a payload from before the counts existed still reads.
+    std::fs::write(
+        &b,
+        r#"{"scanner_version":"0.9.0","surfaces":[
+            {"client_type":"net/http.Client","method":"Do","lang":"go","site_count":1}]}"#,
+    )
+    .unwrap();
+    let combined_path = dir.path().join("combined.json");
+
+    let out = bin()
+        .args(["report", "--json", "--out"])
+        .arg(&combined_path)
+        .arg("--combine")
+        .arg(&a)
+        .arg(&b)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "combine failed: {stdout} {stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["reports"], 2);
+    assert_eq!(v["unresolved_sites"], 2);
+    assert_eq!(v["repo_internal_surfaces"], 3);
+    assert_eq!(v["repo_internal_sites"], 9);
+    assert_eq!(v["surfaces"][0]["client_type"], "net/http.Client");
+    assert_eq!(v["surfaces"][0]["repo_count"], 2);
+    assert_eq!(v["surfaces"][0]["site_count"], 3);
+    assert_eq!(v["surfaces"][1]["client_type"], "vendor/big.Client");
+    assert_eq!(v["surfaces"][1]["repo_count"], 1);
+    let written: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&combined_path).unwrap()).unwrap();
+    assert_eq!(written, v, "--out writes what --json prints");
+
+    let out = bin()
+        .args(["report", "--combine"])
+        .arg(&a)
+        .arg(&b)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let human = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{human}");
+    let shared = human.find("net/http.Client.Do").expect("shared surface");
+    let big = human.find("vendor/big.Client.Call").expect("big surface");
+    assert!(shared < big, "the shared surface is listed first: {human}");
+    assert!(
+        human.contains("2 unknown API surface(s), 1 in more than one report."),
+        "{human}"
+    );
+    assert!(
+        human.contains("3 repo-internal surface(s) at 9 site(s)"),
+        "{human}"
+    );
+}
+
+/// A combine input that is not a report payload fails the command and names
+/// the file. Skipping it would lower every count without saying so.
+#[test]
+fn report_combine_refuses_an_input_that_is_not_a_report_payload() {
+    let dir = tempfile::tempdir().unwrap();
+    let good = dir.path().join("good.json");
+    let bad = dir.path().join("bad.json");
+    std::fs::write(&good, r#"{"scanner_version":"1.0.0","surfaces":[]}"#).unwrap();
+    std::fs::write(&bad, "not json").unwrap();
+    for second in [bad.clone(), dir.path().join("missing.json")] {
+        let out = bin()
+            .args(["report", "--combine"])
+            .arg(&good)
+            .arg(&second)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .output()
+            .expect("failed to run rvl");
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        assert!(!out.status.success(), "must fail: {stderr}");
+        assert!(
+            stderr.contains(second.file_name().unwrap().to_str().unwrap()),
+            "the error names the file: {stderr}"
+        );
+        assert!(out.stdout.is_empty(), "no partial ranking is printed");
+    }
+}
 
 /// End to end through the real binary: the report payload names the language
 /// each surface was written in, and a shape seen in TWO languages names
@@ -4698,7 +5757,7 @@ fn scan_python_repo(
         .output()
         .is_err()
     {
-        eprintln!("SKIP: no python3");
+        rvl_testgate::skip("scan_python_repo", "no python3");
         return None;
     }
     let out_path = root.join("findings.json");
@@ -4825,7 +5884,7 @@ fn warm_python_scan(
         .output()
         .is_err()
     {
-        eprintln!("SKIP: no python3");
+        rvl_testgate::skip("warm_python_scan", "no python3");
         return None;
     }
     let out_path = dir.join(format!("findings{pass}.json"));
@@ -4908,7 +5967,10 @@ fn index_reindex_flags_skipped_test_files_for_the_warm_scan() {
         .output()
         .is_err()
     {
-        eprintln!("SKIP: no python3");
+        rvl_testgate::skip(
+            "index_reindex_flags_skipped_test_files_for_the_warm_scan",
+            "no python3",
+        );
         return;
     }
     let out = bin()
@@ -7738,7 +8800,7 @@ fn install_signed_commercial_tier(root: &std::path::Path, apis: &str) -> String 
     use base64::Engine;
     use ed25519_dalek::Signer;
 
-    let signing = ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng);
+    let signing = ed25519_dalek::SigningKey::from_bytes(&rand::random());
     let key_hex = hex::encode(signing.verifying_key().to_bytes());
     let keyset = rvl_cache::Keyset::from_hex(&[key_hex.as_str()]).unwrap();
     let bytes = format!(
@@ -7839,7 +8901,7 @@ fn the_test_keyset_does_not_trust_a_tier_signed_by_another_key() {
     let (root, packets, _) = write_runtime_python_fixture("signed-other-key");
     install_signed_commercial_tier(&root, "[]");
     let other = hex::encode(
-        ed25519_dalek::SigningKey::generate(&mut rand::rngs::OsRng)
+        ed25519_dalek::SigningKey::from_bytes(&rand::random())
             .verifying_key()
             .to_bytes(),
     );
@@ -7924,7 +8986,7 @@ fn node_helper_runs_with_a_raised_heap_limit() {
     let script = "process.stderr.write('execArgv=' + process.execArgv.join(' ') + '\\n');\n\
                   process.exit(1);\n";
     let Some(text) = scan_with_fake_tsindex(script, "777") else {
-        eprintln!("SKIP node_helper_runs_with_a_raised_heap_limit: no node");
+        rvl_testgate::skip("node_helper_runs_with_a_raised_heap_limit", "no node");
         return;
     };
     assert!(
@@ -7941,7 +9003,10 @@ fn node_helper_heap_exhaustion_names_the_limit_and_the_override() {
     let script = "const hold = [];\n\
                   for (;;) hold.push(new Array(1e5).fill(hold.length));\n";
     let Some(text) = scan_with_fake_tsindex(script, "32") else {
-        eprintln!("SKIP node_helper_heap_exhaustion_names_the_limit_and_the_override: no node");
+        rvl_testgate::skip(
+            "node_helper_heap_exhaustion_names_the_limit_and_the_override",
+            "no node",
+        );
         return;
     };
     assert!(

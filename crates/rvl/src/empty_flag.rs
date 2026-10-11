@@ -129,6 +129,7 @@ pub const SEMANTICS: &[(&str, &str, Empty)] = &[
     ("report", "retrieved", Empty::Error),
     ("report", "specs-file", Empty::Error),
     ("report", "out", Empty::Error),
+    ("report", "combine", Empty::Error),
     ("explain", "retrieved", Empty::Error),
     ("explain", "specs-file", Empty::Error),
     ("explain", "judgments", Empty::Error),
@@ -172,6 +173,8 @@ pub const SEMANTICS: &[(&str, &str, Empty)] = &[
     // register (`--team="$TEAM"` with TEAM unset). Rejected at parse time.
     ("risk list", "team", Empty::Error),
     ("risk ready", "team", Empty::Error),
+    // rvl-native; it follows the filter rule. The server checks the code form.
+    ("risk list", "factor", Empty::Absent),
     ("risk show", "format", Empty::Absent),    // risk.go:751
     ("risk context", "format", Empty::Absent), // risk.go:920
     // risk.go:1097/1152: `--reason=` OVERRIDES the "Resolved" default and is
@@ -190,6 +193,12 @@ pub const SEMANTICS: &[(&str, &str, Empty)] = &[
     // rvl-native scope filters; they follow the filter rule.
     ("control show", "team", Empty::Absent),
     ("control show", "service", Empty::Absent),
+    // ---------------- factor (rvl-native, no rvl-cli counterpart) ----------------
+    // A typed clap argument (1 to 7), so the empty value fails the parse.
+    ("factor list", "category", Empty::Error),
+    // The same guarded validator as `control --format`.
+    ("factor list", "format", Empty::Absent),
+    ("factor show", "format", Empty::Absent),
     // ---------------- incident (internal/commands/incident.go) ----------------
     ("incident search", "limit", Empty::Error), // incident.go:152
     // incident.go:163 calls ValidateFormat UNGUARDED — the one --format in

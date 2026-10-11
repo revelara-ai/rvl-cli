@@ -211,12 +211,12 @@ The packet lists what the retriever saw, in `const_args`:
 | Entry | `how` | Meaning |
 | --- | --- | --- |
 | `bound_class` | `aggregate` | `pool`, `queue`, `cache`, or `read`. |
-| A constructor argument (`arg0`, or its keyword) or a method called on the value (`SetMaxOpenConns`) | `literal` or `named_constant` | The value is a constant. The packet carries the value. |
+| A constructor argument (`arg0`, or its keyword), a property of an options object (`max`), a method called on the value (`SetMaxOpenConns`), or a link of its builder chain (`maximumSize`) | `literal` or `named_constant` | The value is a constant. The packet carries the value. |
 | The same | `name` | The value is not a constant (`cfg.Max`). The packet carries the source text. The scanner credits it as a bound and never resolves it. |
 | A call that the argument of a read passes through (`io.LimitReader`) | `call` | Go reads only. |
 | A method called on the same type somewhere else in the module | `type` | Only on a value that leaves the function. |
 | `bound_escapes` | `aggregate` | The value leaves the constructing function: it is returned, stored, passed to a call, or has no name. |
-| `bound_opaque` | `aggregate` | Some options are not written out (`Queue(**opts)`). |
+| `bound_opaque` | `aggregate` | Some options are not written out (`Queue(**opts)`, `new Pool({ ...base })`, `new Pool(config)`, `new HikariDataSource(config)`). |
 
 A retriever does not decide which entry is a bound. A `construction_bounds`
 spec does. For one type and class, the spec gives the names that bound the
@@ -243,16 +243,108 @@ class and control, with at most five sites.
 | --- | --- |
 | `goindex` | `pool`: `database/sql` `Open`, `OpenDB`. `cache`: `github.com/patrickmn/go-cache` `New`. `read`: `io.ReadAll`, `io/ioutil.ReadAll`. The list is `bound_constructors` in `helpers/goindex/extractor_corpus.json`. |
 | `pyindex` | `queue`: the `queue` and `asyncio` queue classes, `multiprocessing.Queue`, `collections.deque`. `pool`: `redis.ConnectionPool`, `redis.BlockingConnectionPool`, `sqlalchemy.create_engine`, `psycopg_pool.ConnectionPool`. `cache`: `functools.lru_cache`, `functools.cache`. |
+| `csindex` | `queue`: `System.Threading.Channels.Channel.CreateUnbounded`. `read`: `System.IO.File.ReadAllText`, `System.IO.File.ReadAllBytes`. `cache`: `Microsoft.Extensions.Caching.Memory.MemoryCache`, built with `new MemoryCache(...)` or registered with `AddMemoryCache(...)`. The name in each case is the `client_type` of the packet. |
+| `javaindex` | `pool`: `com.zaxxer.hikari.HikariConfig` and `com.zaxxer.hikari.HikariDataSource`, at `new`. `cache`: `com.github.benmanes.caffeine.cache.Caffeine`, at `Caffeine.newBuilder()`. The list is `BOUND_CONSTRUCTORS` in `helpers/javaindex/javaindex.java`. |
+| `tsindex` | `pool`: `pg.Pool`. `cache`: `lru-cache.LRUCache`. The list is `BOUND_CONSTRUCTORS` in `helpers/tsindex/tsindex.js`. |
 | The other retrievers | Nothing yet. |
 
-Three limits:
+`csindex` reports a `MemoryCache` only when its options do not set
+`SizeLimit`. It reads the options from `new MemoryCacheOptions { ... }` (also
+inside `Options.Create`), from a local options object that the function
+configures, and from the lambda of `AddMemoryCache`. Each option that it sees
+is an entry in `const_args`. `SizeLimit = null` is reported, with the value
+`null`. If the options come from a place that the function does not show (a
+parameter, a field, a method group), the packet has `bound_opaque`. A
+`csindex` packet never has `bound_escapes`: `MemoryCacheOptions` is read when
+the cache is built, and a channel and a file read have no setter.
+
+`goindex`, `pyindex`, `javaindex` and `tsindex` report a construction that has
+a bound, too. That packet lists the bound (`max` with the value `10`), and the
+spec reads it as bounded.
+
+For `javaindex`, a `HikariConfig` with `setMaximumPoolSize(10)` is one packet,
+and the packet carries `setMaximumPoolSize` with the value `10`. The spec then
+finds that the pool is bounded. For a Caffeine builder, each link of the chain is one
+entry, up to `build()` or `buildAsync()`. A builder that is built in the same
+expression does not leave the method.
+
+Nine limits:
 
 - `goindex` does not report `make(chan T)`. A Go channel with no capacity
   blocks the sender until a receiver is ready. It is not an unbounded queue.
 - `pyindex` does not report reads. It has no receiver types, so it cannot tell
   `response.read()` from a read that has a limit.
+- `tsindex` reads the options only where the construction writes them. An
+  options object that is built in another statement (`new Pool(config)`) is
+  reported as `bound_opaque`. `tsindex` does not report `bound_escapes`: a
+  `pg.Pool` and an `lru-cache` take their bound only in the constructor.
 - The retriever reads one function. For a value that leaves the function, the
   only other evidence is a method call on the same type in the same module.
+- `csindex` does not report the bounded forms: `Channel.CreateBounded`, a read
+  through a stream, and a `MemoryCache` with a `SizeLimit`. It also does not
+  report `File.ReadAllTextAsync`, `File.ReadAllBytesAsync` or
+  `File.ReadAllLines`.
+- `csindex` reports a construction only when Roslyn resolves the type. It does
+  not load the project file. Thus a file that uses `File` through the implicit
+  usings of the SDK (no `using System.IO;`), or a `MemoryCache` from a package
+  that is not in the scanned tree, gives no packet.
+- `javaindex` reads one method for a local variable and one file for a field.
+- `javaindex` gives `bound_opaque` to a HikariCP constructor that has an
+  argument (a `HikariConfig`, a `Properties`, or a file name). The options are
+  in the argument, so the scanner abstains.
+- `javaindex` finds a type through the type checker or through a single-type
+  import. It does not report a construction below a wildcard import
+  (`import com.zaxxer.hikari.*`). It does not report a pool that a framework
+  builds from properties (Spring Boot `spring.datasource.hikari.*`).
+
+## The liveness probe join
+
+Kubernetes restarts a container when its liveness probe fails. If the handler
+of the probe calls a database or another service, an outage of that
+dependency restarts every replica, and a restart does not bring the
+dependency back.
+
+A scan finds this from two facts in the same repository:
+
+- The Kubernetes retriever reports the `httpGet` path of each liveness probe,
+  as the key `container.liveness-probe.http-get.path`. No spec judges this
+  key. A probe that is `exec`, `tcpSocket`, or `grpc` has no path and is not
+  reported.
+- A language retriever reports each route registration
+  (`site_kind: "server_entry"`) and each I/O call site.
+
+The scan matches the probe path to a route with a literal path, finds the
+function that the route names as its handler, and looks for I/O call sites in
+that function. A handler that has one is the advisory finding
+`server_entry.liveness-probe-handler-io` on RC-020. The finding is at the I/O
+call site, and it names the probe path, the handler, the registration, and
+the manifest. No spec is necessary for this finding.
+
+A route serves a probe path when the two are the same, or when the route path
+is the last segments of the probe path (`/healthz` serves `/api/healthz`,
+because a router can be mounted below a prefix).
+
+The scan reports nothing when a link is not resolved:
+
+- No route with a literal path serves the probe path. The handler is in a
+  different repository, or its path is a variable.
+- More than one registration serves the path.
+- The handler is an inline function, or a call that builds a handler. The
+  scan reads a plain reference (`health`, `h.Health`), a wrapper with one
+  argument (`http.HandlerFunc(health)`), and a decorated function.
+- I/O call sites in a function with the name of the handler are in more than
+  one file. A call site carries the name of its function without the package
+  or the type, so two functions with the same name cannot be told apart.
+
+Two limits:
+
+- The scan reads the handler only. It does not follow a call from the handler
+  into a different function, so a handler with no I/O call site is not
+  reported as safe.
+- The scan reads the liveness probe only. A readiness probe that calls a
+  dependency is correct, and a startup probe is not read.
+
+To waive the finding, use the class `server_entry.liveness-probe-handler-io`.
 
 ## What a retriever skips
 
@@ -282,6 +374,18 @@ with the unit's packets, together with the packets found in those headers.
 A warm scan re-parses a C or C++ source file when the file changed or when
 a header it includes changed. `rvl index reindex --files` accepts a header
 and re-parses the source files that include it.
+
+`cindex` also names, on its `retrieval_stats` record, the translation units
+that parsed with errors (`tus_incomplete_paths`). The packet index flags each
+one, so a warm scan that reuses the entry still prints `C/C++: 1 file
+INCOMPLETE: ...` in COVERAGE and `--out` carries
+`coverage.parse_incomplete_files`. Without the flag the unit was reused as a
+clean parse with zero sites. The flag describes the last parse. A header that
+was not found is not a recorded dependency, so to install the header does not
+clear the flag: the unit is parsed again only when the file or a header it
+includes changes. A full `rvl scan` (without `--incremental`) parses every
+unit and shows the current state. An index entry for a C or C++ file that
+was written before the flag existed is parsed again one time.
 
 `tsindex` also reports, on the same `repo_config` record, the workspaces
 that declare dependencies with no installed tree
@@ -345,12 +449,12 @@ first occurrence.
 
 | Class | Shape | Identity |
 | --- | --- | --- |
-| `overbroad_catch` | A handler catches the root exception type and does not raise again. | The type that is caught (`Exception`, `BaseException`), or `bare` for `except:`. |
+| `overbroad_catch` | A handler catches the root exception type and does not raise again. | The type that is caught. Python: `Exception`, `BaseException`, or `bare` for `except:`. Java: `java.lang.Exception`, `java.lang.Throwable`. C#: `System.Exception`, or `bare` for `catch { }`. |
 | `discarded_error` | A call result of type error is assigned to a discard (`_ = f.Close()`). | The callee: `os.Remove`, `os.File.Close`. `func value` when the call goes through a function value. |
 | `blocking_in_async` | A blocking function is called in the text of an async function. | The callee: `time.sleep`, `requests.get`. |
-| `sync_over_async` | An async function waits synchronously for async work. | The call that waits: `asyncio.run`. |
+| `sync_over_async` | A function waits synchronously for async work. | The call that waits: `asyncio.run`, `System.Threading.Tasks.Task.Result`. |
 | `fire_and_forget` | A task is started as a statement. Nothing holds the task. | The call that starts it: `asyncio.create_task`. |
-| `missing_await` | A coroutine function is called as a statement, or its result is assigned to a name that nothing reads. | `coroutine`. |
+| `missing_await` | A coroutine function is called as a statement, or its result is assigned to a name that nothing reads. In TypeScript, a call whose type is a thenable is made as a statement (a floating promise). | `coroutine` from `pyindex`. From `tsindex`, `promise` for the `Promise` of the standard library, and `thenable` for any other type that has a `then` member, such as a query builder. |
 | `retry_shape` | A wait on the failure path of an attempt loop, or the configuration of a retry library. | The shape: `constant_delay`, `no_jitter`, or `unbounded_attempts`. |
 | `loop_variable_query` | A query method is called on a relation of a loop variable (`for c in customers: c.orders.all()`). | The method: `all`, `filter`, `first`. |
 | `sql_concat_in_call` | A query call has SQL text that is built in the argument: a concatenation, a format call, or an f-string. | The query method: `database/sql.DB.Query`, `execute`. |
@@ -425,9 +529,47 @@ waiver or `rvl suppress` uses that name.
 | --- | --- |
 | `goindex` | `discarded_error`, `retry_shape`, `sql_concat_in_call`, `print_logging`, `latency_scalar_metric`. Go has no typed catch and no async functions, and a Go ORM does not load a relation through the receiver, so it has no other class. |
 | `pyindex` | `overbroad_catch`, `blocking_in_async`, `sync_over_async`, `fire_and_forget`, `missing_await`, `retry_shape`, `loop_variable_query`, `sql_concat_in_call`, `print_logging`, `latency_scalar_metric`. |
+| `tsindex` | `missing_await`, with the identities `promise` and `thenable`. |
+| `javaindex` | `overbroad_catch`. |
+| `csindex` | `overbroad_catch`, `sync_over_async`. |
 | The other retrievers | Nothing yet. |
 
+`csindex` has these identities:
+
+| Class | Identity | Shape |
+| --- | --- | --- |
+| `overbroad_catch` | `System.Exception` | `catch (Exception)` or `catch (Exception err)`. |
+| `overbroad_catch` | `bare` | `catch { }`. |
+| `sync_over_async` | `System.Threading.Tasks.Task.Result` | `.Result` on a `Task<T>`. |
+| `sync_over_async` | `System.Threading.Tasks.Task.Wait` | `.Wait()` on a `Task`, with no argument. |
+| `sync_over_async` | `System.Threading.Tasks.Task.GetAwaiter.GetResult` | `.GetAwaiter().GetResult()` on a `Task`, also after `ConfigureAwait`. |
+| `sync_over_async` | `System.Threading.Tasks.ValueTask.Result`, `System.Threading.Tasks.ValueTask.GetAwaiter.GetResult` | The same members on a `ValueTask`. |
+
+`csindex` does not report these forms:
+
+- A handler that names a narrower type, or that has a `when` filter.
+- A handler that throws again.
+- `await` on the task.
+- `Wait` with an argument. A timeout or a cancellation token bounds the wait.
+
+`pyindex` reports `sync_over_async` only in an async function. `csindex`
+reports it in each function: in C#, a synchronous function that waits for a
+task blocks a thread of the pool, and that is the defect.
+
 Limits:
+
+- `csindex` reads a wait only when the type of the task resolves. The helper
+  does not load the project. Thus, in a project with `ImplicitUsings`, a `Task`
+  that the file names without `using System.Threading.Tasks;` does not
+  resolve, and `.Result` on it is not reported. The result of a call that
+  resolves (`client.GetAsync(url).Result`) is reported.
+- `csindex` reads the root type of a catch from the written name `Exception`
+  or `System.Exception` when that name does not resolve. The packet then has
+  `client_type_resolved: false`.
+- `csindex` reports `.Result` on a task that is complete (after
+  `Task.WhenAll`, or in a `ContinueWith` callback). One expression does not
+  show that the task is complete. An `allowed` entry cannot make the
+  difference, because the identity is the same.
 
 - `goindex` reports an assignment to `_` only. It does not report a call
   statement that ignores all its results (`f.Close()`), and it does not
@@ -441,6 +583,11 @@ Limits:
 - A call in a lambda or in a nested function that is not async is not
   reported as `blocking_in_async`. It runs where that function is called, for
   example in a worker thread.
+- `javaindex` reads the caught type from the compiler, not from the name. A
+  class of the repository with the name `Exception` is not reported. In a
+  multi-catch that names the two root types, the identity is
+  `java.lang.Throwable`. A `throw` at any position in the handler, a lambda
+  included, keeps the handler out.
 - For `retry_shape`, `goindex` reads loops only. It does not read the
   configuration of a retry library. `pyindex` reads loops and `tenacity`
   configurations. In Python, the failure path is an exception: a loop that
@@ -453,6 +600,35 @@ Limits:
   list, because `str.count` and `dict.get` are more frequent.
 - For `latency_scalar_metric`, the retrievers know the Prometheus client
   only, and the name of the metric must be a string constant.
+- `tsindex` reports a `missing_await` only for a call that is a statement.
+  A promise that is awaited, returned, assigned, or marked with `void` is not
+  reported. A chain that ends in a rejection handler (`.catch(fn)`,
+  `.then(ok, fail)`) is not reported. A promise that is assigned to a name
+  that nothing reads is not reported, although `pyindex` reports that form.
+- `tsindex` gets the type from the type checker. A call with the type `any`
+  or `unknown` is not reported. Thus, in a tree with no installed
+  `node_modules`, only the async functions of the repository are seen.
+- `tsindex` gives the name of the function that contains the call. A call in
+  an anonymous callback has an empty name, and all such calls in one file are
+  in one packet.
+
+## Calls into the repository's own code
+
+A retriever can set `provenance.api_in_repo: true` on a packet. It means
+that the called function or method is declared in the scanned repository.
+`rvl report` uses the mark to keep the surface out of its payload, because a
+spec for one repository's own function helps no other repository.
+
+- The mark is about the called function, not the receiver type. A repository
+  type that embeds `*sql.DB` has the `ExecContext` of `database/sql`, and
+  that call is not marked.
+- `goindex` sets the mark when the package of the called function is in a
+  module of the repository. It reads the module path from each `go.mod` it
+  loads, so a call from one module of a monorepo into another is marked.
+- `javaindex` sets the mark when the checker resolves the called method to a
+  declaration in the scanned source. A method inherited from a dependency
+  class does not resolve without a classpath, and is not marked.
+- The other retrievers do not set the mark. An absent field means false.
 
 ## Scanning a prebuilt packet stream
 

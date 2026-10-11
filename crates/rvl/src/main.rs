@@ -340,6 +340,24 @@ enum Cmd {
         /// Write the exact `Report` JSON payload to this file.
         #[arg(long)]
         out: Option<PathBuf>,
+        /// Show the spec-authoring queue in place of the payload: every
+        /// finding with no spec, the surfaces the repository declares itself
+        /// and the unresolved ones included, each with its computed quadrant
+        /// (deterministic, transferable) and the lane it goes to. LOCAL ONLY:
+        /// this view is not the payload and names what the payload leaves out.
+        #[arg(long, conflicts_with_all = ["out", "combine"])]
+        queue: bool,
+        /// Scan nothing: read report payloads written by `--out` (one per
+        /// repository) and rank their surfaces by how many of the
+        /// repositories have each one, then by site count. `--json` and
+        /// `--out` then print and write the combined list.
+        #[arg(
+            long,
+            value_name = "FILE",
+            num_args = 1..,
+            conflicts_with_all = ["path", "retrieved", "specs_file", "oss_only", "incremental"]
+        )]
+        combine: Vec<PathBuf>,
     },
     /// Explain one finding as an evidence block: the sites it covers, the
     /// control, and the fix. Takes the same inputs as `scan` plus the finding
@@ -506,6 +524,11 @@ enum Cmd {
     Control {
         #[command(subcommand)]
         cmd: rvl_data::control::ControlCmd,
+    },
+    /// Query the causal factor catalog (list, show)
+    Factor {
+        #[command(subcommand)]
+        cmd: rvl_data::factor::FactorCmd,
     },
     // `compliance report` is rvl-cli's `rvl report` readiness scorecard,
     // renamed because this binary already spells `report` for the scan
@@ -925,7 +948,13 @@ fn triage_to_findings(
                     &ck.method,
                     &ck.reason,
                     specs
-                        .and_then(|c| c.api(&(ck.client_type.clone(), ck.method.clone())))
+                        .and_then(|c| {
+                            // The engine's order: framework type, then client type.
+                            [&ck.framework_type, &ck.client_type]
+                                .into_iter()
+                                .filter(|t| !t.is_empty())
+                                .find_map(|t| c.api(&(t.clone(), ck.method.clone())))
+                        })
                         .map(|s| s.default_bound)
                         .unwrap_or_default(),
                 ),
@@ -1016,6 +1045,7 @@ fn resolve_structure_lane(retrieved: Option<&Path>, stream: &str, path: &Path) -
                 verdict: f.verdict.as_str().to_string(),
                 reason: f.reason.clone(),
                 class: format!("repo_structure.{}", f.control),
+                scope: None,
             })
             .collect(),
     }
@@ -1040,10 +1070,16 @@ fn resolve_structure_findings(
 /// scanner cannot see. The waiver key is `server_entry.RC-XXX`, so
 /// `rvl suppress` and `.revelara.yaml` waivers work on these like any
 /// other finding.
+///
+/// The liveness-probe join rides the same seam: `probes` are the
+/// liveness `httpGet` paths the config lane read from this repository's
+/// manifests, joined here to the lane's route inventory.
 fn server_to_findings(
-    findings: &[rvl_propagate::server_entry::ServerEntryFinding],
+    server: &ServerLane,
+    probes: &[rvl_propagate::probe_handler::LivenessProbe],
 ) -> Vec<render::Finding> {
-    findings
+    server
+        .findings
         .iter()
         .filter(|f| f.verdict == rvl_core::Verdict::Violates)
         .map(|f| {
@@ -1072,7 +1108,45 @@ fn server_to_findings(
                 gate_exempt: false,
             }
         })
+        .chain(liveness_handler_finding(&server.routes, probes))
         .collect()
+}
+
+/// What the G2 server-entry lane hands back: its control findings, and the
+/// route inventory the liveness-probe join reads once the config lane has
+/// run.
+struct ServerLane {
+    findings: Vec<rvl_propagate::server_entry::ServerEntryFinding>,
+    routes: Vec<rvl_propagate::probe_handler::RouteHandler>,
+}
+
+/// The ladder row for liveness probes whose handler calls a dependency: one
+/// class for the repository, however many probes and handlers repeat it.
+/// Only a resolved join surfaces; every abstention stays out of the ladder.
+/// ADVISORY like the rest of the lane, and waivable under
+/// `server_entry.liveness-probe-handler-io`.
+fn liveness_handler_finding(
+    routes: &[rvl_propagate::probe_handler::RouteHandler],
+    probes: &[rvl_propagate::probe_handler::LivenessProbe],
+) -> Option<render::Finding> {
+    use rvl_propagate::probe_handler;
+    let class = probe_handler::class_of(&probe_handler::join(probes, routes))?;
+    Some(render::Finding {
+        id: render::finding_id(probe_handler::CLASS_RULE),
+        site: class.sites.first().cloned().unwrap_or_default(),
+        description: class.description,
+        disposition: "surface".into(),
+        severity: probe_handler::SEVERITY.into(),
+        incident_count: 0,
+        critical_count: 0,
+        control: probe_handler::CONTROL.into(),
+        fix: probe_handler::FIX.into(),
+        site_count: class.sites.len(),
+        example_sites: class.sites.into_iter().take(3).collect(),
+        class_rule: probe_handler::CLASS_RULE.into(),
+        suppressed: false,
+        gate_exempt: false,
+    })
 }
 
 // --- single-command scan: language detection + helper orchestration ---
@@ -2431,6 +2505,20 @@ fn helper_degrade_reason(
     }
 }
 
+/// The files one stream's helper parsed only partly, as a COVERAGE row for
+/// `lang`. Empty when the helper named none. The roll-call
+/// note below says WHY from the same record; this is the count the `--out`
+/// document carries, the same on the full and the incremental path.
+fn parse_incomplete_of(lang: &str, cfg: &rvl_core::RepoConfig) -> Vec<render::ParseIncomplete> {
+    match cfg.parse_incomplete_paths.len() {
+        0 => Vec::new(),
+        count => vec![render::ParseIncomplete {
+            lang: lang.to_string(),
+            count,
+        }],
+    }
+}
+
 /// Did the helper parse some of its units only PARTLY? Read off the
 /// `retrieval_stats` record(s) on one language's stream: `tus_incomplete`
 /// counts units whose parse raised errors, which clang recovers from by
@@ -2819,6 +2907,8 @@ struct RetrievedStream {
     /// Test files each helper declined to read, per language. The
     /// same rule as `generated_skipped`: reported, never silent.
     test_files_skipped: Vec<render::TestFilesSkipped>,
+    /// Files each helper parsed only partly, per language.
+    parse_incomplete: Vec<render::ParseIncomplete>,
     /// Workspaces whose dependencies were not installed, per language.
     /// The lane scanned, from import syntax alone, and the
     /// report has to say so.
@@ -2863,6 +2953,7 @@ fn resolve_packet_stream(
         // is named for what it is.
         let cfg = rvl_core::parse_stream(&text).1;
         let dependencies_uninstalled = dependencies_uninstalled_of("retrieved stream", &cfg);
+        let parse_incomplete = parse_incomplete_of("retrieved stream", &cfg);
         let test_files_skipped = match cfg.test_files_skipped {
             0 => Vec::new(),
             count => vec![render::TestFilesSkipped {
@@ -2876,6 +2967,7 @@ fn resolve_packet_stream(
             // branch, so there is no root to resolve its files against.
             generated_skipped: 0,
             test_files_skipped,
+            parse_incomplete,
             dependencies_uninstalled,
             total_failure: None,
             degraded: Vec::new(),
@@ -2915,6 +3007,7 @@ fn resolve_packet_stream(
             text: String::new(),
             generated_skipped: 0,
             test_files_skipped: Vec::new(),
+            parse_incomplete: Vec::new(),
             dependencies_uninstalled: Vec::new(),
             total_failure: None,
             retrievers: Vec::new(),
@@ -2981,6 +3074,7 @@ fn resolve_packet_stream(
     let mut combined = String::new();
     let mut generated_skipped = 0usize;
     let mut test_files_skipped: Vec<render::TestFilesSkipped> = Vec::new();
+    let mut parse_incomplete: Vec<render::ParseIncomplete> = Vec::new();
     let mut dependencies_uninstalled: Vec<render::DependenciesUninstalled> = Vec::new();
     let mut degraded: Vec<LangDegradation> = Vec::new();
     let mut status: Vec<render::LangStatus> = Vec::new();
@@ -3035,6 +3129,7 @@ fn resolve_packet_stream(
                 dependencies_uninstalled
                     .extend(dependencies_uninstalled_of(&lang.to_string(), &cfg));
                 retrieval.extend(cfg.retrieval.clone());
+                parse_incomplete.extend(parse_incomplete_of(&lang.to_string(), &cfg));
                 let skipped = cfg.test_files_skipped;
                 if skipped > 0 {
                     test_files_skipped.push(render::TestFilesSkipped {
@@ -3098,6 +3193,7 @@ fn resolve_packet_stream(
         text: combined,
         generated_skipped,
         test_files_skipped,
+        parse_incomplete,
         dependencies_uninstalled,
         total_failure,
         status,
@@ -3111,14 +3207,14 @@ fn resolve_packet_stream(
 /// findings and triaged items, the G1 sites they are index-aligned with
 /// (server-entry sites are partitioned out), the loaded spec cache so callers
 /// can run the G6 config lane against the same specs, and the G2 server-entry
-/// lane's control findings, and whether the commercial tier
+/// lane's control findings and route inventory, and whether the commercial tier
 /// loaded with an empty API corpus over real call sites.
 type ResolvedScan = (
     Vec<rvl_propagate::Finding>,
     Vec<rvl_triage::TriagedItem>,
     Vec<rvl_core::Site>,
     rvl_spec::SpecCache,
-    Vec<rvl_propagate::server_entry::ServerEntryFinding>,
+    ServerLane,
     bool,
 );
 
@@ -3473,7 +3569,10 @@ fn findings_from_sites(
     let served = cache.served_bound(repo_cfg);
     let client = cache.client_bound_by_family(repo_cfg);
     let findings = rvl_propagate::propagate_all(&sites, &cache, &served, &client);
-    let server_findings = rvl_propagate::server_entry::evaluate(&server_sites, &cache);
+    let server = ServerLane {
+        findings: rvl_propagate::server_entry::evaluate(&server_sites, &cache),
+        routes: rvl_propagate::probe_handler::route_handlers(&server_sites, &sites),
+    };
 
     if verbose {
         let server_note = if server_sites.is_empty() {
@@ -3524,14 +3623,7 @@ fn findings_from_sites(
         &unsized_sites,
         cache.construction_bound_specs(),
     ));
-    Ok((
-        findings,
-        items,
-        sites,
-        cache,
-        server_findings,
-        empty_api_corpus,
-    ))
+    Ok((findings, items, sites, cache, server, empty_api_corpus))
 }
 
 /// Map misuse-lane violations into triage items. The class key is (`misuse`,
@@ -3548,6 +3640,7 @@ fn misuse_items(
         .map(|f| rvl_triage::TriagedItem {
             class: rvl_triage::ClassKey {
                 client_type: "misuse".into(),
+                framework_type: String::new(),
                 method: f.class,
                 reason: f.reason,
                 scope: "runtime".into(),
@@ -3576,6 +3669,7 @@ fn unsized_items(
         .map(|f| rvl_triage::TriagedItem {
             class: rvl_triage::ClassKey {
                 client_type: "unsized".into(),
+                framework_type: String::new(),
                 method: f.class,
                 reason: f.reason,
                 scope: "runtime".into(),
@@ -3605,6 +3699,7 @@ fn emission_items(
         .map(|f| rvl_triage::TriagedItem {
             class: rvl_triage::ClassKey {
                 client_type: "emission".into(),
+                framework_type: String::new(),
                 method: f.control.to_string(),
                 // The control name leads so the ladder line reads
                 // "emission.RC-046 — distributed tracing: <why>".
@@ -3823,6 +3918,7 @@ fn run_scan(
             Vec::new(),
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             // The full path takes no `--hook`.
             render::GatedOperation::Commit,
         );
@@ -3845,9 +3941,9 @@ fn run_scan(
         ladder: mut structure,
         rows: structure_rows,
     } = resolve_structure_lane(retrieved, &stream.text, path);
-    structure.extend(server_to_findings(&server));
     // The G6 config lane: same repo, same specs, per-format retrievers.
     let lane = config_lane::run(path, &specs, &snapshot_name(path));
+    structure.extend(server_to_findings(&server, &lane.liveness_probes));
     let blended = blend.then(|| blend::run(path, None, &findings, &sites, stdout_color(color)));
     render_scan_output(
         state_path,
@@ -3874,6 +3970,7 @@ fn run_scan(
         stream.generated_skipped,
         empty_api_corpus,
         stream.test_files_skipped.clone(),
+        stream.parse_incomplete.clone(),
         stream.retrieval.clone(),
         stream.dependencies_uninstalled.clone(),
         render::GatedOperation::Commit,
@@ -4006,6 +4103,8 @@ fn render_scan_output(
     empty_api_corpus: bool,
     // Test files the retrievers declined to read, per language.
     test_files_skipped: Vec<render::TestFilesSkipped>,
+    // Files the retrievers parsed only partly, per language.
+    parse_incomplete: Vec<render::ParseIncomplete>,
     // The retrieval denominator per language.
     retrieval: Vec<rvl_core::RetrievalCensus>,
     // Workspaces scanned without their installed dependencies, per language.
@@ -4026,6 +4125,7 @@ fn render_scan_output(
         generated_skipped,
         empty_api_corpus,
         test_files_skipped,
+        parse_incomplete,
         dependencies_uninstalled,
         degraded_note,
         lang_status,
@@ -4466,6 +4566,11 @@ struct IncrementalScan {
     /// nobody is told about is the silent exclusion the line exists to
     /// prevent.
     test_files_skipped: Vec<render::TestFilesSkipped>,
+    /// Files the helpers parsed only partly, per language, REPOSITORY-WIDE
+    /// like the skip count above and for the same reason: a
+    /// reused entry whose parse was incomplete is still incomplete, and a
+    /// pass that re-parsed nothing must still say so.
+    parse_incomplete: Vec<render::ParseIncomplete>,
     /// Languages whose helper ran THIS pass against an uninstalled
     /// dependency tree. Unlike the test-file skip this is the
     /// pass's own observation, not a repository-wide one: the index keeps no
@@ -4491,6 +4596,7 @@ impl IncrementalScan {
             reparsed_files: Vec::new(),
             lang_degraded: Vec::new(),
             test_files_skipped: Vec::new(),
+            parse_incomplete: Vec::new(),
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: true,
         }
@@ -4528,11 +4634,23 @@ where
             *test_skips.entry(lang).or_default() += 1;
         }
     };
+    // Likewise an entry flagged as parsed only partly: its
+    // packets are reused, and it is counted, or the unit reads as a clean
+    // parse on every pass after the one that parsed it.
+    let mut incompletes: std::collections::BTreeMap<Lang, usize> = Default::default();
+    let mut count_incomplete = |f: &Path| {
+        if let Some(lang) = lang_of_path(f) {
+            *incompletes.entry(lang).or_default() += 1;
+        }
+    };
     for f in &plan.unchanged {
         let h = rvl_index::hash_file(f)?;
         if let Some(cached) = index.planned(f, &h)? {
             if cached.test_skipped {
                 count_skip(f);
+            }
+            if cached.parse_incomplete {
+                count_incomplete(f);
             }
             reused.extend(cached.sites);
         }
@@ -4555,9 +4673,20 @@ where
         .iter()
         .map(String::as_str)
         .collect();
+    // The changed files the helper parsed only partly, named the same way.
+    let incomplete_now: std::collections::BTreeSet<&str> = rr
+        .repo_cfg
+        .parse_incomplete_paths
+        .iter()
+        .map(String::as_str)
+        .collect();
     for f in &plan.changed {
-        if skipped_now.contains(repo_relative(root, f).as_str()) {
+        let rel = repo_relative(root, f);
+        if skipped_now.contains(rel.as_str()) {
             count_skip(f);
+        }
+        if incomplete_now.contains(rel.as_str()) {
+            count_incomplete(f);
         }
     }
 
@@ -4593,7 +4722,15 @@ where
                 .map(|hs| hs.iter().map(|h| root.join(h)).collect())
                 .unwrap_or_default();
             let h = rvl_index::hash_file(f)?;
-            index.put_with_deps(f, &h, &shard_of(&rel, &rr.sites, headers), &deps)?;
+            let shard = shard_of(&rel, &rr.sites, headers);
+            // A unit parsed only partly is recorded AS incomplete, with the
+            // packets that did resolve: the next pass reuses them and has to
+            // count this one too.
+            if incomplete_now.contains(rel.as_str()) {
+                index.put_incomplete_with_deps(f, &h, &shard, &deps)?;
+            } else {
+                index.put_with_deps(f, &h, &shard, &deps)?;
+            }
             indexed += 1;
         }
     }
@@ -4613,6 +4750,13 @@ where
         test_files_skipped: test_skips
             .into_iter()
             .map(|(lang, count)| render::TestFilesSkipped {
+                lang: lang.to_string(),
+                count,
+            })
+            .collect(),
+        parse_incomplete: incompletes
+            .into_iter()
+            .map(|(lang, count)| render::ParseIncomplete {
                 lang: lang.to_string(),
                 count,
             })
@@ -4917,7 +5061,18 @@ fn run_index_build(
                 by_file.entry(s.file_path.clone()).or_default().push(s);
             }
         }
-        let (mut indexed, mut missing) = (0usize, 0usize);
+        // A file parsed only partly is flagged, with whatever packets it
+        // has, even none: the warm scan reading this index must not reuse it
+        // as a clean parse.
+        let incomplete: std::collections::BTreeSet<&str> = cfg
+            .parse_incomplete_paths
+            .iter()
+            .map(String::as_str)
+            .collect();
+        for file in &incomplete {
+            by_file.entry(file.to_string()).or_default();
+        }
+        let (mut indexed, mut missing, mut parse_incomplete) = (0usize, 0usize, 0usize);
         for (file, packets) in by_file {
             let path = PathBuf::from(&file);
             let deps: Vec<PathBuf> = includes
@@ -4925,6 +5080,11 @@ fn run_index_build(
                 .map(|hs| hs.iter().map(PathBuf::from).collect())
                 .unwrap_or_default();
             match rvl_index::hash_file(&path) {
+                Ok(h) if incomplete.contains(file.as_str()) => {
+                    idx.put_incomplete_with_deps(&path, &h, &packets, &deps)?;
+                    indexed += 1;
+                    parse_incomplete += 1;
+                }
                 Ok(h) => {
                     idx.put_with_deps(&path, &h, &packets, &deps)?;
                     indexed += 1;
@@ -4949,7 +5109,8 @@ fn run_index_build(
         }
         println!(
             "indexed {indexed} file(s) | test files skipped {test_skipped} | \
-             unreadable {missing} | unparseable lines {skipped}"
+             parsed incompletely {parse_incomplete} | unreadable {missing} | \
+             unparseable lines {skipped}"
         );
         return Ok(ExitCode::SUCCESS);
     }
@@ -5010,8 +5171,10 @@ fn run_index_build(
     // Likewise for the dependency state: the packets this run indexed were
     // resolved from import syntax, and the index itself does not record that.
     let uninstalled: usize = scan.dependencies_uninstalled.iter().map(|d| d.count).sum();
+    // And for a file parsed only partly, which the index does flag.
+    let incomplete: usize = scan.parse_incomplete.iter().map(|p| p.count).sum();
     println!(
-        "reindexed: reused {} unchanged, retrieved {} changed{}{}",
+        "reindexed: reused {} unchanged, retrieved {} changed{}{}{}",
         scan.reused_files,
         scan.retrieved_files,
         if skipped == 0 {
@@ -5028,6 +5191,15 @@ fn run_index_build(
             format!(
                 ", {uninstalled} workspace{} without installed dependencies",
                 if uninstalled == 1 { "" } else { "s" }
+            )
+        },
+        if incomplete == 0 {
+            String::new()
+        } else {
+            format!(
+                ", {incomplete} file{} parsed incompletely (parse errors; \
+                 their call sites are a floor)",
+                if incomplete == 1 { "" } else { "s" }
             )
         }
     );
@@ -5277,10 +5449,10 @@ fn run_scan_incremental(
     } else {
         resolve_structure_lane(None, "", path)
     };
-    structure.extend(server_to_findings(&server));
     // Config files are not content-hash indexed (parsing them is cheap): the
     // lane simply re-runs on every warm scan, so it can never be stale.
     let mut lane = config_lane::run(path, &specs, &snapshot_name(path));
+    structure.extend(server_to_findings(&server, &lane.liveness_probes));
     if changed_only {
         // SCOPE THE GATE, NOT THE REPORT. A config finding is
         // usually a repo-wide FACT ("18 of 18 workflows declare permissions"),
@@ -5350,6 +5522,7 @@ fn run_scan_incremental(
         0,
         empty_api_corpus,
         scan.test_files_skipped.clone(),
+        scan.parse_incomplete.clone(),
         // Present only when this pass ran a helper that measures it: the
         // census is whole-repo, but a pass that re-parsed no file of that
         // language has none to report, and says nothing rather than zero.
@@ -5420,10 +5593,11 @@ fn run_explain(
     }
     let mut ladder_findings = triage_to_findings(&items, Some(&specs));
     ladder_findings.extend(resolve_structure_findings(retrieved, &stream.text, path));
-    ladder_findings.extend(server_to_findings(&server));
     // Config-lane ids resolve here too: the fresh scan mirrors what the
     // ladder printed, config rows included.
-    ladder_findings.extend(config_lane::run(path, &specs, &snapshot_name(path)).findings);
+    let lane = config_lane::run(path, &specs, &snapshot_name(path));
+    ladder_findings.extend(server_to_findings(&server, &lane.liveness_probes));
+    ladder_findings.extend(lane.findings);
     let Some(f) = ladder_findings.iter().find(|f| f.id == id) else {
         eprintln!(
             "no finding with id '{id}' in the last scan or in a fresh scan of {}; \
@@ -5490,10 +5664,9 @@ fn run_suppress(
                     &stream.text,
                     scan_path,
                 ));
-                ladder_findings.extend(server_to_findings(&server));
-                ladder_findings.extend(
-                    config_lane::run(scan_path, &specs, &snapshot_name(scan_path)).findings,
-                );
+                let lane = config_lane::run(scan_path, &specs, &snapshot_name(scan_path));
+                ladder_findings.extend(server_to_findings(&server, &lane.liveness_probes));
+                ladder_findings.extend(lane.findings);
                 let Some(f) = ladder_findings.iter().find(|f| f.id == id) else {
                     eprintln!(
                         "no finding with id '{id}' in the last scan or in a fresh scan of {}; \
@@ -5542,14 +5715,18 @@ fn run_report(
     incremental: bool,
     json: bool,
     out: Option<&std::path::Path>,
+    queue: bool,
 ) -> anyhow::Result<ExitCode> {
     // Reporting is local-only today: this command shows/writes the payload; it
     // does not transmit it.
-    eprintln!(
-        "note: reporting is local-only; this shows exactly what a scan WOULD send \
-         to the spec factory (shape + language + counts only), it does not \
-         transmit anything"
-    );
+    // The queue view is not the payload, so it does not claim to be.
+    if !queue {
+        eprintln!(
+            "note: reporting is local-only; this shows exactly what a scan WOULD send \
+             to the spec factory (shape + language + counts only), it does not \
+             transmit anything"
+        );
+    }
 
     // Same resolve->scan pipeline scan uses, via the shared building blocks.
     let (findings, sites) = if incremental && retrieved.is_none() {
@@ -5593,6 +5770,16 @@ fn run_report(
         (findings, sites)
     };
 
+    if queue {
+        let queue = report::build_queue(&sites, &findings);
+        if json {
+            println!("{}", serde_json::to_string_pretty(&queue)?);
+        } else {
+            print!("{}", render_queue_human(&queue));
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+
     let report = report::build_report(&sites, &findings, env!("CARGO_PKG_VERSION"));
     let payload = serde_json::to_string_pretty(&report)?;
 
@@ -5611,6 +5798,237 @@ fn run_report(
     Ok(ExitCode::SUCCESS)
 }
 
+/// `report --combine`: read one report payload per repository and print the
+/// surfaces ranked by how many repositories have them. Reads files only: no
+/// scan, no cache, nothing transmitted. An input that cannot be read as a
+/// report payload fails the command, because a skipped repository would
+/// silently lower every count the ranking is made from.
+fn run_report_combine(
+    files: &[PathBuf],
+    json: bool,
+    out: Option<&std::path::Path>,
+) -> anyhow::Result<ExitCode> {
+    let mut reports = Vec::with_capacity(files.len());
+    for f in files {
+        let text = std::fs::read_to_string(f)
+            .with_context(|| format!("reading report payload {}", f.display()))?;
+        let report: report::Report = serde_json::from_str(&text).with_context(|| {
+            format!(
+                "{} is not a report payload (write one with `rvl report --out`)",
+                f.display()
+            )
+        })?;
+        reports.push(report);
+    }
+    let combined = report::combine_reports(&reports);
+    let payload = serde_json::to_string_pretty(&combined)?;
+
+    if let Some(p) = out {
+        std::fs::write(p, &payload)
+            .with_context(|| format!("writing combined report JSON to {}", p.display()))?;
+        eprintln!("wrote combined report to {}", p.display());
+    }
+    if json {
+        println!("{payload}");
+    } else {
+        print!("{}", render_combined_human(&combined));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// The lines that state what was left out of a report and why. The surfaces
+/// they count are not listed anywhere, so without these lines an excluded
+/// surface would be invisible in the human view.
+fn excluded_note(unresolved_sites: u32, internal_surfaces: u32, internal_sites: u32) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    if internal_surfaces > 0 {
+        let _ = writeln!(
+            s,
+            "Not reported: {internal_surfaces} repo-internal surface(s) at {internal_sites} \
+             site(s). The scanned repository declares them itself, so their names stay local."
+        );
+    }
+    if unresolved_sites > 0 {
+        let _ = writeln!(
+            s,
+            "Not reported: {unresolved_sites} site(s) whose client type did not resolve. \
+             There is no API identity to report for them."
+        );
+    }
+    s
+}
+
+/// The human-readable combined view: `repos  sites  lang  client_type.method`,
+/// most widely shared first.
+fn render_combined_human(c: &report::CombinedReport) -> String {
+    use std::fmt::Write as _;
+    const NO_LANG: &str = "-";
+    let mut s = String::new();
+    let _ = writeln!(
+        s,
+        "Unknown API surfaces across {} report(s), ranked by how many reports have each one.
+",
+        c.reports
+    );
+    if c.surfaces.is_empty() {
+        s.push_str(
+            "No unknown API surfaces in these reports.
+",
+        );
+    } else {
+        let rw = c
+            .surfaces
+            .iter()
+            .map(|r| r.repo_count.to_string().len())
+            .max()
+            .unwrap_or(1)
+            .max("repos".len());
+        let w = c
+            .surfaces
+            .iter()
+            .map(|r| r.site_count.to_string().len())
+            .max()
+            .unwrap_or(1)
+            .max("sites".len());
+        let lw = c
+            .surfaces
+            .iter()
+            .map(|r| r.lang.len().max(NO_LANG.len()))
+            .max()
+            .unwrap_or(NO_LANG.len())
+            .max("lang".len());
+        let _ = writeln!(
+            s,
+            "  {:>rw$}  {:>w$}  {:<lw$}  surface",
+            "repos", "sites", "lang"
+        );
+        let _ = writeln!(
+            s,
+            "  {:>rw$}  {:>w$}  {:<lw$}  -------",
+            "-".repeat(rw),
+            "-".repeat(w),
+            "-".repeat(lw)
+        );
+        for r in &c.surfaces {
+            let lang = if r.lang.is_empty() { NO_LANG } else { &r.lang };
+            let _ = writeln!(
+                s,
+                "  {:>rw$}  {:>w$}  {:<lw$}  {}.{}",
+                r.repo_count, r.site_count, lang, r.client_type, r.method
+            );
+        }
+        let shared = c.surfaces.iter().filter(|r| r.repo_count > 1).count();
+        let _ = writeln!(
+            s,
+            "
+{} unknown API surface(s), {} in more than one report.",
+            c.surfaces.len(),
+            shared
+        );
+    }
+    s.push_str(&excluded_note(
+        c.unresolved_sites,
+        c.repo_internal_surfaces,
+        c.repo_internal_sites,
+    ));
+    s
+}
+
+/// The spec-authoring queue as a table: one row per finding with no spec, its
+/// two gates and the lane they route it to. The header says that this is not
+/// the payload, because it names surfaces the payload only counts.
+fn render_queue_human(q: &report::AuthoringQueue) -> String {
+    use rvl_core::authoring::Lane;
+    use std::fmt::Write as _;
+    const NO_LANG: &str = "-";
+    const UNRESOLVED: &str = "(unresolved)";
+    let mut s = String::new();
+    s.push_str(
+        "The spec-authoring queue: every finding with no spec, and where it goes.\n\
+         LOCAL ONLY. This is not the report payload: it names the surfaces that this \
+         repository declares itself, and it is never sent.\n\n\
+         A finding gets a spec only if it is deterministic (the client type resolved, so a \
+         rule has an identity to key on) and transferable (the API is not declared in this \
+         repository). Every other finding goes to no spec and stays with the agent lenses.\n\n",
+    );
+    if q.entries.is_empty() {
+        s.push_str("No findings without a spec: the queue is empty.\n");
+        return s;
+    }
+    let yes_no = |b: bool| if b { "yes" } else { "no" };
+    let w = q
+        .entries
+        .iter()
+        .map(|e| e.site_count.to_string().len())
+        .max()
+        .unwrap_or(1)
+        .max("sites".len());
+    let lw = q
+        .entries
+        .iter()
+        .map(|e| e.lang.len())
+        .max()
+        .unwrap_or(0)
+        .max("lang".len());
+    let nw = q
+        .entries
+        .iter()
+        .map(|e| e.routing.lane.label().len())
+        .max()
+        .unwrap_or(0)
+        .max("lane".len());
+    let (dw, tw) = ("deterministic".len(), "transferable".len());
+    let _ = writeln!(
+        s,
+        "  {:>w$}  {:<lw$}  {:<dw$}  {:<tw$}  {:<nw$}  surface",
+        "sites", "lang", "deterministic", "transferable", "lane"
+    );
+    let _ = writeln!(
+        s,
+        "  {}  {}  {}  {}  {}  -------",
+        "-".repeat(w),
+        "-".repeat(lw),
+        "-".repeat(dw),
+        "-".repeat(tw),
+        "-".repeat(nw)
+    );
+    for e in &q.entries {
+        let lang = if e.lang.is_empty() { NO_LANG } else { &e.lang };
+        // An unresolved client type is empty or `invalid type`. Neither reads
+        // as a name in a table, so the row says what it is.
+        let client_type = if e.routing.deterministic {
+            e.client_type.as_str()
+        } else {
+            UNRESOLVED
+        };
+        let _ = writeln!(
+            s,
+            "  {:>w$}  {:<lw$}  {:<dw$}  {:<tw$}  {:<nw$}  {}.{}",
+            e.site_count,
+            lang,
+            yes_no(e.routing.deterministic),
+            yes_no(e.routing.transferable),
+            e.routing.lane.label(),
+            client_type,
+            e.method
+        );
+    }
+    let to_spec = q
+        .entries
+        .iter()
+        .filter(|e| e.routing.lane == Lane::ApiSpec)
+        .count();
+    let _ = writeln!(
+        s,
+        "\n{} finding(s) with no spec: {} to the API spec lane (G1), {} to no spec.",
+        q.entries.len(),
+        to_spec,
+        q.entries.len() - to_spec
+    );
+    s
+}
+
 /// The human-readable report: an explicit header stating precisely what would
 /// leave and that it carries no source/paths, the
 /// `site_count  lang  client_type.method` table, and a total-surface footer.
@@ -5627,8 +6045,14 @@ fn render_report_human(report: &report::Report) -> String {
          ever leaves this machine.\n\n",
     );
 
+    let excluded = excluded_note(
+        report.unresolved_sites,
+        report.repo_internal_surfaces,
+        report.repo_internal_sites,
+    );
     if report.surfaces.is_empty() {
         s.push_str("No unknown API surfaces: nothing would be reported.\n");
+        s.push_str(&excluded);
         return s;
     }
 
@@ -5696,6 +6120,7 @@ fn render_report_human(report: &report::Report) -> String {
              language and naming either would be wrong."
         );
     }
+    s.push_str(&excluded);
     s
 }
 
@@ -6899,6 +7324,7 @@ fn run() -> anyhow::Result<ExitCode> {
         }
         Cmd::Risk { cmd } => return Ok(rvl_data::risk::run(cmd)),
         Cmd::Control { cmd } => return Ok(rvl_data::control::run(cmd)),
+        Cmd::Factor { cmd } => return Ok(rvl_data::factor::run(cmd)),
         Cmd::Compliance { cmd } => return Ok(rvl_data::compliance::run(cmd)),
         Cmd::Knowledge { cmd } => return Ok(rvl_data::knowledge::run(cmd)),
         Cmd::Incident { cmd } => return Ok(rvl_data::incident::run(cmd)),
@@ -7103,7 +7529,9 @@ fn run() -> anyhow::Result<ExitCode> {
             incremental,
             json,
             out,
-        } => run_report(
+            queue,
+            combine,
+        } if combine.is_empty() => run_report(
             &store,
             &keyset,
             &cfg.index_dir,
@@ -7114,7 +7542,11 @@ fn run() -> anyhow::Result<ExitCode> {
             incremental,
             json,
             out.as_deref(),
+            queue,
         ),
+        Cmd::Report {
+            json, out, combine, ..
+        } => run_report_combine(&combine, json, out.as_deref()),
         Cmd::Explain {
             id,
             path,
@@ -7322,6 +7754,7 @@ fn run() -> anyhow::Result<ExitCode> {
         | Cmd::Status
         | Cmd::Risk { .. }
         | Cmd::Control { .. }
+        | Cmd::Factor { .. }
         | Cmd::Compliance { .. }
         | Cmd::Knowledge { .. }
         | Cmd::Incident { .. }
@@ -9451,6 +9884,68 @@ mod tests {
         assert_eq!(edited.sites.len(), 3);
     }
 
+    /// cindex says which translation units parsed with errors.
+    /// The warm path reused such a unit's entry as a clean zero on every
+    /// later pass. The count is repository-wide: the cold pass reads it off
+    /// the helper's record, the warm pass off the entries it reuses.
+    #[test]
+    fn an_incomplete_parse_is_counted_on_the_cold_and_the_warm_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+        std::fs::write(dir.path().join("broken.c"), "#include <gone.h>\n").unwrap();
+        std::fs::write(dir.path().join("clean.c"), "int b;\n").unwrap();
+        let candidates = walk_source_files(dir.path());
+        let incomplete = |scan: &IncrementalScan| -> Vec<(String, usize)> {
+            scan.parse_incomplete
+                .iter()
+                .map(|p| (p.lang.clone(), p.count))
+                .collect()
+        };
+        // The fake cindex: `broken.c` parses with errors, whatever its content.
+        let retrieve = |changed: &[PathBuf]| {
+            let mut rr = fake_c_retrieve(dir.path(), changed);
+            rr.repo_cfg.parse_incomplete_paths = changed
+                .iter()
+                .map(|c| repo_relative(dir.path(), c))
+                .filter(|rel| rel == "broken.c")
+                .collect();
+            Ok(rr)
+        };
+
+        let cold = incremental_sites(&idx, dir.path(), &candidates, retrieve).unwrap();
+        assert_eq!(cold.retrieved_files, 2);
+        assert_eq!(incomplete(&cold), vec![("C/C++".to_string(), 1)]);
+
+        // Warm, nothing changed: no helper run, and the reused entry still
+        // says its parse was incomplete.
+        let warm = incremental_sites(&idx, dir.path(), &candidates, |_| {
+            panic!("nothing changed, the helper must not run")
+        })
+        .unwrap();
+        assert_eq!(warm.reused_files, 2);
+        assert_eq!(incomplete(&warm), vec![("C/C++".to_string(), 1)]);
+
+        // Only the clean file changes: one reused incomplete entry, counted
+        // beside a re-parse that reports none.
+        std::fs::write(dir.path().join("clean.c"), "long b;\n").unwrap();
+        let mixed = incremental_sites(&idx, dir.path(), &candidates, retrieve).unwrap();
+        assert_eq!((mixed.reused_files, mixed.retrieved_files), (1, 1));
+        assert_eq!(incomplete(&mixed), vec![("C/C++".to_string(), 1)]);
+
+        // The broken file is edited and now parses cleanly: the flag clears.
+        std::fs::write(dir.path().join("broken.c"), "int a;\n").unwrap();
+        let fixed = incremental_sites(&idx, dir.path(), &candidates, |changed| {
+            Ok(fake_c_retrieve(dir.path(), changed))
+        })
+        .unwrap();
+        assert!(incomplete(&fixed).is_empty(), "{:?}", incomplete(&fixed));
+        let settled = incremental_sites(&idx, dir.path(), &candidates, |_| {
+            panic!("nothing changed, the helper must not run")
+        })
+        .unwrap();
+        assert!(incomplete(&settled).is_empty());
+    }
+
     /// `index reindex --files` is what the background warm runs. A header in
     /// that list maps to the TUs the index knows include it.
     #[test]
@@ -9686,6 +10181,7 @@ mod tests {
             reparsed_files: Vec::new(),
             lang_degraded,
             test_files_skipped: Vec::new(),
+            parse_incomplete: Vec::new(),
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: false,
         }

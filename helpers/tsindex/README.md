@@ -73,6 +73,34 @@ is a `receiver.method(...)` call. Every record carries:
 - `callers`, `callees` — **empty arrays** (see below).
 - `lang` — `"typescript"`.
 
+## Misuse shapes: `missing_await`
+
+A call that is a statement, and whose type is a thenable, is a floating
+promise. Nothing holds the result, so a rejection has no handler. tsindex
+reports it on the same stream as an aggregate with `site_kind:
+"misuse_shape"`: one packet for each enclosing function and identity. The
+contract is in [docs/retrievers.md](../../docs/retrievers.md), section
+"Misuse shapes".
+
+- `client_type` is the identity: `promise` for the `Promise` or `PromiseLike`
+  of the standard library, and `thenable` for any other type that has a
+  `then` member.
+- `const_args` has `misuse_class` (`missing_await`) and `misuse_count`, with
+  `how: "aggregate"`.
+- `func` is the name of the callee. The line and the snippet are those of the
+  first occurrence.
+
+These forms are not reported: `await f()`, `return f()`, `const p = f()`,
+`void f()`, `f().catch(fn)`, and `f().then(ok, fail)`.
+
+The type test fails closed. A call with the type `any` or `unknown` is not
+reported, because a wrong report is worse here than a missed one. This is the
+opposite of `callReturnsThenable`, which keeps a client site when the type is
+not known. The answer is kept for each callee symbol when the callee has one
+declaration and a return type with no type parameter. A generic or overloaded
+callee is computed at each call, so the result does not depend on the order of
+the calls.
+
 ## The `repo_config` record (one per run)
 
 In addition to the per-site packets, tsindex emits **exactly one** repo-scoped
@@ -146,6 +174,26 @@ though the value is computed).
 construction handed a pre-built options *variable* — `new DataSource(opts)`,
 where `opts` (and its `extra.query_timeout`) is a separate `const` — is not
 traced back to that variable, so its fields are missed.
+
+## Unsized constructions
+
+A `new` of a class that takes a bound when it is built is one packet with
+`site_kind: "unsized_construction"`: `pg.Pool` (class `pool`) and
+`lru-cache.LRUCache` (class `cache`). The list is `BOUND_CONSTRUCTORS` in
+`tsindex.js`. The packet is not a call site.
+
+`const_args` lists what the construction writes. `bound_class` carries the
+class. Each property of the options object is one entry under its own name
+(`max`, `maxSize`, `ttl`): `how: "literal"` or `"named_constant"` with the
+value when it is a constant, `how: "name"` with the source text when it is
+not. A bare number (`new LRU(500)`, the form before lru-cache 7) is `arg0`.
+Options that are not written at the construction (`{ ...base }`, a computed
+key, `new Pool(config)`) are named in one `bound_opaque` entry.
+
+The helper does not decide which option is a bound. A bounded construction is
+also a packet, and it lists its bound. `func` is the class name and `receiver`
+is `""`. A default import of `lru-cache` gets the key `lru-cache.LRUCache` on
+an uninstalled tree also. See "Unsized constructions" in `docs/retrievers.md`.
 
 ## What it skips
 
@@ -349,6 +397,8 @@ ioredis) resolves at tier `high` with a package-qualified `client_type`, that a
 construction is retrievable, that two calls on one line with different client
 types keep distinct keys, that an unresolved strong-verb call still emits at
 `low`, and that noise (`.push`/`.map`/`.toString`) is not emitted.
+`testdata/fixture/src/floating.ts` holds each floating form and the bounded
+form of each, for the `missing_await` tests.
 `testdata/fixture-tests/` holds one file per test-path convention beside
 three production files, for the tests that pin what is skipped, what is
 counted, and what `--include-tests` restores.

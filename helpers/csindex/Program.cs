@@ -289,6 +289,8 @@ internal static class Retriever
     private const string SiteKindServerEntry = "server_entry";
     private const string SiteKindBackgroundJob = "background_job";
     private const string SiteKindEmission = "emission_point";
+    private const string SiteKindMisuse = "misuse_shape";
+    private const string SiteKindUnsized = "unsized_construction";
 
     // -- G1 client-call selection tables -------------------------------------
     //
@@ -426,6 +428,37 @@ internal static class Retriever
     {
         "LogError", "LogCritical", "Error", "Fatal",
     };
+
+    // -- unsized-construction tables ----------------------------------------
+    //
+    // An object that takes a bound was built here. Like every table above
+    // these select WHICH constructions to surface. Whether one is unbounded
+    // is spec knowledge downstream (ConstructionBoundSpec), with one
+    // exception that the lane's contract for C# asks for: a MemoryCache
+    // whose options set SizeLimit is the bounded form and is not reported.
+
+    // "<containing type>.<method>" of a static method -> bound class. The
+    // key is also the packet's client_type, the identity a spec joins on.
+    private static readonly Dictionary<string, string> BoundFactories = new()
+    {
+        ["System.Threading.Channels.Channel.CreateUnbounded"] = "queue",
+        ["System.IO.File.ReadAllText"] = "read",
+        ["System.IO.File.ReadAllBytes"] = "read",
+    };
+
+    // The method names above, so that only a call spelled like one of them
+    // pays for symbol resolution.
+    private static readonly HashSet<string> BoundCallNames = new()
+    {
+        "CreateUnbounded", "ReadAllText", "ReadAllBytes", "AddMemoryCache",
+    };
+
+    private const string MemoryCacheType = "Microsoft.Extensions.Caching.Memory.MemoryCache";
+    private const string MemoryCacheOptionsType = "Microsoft.Extensions.Caching.Memory.MemoryCacheOptions";
+    private const string MemoryCacheRegistration =
+        "Microsoft.Extensions.DependencyInjection.MemoryCacheServiceCollectionExtensions.AddMemoryCache";
+    private const string OptionsCreate = "Microsoft.Extensions.Options.Options.Create";
+    private const string MemoryCacheSizeLimit = "SizeLimit";
 
     private static readonly HashSet<string> SkipDirs = new()
     {
@@ -686,7 +719,269 @@ internal static class Retriever
         }
 
         outRecords.AddRange(emissions.Records(snapshot));
+        // After the invocation walk: the misuse lane leaves a handler to the
+        // emission lane when that lane counts it as a swallow, and which
+        // handlers emit is known only now.
+        outRecords.AddRange(MisuseCollector.Records(rootNode, model, emissions, filePath, snapshot));
+        outRecords.AddRange(UnsizedConstructions(rootNode, model, filePath, snapshot));
         return outRecords;
+    }
+
+    // -- unsized constructions ----------------------------------------------
+
+    /// One packet per construction of an object that takes a bound: an
+    /// unbounded channel, a whole-file read, a MemoryCache with no SizeLimit.
+    /// Every identity is matched on a RESOLVED symbol. A type from an
+    /// unrestored package does not resolve, and the construction is then
+    /// omitted: this lane has no name-match tier.
+    ///
+    /// No packet carries bound_escapes. A channel and a file read have no
+    /// setter, and MemoryCacheOptions is read when the cache is built, so
+    /// nothing outside the constructing function can bound the value later.
+    private static List<Packet> UnsizedConstructions(
+        SyntaxNode rootNode, SemanticModel model, string filePath, string snapshot)
+    {
+        var outRecords = new List<Packet>();
+        foreach (var node in rootNode.DescendantNodes())
+        {
+            string clientType = null, func = null, boundClass = null;
+            List<ConstArg> seen = null;
+            switch (node)
+            {
+                case InvocationExpressionSyntax inv:
+                    var called = inv.Expression is MemberAccessExpressionSyntax member ? member.Name : inv.Expression;
+                    if (called is not SimpleNameSyntax simple || !BoundCallNames.Contains(simple.Identifier.ValueText))
+                    {
+                        continue;
+                    }
+                    var callee = StaticCallee(model, inv);
+                    if (callee == null) continue;
+                    var args = inv.ArgumentList.Arguments;
+                    if (BoundFactories.TryGetValue(callee, out boundClass))
+                    {
+                        clientType = callee;
+                        seen = new List<ConstArg>();
+                        // A read takes a path, not an option: nothing to observe.
+                        for (int i = 0; boundClass != "read" && i < args.Count; i++)
+                        {
+                            seen.Add(Observation(model, i,
+                                args[i].NameColon?.Name.Identifier.ValueText ?? $"arg{i}", args[i].Expression));
+                        }
+                    }
+                    else if (callee == MemoryCacheRegistration)
+                    {
+                        clientType = MemoryCacheType;
+                        boundClass = "cache";
+                        // Reduced extension form: the receiver is not an argument.
+                        seen = args.Count == 0
+                            ? new List<ConstArg>()
+                            : SetupLambdaOptions(model, args[^1].Expression);
+                    }
+                    else
+                    {
+                        continue;
+                    }
+                    func = callee[(callee.LastIndexOf('.') + 1)..];
+                    break;
+                case BaseObjectCreationExpressionSyntax creation:
+                    if (!IsType(model, creation, MemoryCacheType)) continue;
+                    clientType = MemoryCacheType;
+                    func = "MemoryCache";
+                    boundClass = "cache";
+                    var ctorArgs = creation.ArgumentList?.Arguments;
+                    seen = ctorArgs is { Count: > 0 }
+                        ? CacheOptions(model, ctorArgs.Value[0].Expression, creation)
+                        : new List<ConstArg>();
+                    break;
+                default:
+                    continue;
+            }
+            if (boundClass == "cache" && seen.Any(o => o.Name == MemoryCacheSizeLimit && !IsNullLiteral(o)))
+            {
+                continue;
+            }
+
+            var rec = NewPacket(snapshot, filePath, Line(node), EnclosingFunction(node).Name, func,
+                "", clientType, Cap(node.ToString()), "");
+            rec.SiteKind = SiteKindUnsized;
+            rec.Prov.ClientTypeResolved = true;
+            rec.ConstArgs.Add(new ConstArg { Name = "bound_class", Value = boundClass, How = "aggregate" });
+            rec.ConstArgs.AddRange(seen);
+            outRecords.Add(rec);
+        }
+        return outRecords;
+    }
+
+    private static bool IsNullLiteral(ConstArg obs) => obs.How == "literal" && obs.Value == "null";
+
+    /// "<containing type>.<method>" for a call that resolves to a static
+    /// method (an extension method included), or null. When overload
+    /// resolution fails on an argument, the candidates still name the method.
+    private static string StaticCallee(SemanticModel model, InvocationExpressionSyntax inv)
+    {
+        var info = model.GetSymbolInfo(inv);
+        if ((info.Symbol ?? info.CandidateSymbols.FirstOrDefault()) is not IMethodSymbol method) return null;
+        method = method.ReducedFrom ?? method;
+        if (!method.IsStatic || method.ContainingType == null) return null;
+        return Identity(method.ContainingType) + "." + method.Name;
+    }
+
+    private static bool IsType(SemanticModel model, ExpressionSyntax expr, string identity)
+    {
+        var type = model.GetTypeInfo(expr).Type;
+        return type != null && type.TypeKind != TypeKind.Error && Identity(type) == identity;
+    }
+
+    /// One option as an observation: its value when the compiler folds it to
+    /// a constant, its source text as a NAME when it does not.
+    private static ConstArg Observation(SemanticModel model, int index, string name, ExpressionSyntax value)
+    {
+        var constant = model.GetConstantValue(value);
+        if (!constant.HasValue)
+        {
+            return new ConstArg { Index = index, Name = name, Value = value.ToString(), How = "name" };
+        }
+        if (value is LiteralExpressionSyntax lit)
+        {
+            return new ConstArg { Index = index, Name = name, Value = lit.Token.Text, How = "literal" };
+        }
+        var text = constant.Value switch
+        {
+            null => "null",
+            bool b => b ? "true" : "false",
+            IFormattable f => f.ToString(null, System.Globalization.CultureInfo.InvariantCulture),
+            var other => other.ToString(),
+        };
+        return new ConstArg { Index = index, Name = name, Value = text, How = "named_constant" };
+    }
+
+    private static ConstArg Opaque(SyntaxNode unseen) =>
+        new() { Name = "bound_opaque", Value = Cap(unseen.ToString()), How = "aggregate" };
+
+    /// `x.Prop = value` where `x` is `target`: the option an assignment sets.
+    private static ConstArg AssignedOption(SemanticModel model, AssignmentExpressionSyntax assign, ISymbol target)
+    {
+        if (!assign.IsKind(SyntaxKind.SimpleAssignmentExpression)
+            || assign.Left is not MemberAccessExpressionSyntax ma
+            || ma.Expression is not IdentifierNameSyntax id
+            || !SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(id).Symbol, target))
+        {
+            return null;
+        }
+        return Observation(model, 0, ma.Name.Identifier.ValueText, assign.Right);
+    }
+
+    /// The options every `x.Prop = value` in `scope` sets on `target`, plus
+    /// bound_opaque when `target` is used in any other way except at
+    /// `allowed` (reassigned, passed to a call): its options are then not all
+    /// written where this function can see them.
+    private static List<ConstArg> OptionsSetOn(
+        SemanticModel model, SyntaxNode scope, ISymbol target, SyntaxNode allowed)
+    {
+        var seen = new List<ConstArg>();
+        SyntaxNode leak = null;
+        foreach (var id in scope.DescendantNodes().OfType<IdentifierNameSyntax>())
+        {
+            if (id == allowed || id.Identifier.ValueText != target.Name
+                || !SymbolEqualityComparer.Default.Equals(model.GetSymbolInfo(id).Symbol, target))
+            {
+                continue;
+            }
+            if (id.Parent is MemberAccessExpressionSyntax ma && ma.Expression == id)
+            {
+                if (ma.Parent is AssignmentExpressionSyntax assign && assign.Left == ma)
+                {
+                    var obs = AssignedOption(model, assign, target);
+                    if (obs != null)
+                    {
+                        seen.Add(obs);
+                        continue;
+                    }
+                }
+                else if (ma.Parent is not InvocationExpressionSyntax)
+                {
+                    continue; // a read of one option
+                }
+            }
+            leak ??= id.Parent;
+        }
+        if (leak != null) seen.Add(Opaque(leak));
+        return seen;
+    }
+
+    /// What the function shows of the options a MemoryCache is built from.
+    /// Seen in full: `new MemoryCacheOptions { ... }` written inline, wrapped
+    /// in Options.Create, or held in a local that is only configured and then
+    /// passed here. Anything else (a parameter, a field, a call) is
+    /// bound_opaque.
+    private static List<ConstArg> CacheOptions(SemanticModel model, ExpressionSyntax arg, SyntaxNode construction)
+    {
+        while (true)
+        {
+            if (arg is ParenthesizedExpressionSyntax paren)
+            {
+                arg = paren.Expression;
+            }
+            else if (arg is InvocationExpressionSyntax wrap && StaticCallee(model, wrap) == OptionsCreate
+                && wrap.ArgumentList.Arguments.Count == 1)
+            {
+                arg = wrap.ArgumentList.Arguments[0].Expression;
+            }
+            else
+            {
+                break;
+            }
+        }
+
+        if (arg is BaseObjectCreationExpressionSyntax inline && IsType(model, inline, MemoryCacheOptionsType))
+        {
+            return InitializerOptions(model, inline);
+        }
+
+        if (arg is IdentifierNameSyntax id && model.GetSymbolInfo(id).Symbol is ILocalSymbol local
+            && local.DeclaringSyntaxReferences.FirstOrDefault()?.GetSyntax() is VariableDeclaratorSyntax decl
+            && decl.Initializer?.Value is BaseObjectCreationExpressionSyntax built
+            && IsType(model, built, MemoryCacheOptionsType))
+        {
+            var function = construction.Ancestors().FirstOrDefault(a =>
+                a is BaseMethodDeclarationSyntax or LocalFunctionStatementSyntax or AnonymousFunctionExpressionSyntax)
+                ?? construction.SyntaxTree.GetRoot();
+            var seen = InitializerOptions(model, built);
+            seen.AddRange(OptionsSetOn(model, function, local, id));
+            return seen;
+        }
+
+        return new List<ConstArg> { Opaque(arg) };
+    }
+
+    private static List<ConstArg> InitializerOptions(SemanticModel model, BaseObjectCreationExpressionSyntax creation)
+    {
+        var seen = new List<ConstArg>();
+        foreach (var expr in creation.Initializer?.Expressions ?? default)
+        {
+            if (expr is AssignmentExpressionSyntax { Left: IdentifierNameSyntax prop } assign)
+            {
+                seen.Add(Observation(model, 0, prop.Identifier.ValueText, assign.Right));
+            }
+        }
+        return seen;
+    }
+
+    /// The options an `AddMemoryCache(options => ...)` lambda sets. A setup
+    /// action that is not a lambda written here is bound_opaque.
+    private static List<ConstArg> SetupLambdaOptions(SemanticModel model, ExpressionSyntax setup)
+    {
+        var parameter = setup switch
+        {
+            SimpleLambdaExpressionSyntax lambda => lambda.Parameter,
+            ParenthesizedLambdaExpressionSyntax { ParameterList.Parameters.Count: 1 } p => p.ParameterList.Parameters[0],
+            _ => null,
+        };
+        if (parameter == null || model.GetDeclaredSymbol(parameter) is not { } symbol)
+        {
+            return new List<ConstArg> { Opaque(setup) };
+        }
+        return OptionsSetOn(model, ((LambdaExpressionSyntax)setup).Body, symbol, allowed: null);
     }
 
     // -- receiver resolution -------------------------------------------------
@@ -950,6 +1245,15 @@ internal static class Retriever
             return -1;
         }
 
+        /// Whether Records() counts this catch as a swallow: it neither emits
+        /// anything recognized nor re-throws. Final only after the invocation
+        /// walk has offered every call.
+        public bool IsSwallow(CatchClauseSyntax node)
+        {
+            var i = _catches.IndexOf(node);
+            return i >= 0 && !_catchEmits[i] && !_catchRethrows[i];
+        }
+
         /// The file's emission aggregates, plus the SWALLOW fact RC-027's
         /// capture-vs-swallow question needs: a catch that neither emits
         /// anything recognized nor re-throws, aggregated per function under
@@ -995,6 +1299,182 @@ internal static class Retriever
                 outRecords.Add(rec);
             }
             return outRecords;
+        }
+    }
+
+    // -- misuse shapes -------------------------------------------------------
+    //
+    // Shapes that are wrong where they stand. They ride the SAME stream,
+    // stamped site_kind: "misuse_shape", as AGGREGATES like the emission
+    // points: one packet per (enclosing function, class, identity), with the
+    // class and the count in const_args. Two classes:
+    //
+    //   overbroad_catch  `catch (Exception)` and a bare `catch`. Identity:
+    //                    System.Exception, or "bare".
+    //   sync_over_async  a synchronous wait on a Task or a ValueTask: `.Result`,
+    //                    `.Wait()` and `GetAwaiter().GetResult()`. Identity:
+    //                    the task type and the member that waits.
+    //
+    // The retrieval/judgment split holds: which control a shape violates, and
+    // which identities are legitimate, is a misuse spec downstream.
+    //
+    // Detection is SEMANTIC, like every other lane here: the caught type and
+    // the member that waits must resolve. A `Result` property or an
+    // `Exception` class of the target's own, and a task type that does not
+    // resolve, emit nothing.
+    //
+    // One written name is read without resolution: `Exception` or
+    // `System.Exception` in a catch, when it binds to NOTHING. A project with
+    // ImplicitUsings has no `using System;` in the file, and this compilation
+    // does not load the project, so the root type itself does not resolve
+    // there. The packet then has client_type_resolved FALSE, the same
+    // low-confidence tier as a strong I/O verb on an unresolved receiver.
+    //
+    // Kept back, because each is a different FACT:
+    //
+    //   - A handler that throws again. It propagates the error.
+    //   - A handler with a `when` filter. The filter narrows the type.
+    //   - A handler the emission lane counts as a swallow. That is the
+    //     catch_clause fact already, and one handler is reported once.
+    //   - `Wait` with an argument. A timeout or a token bounds the wait.
+
+    private static class MisuseCollector
+    {
+        private const string RootException = "System.Exception";
+        private const string AwaiterNamespace = "System.Runtime.CompilerServices";
+
+        // The awaited type behind each BCL awaiter, the plain ones and the
+        // ones `ConfigureAwait` returns.
+        private static readonly Dictionary<string, string> AwaiterTaskTypes = new()
+        {
+            ["TaskAwaiter"] = "System.Threading.Tasks.Task",
+            ["ConfiguredTaskAwaiter"] = "System.Threading.Tasks.Task",
+            ["ValueTaskAwaiter"] = "System.Threading.Tasks.ValueTask",
+            ["ConfiguredValueTaskAwaiter"] = "System.Threading.Tasks.ValueTask",
+        };
+
+        private static readonly HashSet<string> TaskTypes = new(AwaiterTaskTypes.Values);
+
+        private sealed class Agg
+        {
+            public int Line;
+            public string Method;
+            public string Snippet;
+            public int Count;
+            // False when any occurrence was read from the written name.
+            public bool Resolved = true;
+        }
+
+        public static List<Packet> Records(SyntaxNode root, SemanticModel model,
+            EmissionCollector emissions, string filePath, string snapshot)
+        {
+            var aggs = new Dictionary<(string Symbol, string Class, string Identity), Agg>();
+
+            void Note(SyntaxNode node, string cls, string identity, string method, string snippet,
+                bool resolved = true)
+            {
+                var key = (EnclosingFunction(node).Name, cls, identity);
+                if (!aggs.TryGetValue(key, out var agg))
+                {
+                    aggs[key] = agg = new Agg { Line = Line(node), Method = method, Snippet = snippet };
+                }
+                agg.Count++;
+                agg.Resolved &= resolved;
+            }
+
+            foreach (var node in root.DescendantNodes())
+            {
+                switch (node)
+                {
+                    case CatchClauseSyntax handler:
+                        var (caught, resolved) = OverbroadType(handler, model);
+                        if (caught != null && !Rethrows(handler) && !emissions.IsSwallow(handler))
+                        {
+                            Note(handler, "overbroad_catch", caught, "catch", "", resolved);
+                        }
+                        break;
+                    case MemberAccessExpressionSyntax access:
+                        var waited = SyncWaitTarget(access, model);
+                        if (waited != null)
+                        {
+                            // The snippet is the whole wait: `t.Wait()`, not `t.Wait`.
+                            var wait = access.Parent is InvocationExpressionSyntax ? access.Parent : access;
+                            Note(access, "sync_over_async", waited, access.Name.Identifier.ValueText,
+                                Cap(wait.ToString()));
+                        }
+                        break;
+                }
+            }
+
+            var outRecords = new List<Packet>();
+            foreach (var kv in aggs.OrderBy(kv => kv.Value.Line)
+                .ThenBy(kv => kv.Key.Class, StringComparer.Ordinal)
+                .ThenBy(kv => kv.Key.Identity, StringComparer.Ordinal))
+            {
+                var (symbol, cls, identity) = kv.Key;
+                var agg = kv.Value;
+                // Volume control: no function body on aggregates.
+                var rec = NewPacket(snapshot, filePath, agg.Line, symbol, agg.Method, "", identity,
+                    agg.Snippet, "");
+                rec.SiteKind = SiteKindMisuse;
+                rec.ConstArgs = new List<ConstArg>
+                {
+                    new() { Index = 0, Name = "misuse_class", Value = cls, How = "aggregate" },
+                    new() { Index = 0, Name = "misuse_count", Value = agg.Count.ToString(), How = "aggregate" },
+                };
+                rec.Prov.ClientTypeResolved = agg.Resolved;
+                outRecords.Add(rec);
+            }
+            return outRecords;
+        }
+
+        /// The root type a handler catches, "bare" for `catch { }`, or null
+        /// for a handler that is narrower: another type, or a `when` filter.
+        /// Resolved is false when the type is read from the written name.
+        private static (string Caught, bool Resolved) OverbroadType(
+            CatchClauseSyntax handler, SemanticModel model)
+        {
+            if (handler.Filter != null) return (null, false);
+            if (handler.Declaration == null) return ("bare", true);
+            var written = handler.Declaration.Type;
+            var type = model.GetTypeInfo(written).Type;
+            if (type == null || type.TypeKind == TypeKind.Error)
+            {
+                return written.ToString() is "Exception" or "System.Exception"
+                    ? (RootException, false)
+                    : (null, false);
+            }
+            return Identity(type) == RootException ? (RootException, true) : (null, false);
+        }
+
+        /// A throw anywhere in the handler, statement or expression.
+        private static bool Rethrows(CatchClauseSyntax handler) =>
+            handler.Block.DescendantNodes()
+                .Any(n => n is ThrowStatementSyntax or ThrowExpressionSyntax);
+
+        /// The identity of the synchronous wait a member access makes
+        /// ("System.Threading.Tasks.Task.Result"), or null when it is not one.
+        private static string SyncWaitTarget(MemberAccessExpressionSyntax access, SemanticModel model)
+        {
+            var member = access.Name.Identifier.ValueText;
+            if (member is not ("Result" or "Wait" or "GetResult")) return null;
+            var symbol = model.GetSymbolInfo(access).Symbol;
+            var owner = symbol?.ContainingType;
+            if (owner == null) return null;
+            switch (symbol)
+            {
+                case IPropertySymbol when member == "Result" && TaskTypes.Contains(Identity(owner)):
+                    return Identity(owner) + ".Result";
+                case IMethodSymbol wait when member == "Wait" && wait.Parameters.Length == 0
+                    && TaskTypes.Contains(Identity(owner)):
+                    return Identity(owner) + ".Wait";
+                case IMethodSymbol when member == "GetResult"
+                    && owner.ContainingNamespace?.ToDisplayString() == AwaiterNamespace
+                    && AwaiterTaskTypes.TryGetValue(owner.Name, out var taskType):
+                    return taskType + ".GetAwaiter.GetResult";
+                default:
+                    return null;
+            }
         }
     }
 

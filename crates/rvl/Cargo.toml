@@ -38,7 +38,7 @@ serde = { workspace = true }
 # build-hook declaration out of pyproject.toml, `ignore` walks the tree the
 # way the config and content lanes do (gitignore-aware). Both already ship in
 # the workspace via rvl-config, so neither adds to the dependency surface.
-toml = "0.8"
+toml = "1"
 ignore = "0.4"
 serde_json = { workspace = true }
 serde_yaml = { workspace = true }
@@ -64,6 +64,10 @@ flate2 = { workspace = true }
 ed25519-dalek = { workspace = true }
 rand = { workspace = true }
 base64 = { workspace = true }
+# The one place a live test may skip: a missing engine (libclang, node, a JDK,
+# ...) is a SKIP line on a workstation and a failure under
+# RVLSCAN_REQUIRE_ENGINES, which CI sets.
+rvl-testgate = { path = "../rvl-testgate" }
 
 # RELEASE PACKAGING. A scan needs its retriever helpers, and before
 # this each of cindex/rustindex was its own dist "app" — its own archive, its

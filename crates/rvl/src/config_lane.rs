@@ -10,8 +10,10 @@
 
 use crate::render;
 use rvl_config::key_ledger::{self, KeyState};
+use rvl_config::kubernetes::manifest::LIVENESS_HTTP_GET_PATH_KEY;
 use rvl_core::Verdict;
 use rvl_data::BIN;
+use rvl_propagate::probe_handler::LivenessProbe;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
@@ -22,6 +24,10 @@ pub struct LaneOutput {
     /// Ladder rows for violating config classes (grouped, not per-packet).
     pub findings: Vec<render::Finding>,
     pub coverage: render::ConfigCoverage,
+    /// The liveness probe `httpGet` paths in the repo's Kubernetes manifests:
+    /// the manifest half of the probe-to-handler join, which the scan
+    /// completes against the server-entry lane's route inventory.
+    pub liveness_probes: Vec<LivenessProbe>,
 }
 
 /// The class rule a config finding is grouped and waived by.
@@ -63,6 +69,16 @@ pub fn run(root: &Path, specs: &rvl_spec::SpecCache, snapshot_id: &str) -> LaneO
     let mut classes: BTreeMap<(String, String, String), Class> = BTreeMap::new();
 
     for (f, p) in findings.iter().zip(retrieval.packets.iter()) {
+        let counts = coverage
+            .by_key
+            .entry((p.format.clone(), p.key.clone()))
+            .or_default();
+        match f.verdict {
+            Verdict::Violates => counts.violates += 1,
+            Verdict::Satisfies => counts.satisfies += 1,
+            Verdict::Abstain => counts.abstain += 1,
+            Verdict::NotApplicable => counts.not_applicable += 1,
+        }
         if f.verdict.is_resolved() {
             coverage.resolved += 1;
         } else if f.reason.starts_with("no config spec") {
@@ -133,10 +149,40 @@ pub fn run(root: &Path, specs: &rvl_spec::SpecCache, snapshot_id: &str) -> LaneO
         })
         .collect();
 
+    let liveness_probes = retrieval
+        .packets
+        .iter()
+        .filter(|p| p.format == "kubernetes" && p.key == LIVENESS_HTTP_GET_PATH_KEY)
+        .filter_map(|p| {
+            Some(LivenessProbe {
+                file_path: p.file_path.clone(),
+                unit: p.unit.clone(),
+                path: p.resolved_value.clone()?,
+            })
+        })
+        .collect();
+
     LaneOutput {
         findings: ladder,
         coverage,
+        liveness_probes,
     }
+}
+
+/// The two gates of a routed key as words, for the text report.
+fn quadrant_label(r: rvl_core::authoring::Routing) -> String {
+    let gate = |pass: bool, name: &str| {
+        if pass {
+            name.to_string()
+        } else {
+            format!("not {name}")
+        }
+    };
+    format!(
+        "{}, {}",
+        gate(r.deterministic, "deterministic"),
+        gate(r.transferable, "transferable")
+    )
 }
 
 /// Unlike a scan's `unjudged keys` line this does not depend on what one repo
@@ -164,7 +210,16 @@ pub fn render_key_report(q: &key_ledger::MintQueue, artifact_loaded: bool) -> St
         let mut any = false;
         for row in q.keys.iter().filter(|r| r.state == state) {
             any = true;
-            if row.reason.is_empty() {
+            if let Some(r) = row.routing {
+                let _ = writeln!(
+                    o,
+                    "  {} {}  [{} -> {}]",
+                    row.format,
+                    row.key,
+                    quadrant_label(r),
+                    r.lane.label()
+                );
+            } else if row.reason.is_empty() {
                 let _ = writeln!(o, "  {} {}", row.format, row.key);
             } else {
                 let _ = writeln!(o, "  {} {} \u{2014} {}", row.format, row.key, row.reason);
@@ -387,6 +442,53 @@ mod tests {
         );
     }
 
+    // A per-spec fire rate is violates / (violates +
+    // satisfies) of ONE key, and the ladder only ever named the violating
+    // half. Every packet lands in exactly one count of exactly one key, so
+    // the block sums to the lane total and to each of its halves.
+    #[test]
+    fn every_packet_is_counted_once_under_its_key() {
+        let dir = repo_with_workflow(
+            "on: push\njobs:\n  a:\n    runs-on: x\n  b:\n    runs-on: x\n    timeout-minutes: 5\n  c:\n    runs-on: x\n",
+        );
+        let out = run(dir.path(), &specs("high"), "snap");
+        let cov = &out.coverage;
+        let key = |k: &str| {
+            *cov.by_key
+                .get(&("github-actions".to_string(), k.to_string()))
+                .unwrap_or_else(|| panic!("no row for {k}: {:?}", cov.by_key))
+        };
+        assert_eq!(
+            key("job.timeout-minutes"),
+            render::ConfigKeyCounts {
+                violates: 2,
+                satisfies: 1,
+                abstain: 0,
+                not_applicable: 0,
+            },
+            "two jobs without a timeout, one with"
+        );
+        // A key with no spec is still a row: its packets abstain.
+        let unspecced = key("workflow.concurrency");
+        assert_eq!(unspecced.violates + unspecced.satisfies, 0);
+        assert!(unspecced.abstain >= 1, "{unspecced:?}");
+
+        let sum = |f: fn(&render::ConfigKeyCounts) -> usize| -> usize {
+            cov.by_key.values().map(f).sum()
+        };
+        assert_eq!(
+            sum(|c| c.violates + c.satisfies + c.abstain + c.not_applicable),
+            cov.total,
+            "{cov:?}"
+        );
+        assert_eq!(
+            sum(|c| c.violates + c.satisfies + c.not_applicable),
+            cov.resolved,
+            "{cov:?}"
+        );
+        assert_eq!(sum(|c| c.abstain), cov.abstain_total(), "{cov:?}");
+    }
+
     #[test]
     fn key_report_names_the_queue_and_separates_vocabulary_only() {
         let q = rvl_config::key_ledger::mint_queue(&specs("high"));
@@ -406,6 +508,16 @@ mod tests {
         );
         let at = |needle: &str| line(needle).unwrap_or_else(|| panic!("no {needle} in {text}"));
         assert!((queue..vocab).contains(&at("github-actions workflow.concurrency")));
+        // Every queued key states its computed route; no other row does.
+        let routed = "deterministic, transferable -> config key spec (G6)";
+        for (i, l) in text.lines().enumerate() {
+            let is_key = l.starts_with("  ") && !l.contains("(none)");
+            assert_eq!(
+                l.contains(routed),
+                is_key && (queue..vocab).contains(&i),
+                "{l}"
+            );
+        }
         assert!((vocab..specced).contains(&at("terraform module.source ")));
         // A guard predicate is a fact a conditional spec asks about, never a
         // key awaiting a spec of its own.
@@ -489,6 +601,20 @@ mod tests {
         // satisfies. None fell to an abstention.
         assert_eq!(out.coverage.resolved, 3, "{:?}", out.coverage);
         assert_eq!(out.coverage.abstain_other, 0, "{:?}", out.coverage);
+        // A guard that does not hold is not a site that satisfied: counting
+        // it there would dilute the fire rate of the conditional spec.
+        assert_eq!(
+            out.coverage.by_key[&(
+                "github-actions".to_string(),
+                "workflow.concurrency".to_string()
+            )],
+            render::ConfigKeyCounts {
+                violates: 1,
+                satisfies: 1,
+                abstain: 0,
+                not_applicable: 1,
+            }
+        );
         // And the predicates did not leak into the unjudged-keys queue.
         assert!(
             out.coverage

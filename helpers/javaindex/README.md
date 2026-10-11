@@ -76,6 +76,10 @@ snippets), `const_args` + `macro_expansion: false` (schema v2; Java has no
 macros), `site_kind`, `provenance`
 (`client_type_resolved`/`confidence_tier`), and `lang: "java"`.
 
+A classic site also has `provenance.api_in_repo: true` when the checker
+resolves the called method to a declaration in the scanned source. The field
+is absent in all other cases.
+
 `const_args` carries literal tokens (`how: "literal"`, source-level
 rendering with string quotes) and checker-folded constants — a
 `static final` with a constant initializer — as `how: "named_constant"`.
@@ -104,6 +108,30 @@ propagation.
   clause with no recognized emission and no `throw` aggregates under the
   `catch_clause` identity (the Java sibling of `except_handler` /
   `recover_block`), `func: "catch"`.
+
+- **`unsized_construction`**: one packet per construction of an object that
+  takes a bound. `pool`: `new HikariConfig(...)` and `new
+  HikariDataSource(...)` (HikariCP). `cache`: `Caffeine.newBuilder()`. The
+  class rides `const_args` as `bound_class`. Each link of the builder chain,
+  and each method called on the variable that holds the value, rides
+  `const_args` under the method name: a constant as its value (`how:
+  "literal"` or `"named_constant"`), anything else as its source text (`how:
+  "name"`). A value that leaves the method carries `bound_escapes`, and the
+  methods that the repo calls on the same type anywhere (`how: "type"`). A
+  HikariCP constructor with an argument carries `bound_opaque`. The packet
+  never says which entry is a bound: a `construction_bounds` spec does. See
+  "Unsized constructions" in `docs/retrievers.md`. `Caffeine.newBuilder()`
+  is this packet only, never also a G1 site.
+
+- **`misuse_shape`** — AGGREGATES, one per (enclosing function, class,
+  identity), with `misuse_class`/`misuse_count` in `const_args`
+  (`how: "aggregate"`). One class: `overbroad_catch`, a catch clause whose
+  type is `java.lang.Exception` or `java.lang.Throwable`, with the caught
+  type as the identity and `func: "catch"`. The type is checker-resolved,
+  so a local class with the name `Exception` is not reported. A handler
+  with a `throw` in it propagates the error and is not reported. A handler
+  that the emission lane counts as a `catch_clause` swallow is not reported
+  again. See "Misuse shapes" in `docs/retrievers.md`.
 
 ### Client-detection policy (volume control, fully mechanical)
 
@@ -138,8 +166,9 @@ From this directory, with a JDK:
 Plain Java, no JUnit (the helper's toolchain rule is "a JDK and nothing
 else"). It spawns the helper as a subprocess exactly the way rvl does
 and asserts: schema negotiation, `site_key` formula + uniqueness, the
-typed/attributed/unresolved tier behavior, noise suppression, all three site
-kinds, `const_args` evidence, the `repo_config` constructions, and
+typed/attributed/unresolved tier behavior, noise suppression, all four site
+kinds, the unsized-construction packets (over `testdata/fixture_bounds/`),
+`const_args` evidence, the `repo_config` constructions, and
 **retrieval invariance** — a full load and a `--files` incremental reload
 emit identical packets for the same file (all units stay in the analysis in
 both modes; `--files` only filters emission).
@@ -149,3 +178,8 @@ hand-written minimal source stubs (the analog of tsindex's vendored `.d.ts`
 stubs): they let the checker exercise the fully-typed third-party path with
 zero network, while `jedis`/`quartz`/`slf4j`/Spring imports are deliberately
 stub-less to exercise the import-attribution path.
+
+`testdata/fixture_misuse/` holds one method per rule of the misuse-shape
+inventory: the catches of a root type, and beside them the forms that must
+not be emitted (a narrow type, a handler that throws, a swallow, and a local
+class with the name `Exception`).

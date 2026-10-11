@@ -82,6 +82,13 @@ pub struct OutSite {
     pub verdict: String,
     pub reason: String,
     pub class: String,
+    /// The [`rvl_core::ScopeClass`] of the site's file, the
+    /// same value an `undecided` row carries, here on every row: a consumer
+    /// that samples resolved rows must be able to tell a migration from
+    /// request-path code. Additive. `None`, and absent from the document, on
+    /// a `structure` row, which describes the repository and has no file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<&'static str>,
 }
 
 /// One ladder row, post-waiver. `severity` is the SECTION the row renders in
@@ -193,12 +200,26 @@ pub struct OutConfigAbstain {
     pub vocabulary_only: usize,
 }
 
+/// The config lane's verdict counts for one (format, key). The four counts
+/// of every row sum to `OutConfig::total`.
+#[derive(Serialize)]
+pub struct OutConfigKey {
+    pub format: String,
+    pub key: String,
+    pub violates: usize,
+    pub satisfies: usize,
+    pub abstain: usize,
+    pub not_applicable: usize,
+}
+
 #[derive(Serialize)]
 pub struct OutConfig {
     pub resolved: usize,
     pub total: usize,
     pub abstain: OutConfigAbstain,
     pub no_spec_keys: Vec<String>,
+    /// Ordered by format, then key. Additive.
+    pub by_key: Vec<OutConfigKey>,
     pub unparseable_files: usize,
 }
 
@@ -222,6 +243,10 @@ pub struct OutCoverage {
     /// Test files the retrievers skipped, summed across languages
     ///; the per-language split is in the COVERAGE block.
     pub test_files_skipped: usize,
+    /// Files a retriever parsed only partly, summed across languages.
+    /// Non-zero means the site counts are a floor for those
+    /// files; the per-language split is in the COVERAGE block.
+    pub parse_incomplete_files: usize,
     /// Workspaces scanned without their installed dependencies, summed
     /// across languages. Non-zero means those lanes resolved
     /// client types from import syntax; the per-language split is in the
@@ -309,12 +334,14 @@ pub fn build(
     let mut covered: BTreeSet<String> = BTreeSet::new();
     for (f, s) in propagated.iter().zip(sites.iter()) {
         let class = rvl_triage::class_key_string(s);
+        let scope = s.scope().as_str();
         site_rows.push(OutSite {
             site_id: f.site_id.clone(),
             snapshot_id: s.snapshot_id.clone(),
             verdict: f.verdict.as_str().to_string(),
             reason: f.reason.clone(),
             class: class.clone(),
+            scope: Some(scope),
         });
         if f.verdict.is_resolved() {
             covered.insert(class);
@@ -323,7 +350,7 @@ pub fn build(
                 site: format!("{}:{}", s.file_path, s.line_number),
                 class,
                 lever: lever_of(&f.reason),
-                scope: s.scope().as_str(),
+                scope,
             });
         }
     }
@@ -343,6 +370,7 @@ pub fn build(
             },
             generated_skipped: coverage.generated_skipped,
             test_files_skipped: coverage.test_files_skipped.iter().map(|t| t.count).sum(),
+            parse_incomplete_files: coverage.parse_incomplete.iter().map(|p| p.count).sum(),
             dependency_trees_uninstalled: coverage
                 .dependencies_uninstalled
                 .iter()
@@ -401,6 +429,18 @@ pub fn build(
                     vocabulary_only: c.vocabulary_only,
                 },
                 no_spec_keys: c.no_spec_keys.iter().cloned().collect(),
+                by_key: c
+                    .by_key
+                    .iter()
+                    .map(|((format, key), n)| OutConfigKey {
+                        format: format.clone(),
+                        key: key.clone(),
+                        violates: n.violates,
+                        satisfies: n.satisfies,
+                        abstain: n.abstain,
+                        not_applicable: n.not_applicable,
+                    })
+                    .collect(),
                 unparseable_files: c.unparseable_files,
             }),
             retrieval: coverage.retrieval.clone(),
@@ -621,6 +661,71 @@ mod tests {
 
     /// The per-language split reaches the document, with the same corpus-gap
     /// call the ladder's lever line makes.
+    /// the per-key counts are what a per-spec fire rate is
+    /// computed from, so a consumer must be able to read them without the
+    /// ladder, and they must account for every config setting.
+    #[test]
+    fn config_by_key_carries_the_counts_and_sums_to_the_total() {
+        let counts = |violates, satisfies, abstain, not_applicable| render::ConfigKeyCounts {
+            violates,
+            satisfies,
+            abstain,
+            not_applicable,
+        };
+        let cc = render::ConfigCoverage {
+            resolved: 6,
+            total: 9,
+            abstain_no_spec: 3,
+            by_key: [
+                (
+                    ("kubernetes".to_string(), "workload.replicas".to_string()),
+                    counts(0, 0, 3, 0),
+                ),
+                (
+                    (
+                        "github-actions".to_string(),
+                        "job.timeout-minutes".to_string(),
+                    ),
+                    counts(2, 3, 0, 1),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        let doc = build(
+            &[],
+            &render::Coverage::default(),
+            Some(&cc),
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            false,
+        );
+        let v = serde_json::to_value(&doc).unwrap();
+        let config = &v["coverage"]["config"];
+        assert_eq!(
+            config["by_key"],
+            serde_json::json!([
+                { "format": "github-actions", "key": "job.timeout-minutes",
+                  "violates": 2, "satisfies": 3, "abstain": 0, "not_applicable": 1 },
+                { "format": "kubernetes", "key": "workload.replicas",
+                  "violates": 0, "satisfies": 0, "abstain": 3, "not_applicable": 0 },
+            ]),
+            "one row per (format, key), ordered by format then key"
+        );
+        let sum: u64 = config["by_key"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .flat_map(|r| ["violates", "satisfies", "abstain", "not_applicable"].map(|k| &r[k]))
+            .map(|n| n.as_u64().unwrap())
+            .sum();
+        assert_eq!(Some(sum), config["total"].as_u64());
+    }
+
     #[test]
     fn by_language_carries_the_split_and_the_corpus_gap() {
         let lc = |lang: &str, resolved, total, no_spec| render::LangCoverage {
@@ -657,6 +762,7 @@ mod tests {
             verdict: verdict.into(),
             reason: "r".into(),
             class: format!("repo_structure.{control}"),
+            scope: None,
         };
         let rows = [
             row("RC-033", "violates"),
@@ -704,6 +810,120 @@ mod tests {
         let v = serde_json::to_value(&doc).unwrap();
         assert_eq!(v["structure"], serde_json::json!([]));
         assert!(v["coverage"]["structure"].is_null());
+    }
+
+    const SCOPE_FIXTURE: [&str; 3] = [
+        "zerver/lib/outgoing_http.py",
+        "zerver/migrations/0260_missed_message_addresses_from_redis_to_db.py",
+        "zerver/management/commands/deliver_scheduled_emails.py",
+    ];
+
+    fn scope_site(path: &str) -> rvl_core::Site {
+        rvl_core::Site {
+            file_path: path.to_string(),
+            line_number: 7,
+            client_type: "requests".to_string(),
+            method: "get".to_string(),
+            ..Default::default()
+        }
+    }
+
+    /// The document for `sites`, every one of them judged `verdict`.
+    fn doc_of(
+        sites: &[rvl_core::Site],
+        verdict: rvl_core::Verdict,
+        reason: &str,
+        structure: &[OutSite],
+    ) -> serde_json::Value {
+        let propagated: Vec<_> = sites
+            .iter()
+            .map(|s| rvl_propagate::Finding {
+                site_id: s.site_key(),
+                verdict,
+                reason: reason.to_string(),
+            })
+            .collect();
+        let doc = build(
+            &[],
+            &render::Coverage::default(),
+            None,
+            &propagated,
+            sites,
+            structure,
+            None,
+            None,
+            false,
+        );
+        serde_json::to_value(&doc).unwrap()
+    }
+
+    const VIOLATES: (rvl_core::Verdict, &str) = (rvl_core::Verdict::Violates, "no bound anywhere");
+
+    /// Every `sites` row says where its file lives, resolved rows included:
+    /// `undecided` carries scope for abstains only, so a consumer that samples
+    /// violating rows had no way to tell a migration from request-path code.
+    #[test]
+    fn every_site_row_carries_the_scope_of_its_file() {
+        let sites: Vec<_> = SCOPE_FIXTURE.iter().map(|p| scope_site(p)).collect();
+        let v = doc_of(&sites, VIOLATES.0, VIOLATES.1, &[]);
+        let rows = v["sites"].as_array().unwrap();
+        assert_eq!(rows.len(), SCOPE_FIXTURE.len());
+        for (row, path) in rows.iter().zip(SCOPE_FIXTURE) {
+            assert_eq!(
+                row["scope"],
+                rvl_core::scope_of(path).as_str(),
+                "scope of {path}"
+            );
+        }
+        // Pinned as text too, so a change to `scope_of` shows up here as a
+        // change to the document. A management command is `runtime` to the
+        // path classifier: nothing in its path says otherwise.
+        let scopes: Vec<_> = rows.iter().map(|r| r["scope"].as_str().unwrap()).collect();
+        assert_eq!(scopes, ["runtime", "migration", "runtime"]);
+    }
+
+    /// Repo evidence beats the path in the row as it does in the verdict: the
+    /// row reads `Site::scope`, the one place both are consulted.
+    #[test]
+    fn a_site_row_takes_the_scope_override_over_the_path() {
+        let mut site = scope_site("hatch_build.py");
+        site.scope_override = Some(rvl_core::ScopeClass::DevOnly);
+        let v = doc_of(&[site], VIOLATES.0, VIOLATES.1, &[]);
+        assert_eq!(v["sites"][0]["scope"], "dev_only");
+    }
+
+    /// An abstained site appears in `sites` and in `undecided`; the two rows
+    /// must name one scope.
+    #[test]
+    fn a_site_row_and_its_undecided_row_agree_on_scope() {
+        let sites: Vec<_> = SCOPE_FIXTURE.iter().map(|p| scope_site(p)).collect();
+        let v = doc_of(
+            &sites,
+            rvl_core::Verdict::Abstain,
+            "no spec for requests.get",
+            &[],
+        );
+        let undecided = v["undecided"].as_array().unwrap();
+        assert_eq!(undecided.len(), SCOPE_FIXTURE.len());
+        for (row, u) in v["sites"].as_array().unwrap().iter().zip(undecided) {
+            assert_eq!(row["scope"], u["scope"]);
+        }
+    }
+
+    /// A structure row describes the repository, not a file, so it has no
+    /// scope to report: the key is absent, never a fabricated `runtime`.
+    #[test]
+    fn a_structure_row_has_no_scope() {
+        let row = OutSite {
+            site_id: STRUCTURE_SITE_ID.into(),
+            snapshot_id: "snap".into(),
+            verdict: "violates".into(),
+            reason: "r".into(),
+            class: "repo_structure.RC-033".into(),
+            scope: None,
+        };
+        let v = doc_of(&[], VIOLATES.0, VIOLATES.1, &[row]);
+        assert!(v["structure"][0].get("scope").is_none(), "{v}");
     }
 
     /// Unresolved sites land in `undecided` with the same lever the COVERAGE

@@ -218,6 +218,120 @@ function isJobCtor(clientType) {
   return JOB_CTOR_TYPES.some((e) => clientType === e.pkg + '.' + e.type);
 }
 
+// ---------------------------------------------------------------------------
+// Unsized-construction inventory.
+//
+// A connection pool or a cache was built here. One packet per construction,
+// on the SAME stream, stamped site_kind: "unsized_construction". The
+// retrieval/judgment split holds: the packet lists the constructor's options
+// as OBSERVED, and a construction-bound spec downstream says which of them is
+// a bound and which values of it mean "no limit". So a bounded construction
+// is still a packet: one that lists its bound.
+//
+// TypeScript has no keyword arguments; these constructors take an options
+// object, and each property written in it is reported under its own name
+// (`max`), the way pyindex reports a keyword. A constant is reported as a
+// value. Anything else (max: settings.poolSize) is reported with how: "name"
+// -- its source text, never a resolved value.
+//
+// Detection is TYPE-RESOLVED: the constructed class must resolve to a table
+// entry. A local class that only looks like one is skipped.
+// ---------------------------------------------------------------------------
+
+// Mirrors rvl_core::SITE_KIND_UNSIZED.
+const SITE_KIND_UNSIZED = 'unsized_construction';
+
+// Constructed `<pkg>.<Type>` -> class. Like the I/O-method allowlists this
+// selects WHICH sites to surface, never what they mean.
+const BOUND_CONSTRUCTORS = new Map([
+  ['pg.Pool', 'pool'],
+  ['lru-cache.LRUCache', 'cache'],
+]);
+
+// Packages whose default export IS a table entry. On an uninstalled tree a
+// default import has only its local name (`import LRU from 'lru-cache'`
+// resolves to `lru-cache.LRU`), so the package names the class and the key
+// stays the one the checker gives.
+const BOUND_DEFAULT_EXPORTS = new Map([['lru-cache', 'lru-cache.LRUCache']]);
+
+// boundConstructorType returns the table key a `new` expression's class
+// resolves to, with its resolution, or null when it is not in the table.
+function boundConstructorType(node, checker, program) {
+  const callee = node.expression;
+  if (!callee) return null;
+  // Resolved on the new-expression, not the callee: syntax then names the
+  // class through a namespace import too (`new pg.Pool()` -> pg.Pool).
+  const res = resolveClientType(node, checker, program);
+  if (!res.resolved) return null;
+  if (BOUND_CONSTRUCTORS.has(res.clientType)) return res;
+  if (res.tier !== 'medium' || !ts.isIdentifier(callee)) return null;
+  const target = aliasTarget(symbolAt(callee, checker), checker);
+  const bind = target && target.bind;
+  if (!bind || bind.kind !== 'default') return null;
+  const clientType = BOUND_DEFAULT_EXPORTS.get(bind.pkg);
+  return clientType ? { ...res, clientType } : null;
+}
+
+// boundObservation reports one option as an observation: a value when it is
+// a constant, a NAME (its source text) when it is not.
+function boundObservation(index, name, node, checker) {
+  const lit = literalText(node);
+  if (lit !== null) return { index, name, value: lit, how: 'literal' };
+  const named = namedConstantText(node, checker);
+  if (named !== null) return { index, name, value: named, how: 'named_constant' };
+  return { index, name, value: cap(node.getText()), how: 'name' };
+}
+
+// isNumberTyped reports whether the checker types an expression as a number:
+// the bare-number form of a limit (`new LRU(n)`), as opposed to an options
+// object held in a variable.
+function isNumberTyped(node, checker) {
+  try {
+    return !!(checker.getTypeAtLocation(node).flags & ts.TypeFlags.NumberLike);
+  } catch (_e) {
+    return false;
+  }
+}
+
+// boundConstArgs lists what a construction's arguments say, after the
+// bound_class entry. Options that are not written out (a spread, a computed
+// key, an options object built somewhere else) cannot be listed, so they are
+// named in one bound_opaque entry: a bound may be among them.
+function boundConstArgs(cls, node, checker) {
+  const out = [{ index: 0, name: 'bound_class', value: cls, how: 'aggregate' }];
+  const opaque = [];
+  const args = node.arguments || [];
+  for (let i = 0; i < args.length; i++) {
+    const arg = ts.isParenthesizedExpression(args[i]) ? args[i].expression : args[i];
+    if (ts.isSpreadElement(arg)) {
+      opaque.push(arg.getText());
+    } else if (ts.isObjectLiteralExpression(arg)) {
+      for (const p of arg.properties) {
+        const written = !ts.isSpreadAssignment(p) && !(p.name && ts.isComputedPropertyName(p.name));
+        const name = written ? propertyName(p) : '';
+        if (!name) {
+          opaque.push(p.getText());
+        } else if (ts.isPropertyAssignment(p)) {
+          out.push(boundObservation(i, name, p.initializer, checker));
+        } else if (ts.isShorthandPropertyAssignment(p)) {
+          out.push(boundObservation(i, name, p.name, checker));
+        } else {
+          // A method or an accessor: the option is set, to nothing constant.
+          out.push({ index: i, name, value: cap(p.getText()), how: 'name' });
+        }
+      }
+    } else {
+      const seen = boundObservation(i, 'arg' + i, arg, checker);
+      if (seen.how !== 'name' || isNumberTyped(arg, checker)) out.push(seen);
+      else opaque.push(arg.getText());
+    }
+  }
+  if (opaque.length) {
+    out.push({ index: 0, name: 'bound_opaque', value: cap(opaque.join(', ')), how: 'aggregate' });
+  }
+  return out;
+}
+
 // G2 server-entry detection.
 //
 // Server-entry sites (HTTP handler registrations, route definitions,
@@ -1277,6 +1391,168 @@ function emissionRecord(agg, relPath, snapshot) {
 }
 
 // ---------------------------------------------------------------------------
+// Misuse-shape inventory.
+//
+// A shape of code that is wrong where it stands rides the SAME packet stream,
+// stamped site_kind: "misuse_shape", as an AGGREGATE like an emission point:
+// one packet per (enclosing function, class, identity), with the class and
+// the count in const_args (misuse_class / misuse_count, how: "aggregate").
+//
+// tsindex reads one class, `missing_await`: a call made as a statement whose
+// type is a thenable. Nothing holds the result, so its rejection has no
+// handler and its work is not finished when the caller continues. The
+// identity is `promise` for the Promise of the standard library and
+// `thenable` for any other type with a `then` member (a query builder), so
+// a spec can judge one and allow the other.
+//
+// A promise that is awaited, returned, assigned or marked with `void` is not
+// a statement call, and is not a fact. A chain that ends in a rejection
+// handler -- `.catch(fn)` or `.then(ok, fail)` -- is not a fact either.
+// Whether the shape is a finding is a misuse spec downstream.
+// ---------------------------------------------------------------------------
+
+// Mirrors rvl_core::SITE_KIND_MISUSE.
+const SITE_KIND_MISUSE = 'misuse_shape';
+
+// thenableIdentity names the awaitable in a type: `promise`, `thenable`, or
+// null. Unlike callReturnsThenable this fails CLOSED. There a wrong "no"
+// drops a client site; here a wrong "yes" is a false report, so `any`,
+// `unknown` and an unreadable type are not a fact. A union counts when any
+// constituent is awaitable (`T | Promise<T>`, and `Promise<T> | undefined`
+// from an optional call).
+function thenableIdentity(type, program, checker) {
+  if (!type || type.flags & (ts.TypeFlags.Any | ts.TypeFlags.Unknown)) return null;
+  let identity = null;
+  try {
+    const parts = type.isUnion && type.isUnion() ? type.types : [type];
+    for (const part of parts) {
+      if (!checker.getPropertyOfType(part, 'then')) continue;
+      const sym = part.getSymbol && part.getSymbol();
+      const std =
+        sym &&
+        (sym.name === 'Promise' || sym.name === 'PromiseLike') &&
+        (sym.declarations || []).some((d) =>
+          program.isSourceFileDefaultLibrary(d.getSourceFile()),
+        );
+      if (std) return 'promise';
+      identity = 'thenable';
+    }
+  } catch (_e) {
+    return null;
+  }
+  return identity;
+}
+
+// Keyed by the callee's symbol. The checker materializes a type per call
+// site, and that is the cost callReturnsThenable's cache exists to avoid.
+// The answer is reused only where it cannot differ between calls: the callee
+// has one declaration, and its declared return type has no type parameter in
+// it. A generic or overloaded callee is computed at each call, so the result
+// never depends on which call the helper saw first.
+const _floatingCache = new Map();
+
+function floatingIdentity(call, program, checker) {
+  const callee = call.expression;
+  const nameNode = ts.isPropertyAccessExpression(callee) ? callee.name : callee;
+  let sym = null;
+  try {
+    if (ts.isIdentifier(nameNode) || ts.isPrivateIdentifier(nameNode)) {
+      sym = checker.getSymbolAtLocation(nameNode) || null;
+      if (sym && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
+    }
+  } catch (_e) {
+    sym = null;
+  }
+  if (sym && _floatingCache.has(sym)) return _floatingCache.get(sym);
+  try {
+    const decls = (sym && sym.declarations) || [];
+    if (decls.length === 1 && ts.isFunctionLike(decls[0])) {
+      const sig = checker.getSignatureFromDeclaration(decls[0]);
+      const ret = sig && checker.getReturnTypeOfSignature(sig);
+      const parts = ret && ret.isUnion && ret.isUnion() ? ret.types : [ret];
+      if (ret && !parts.some((p) => p.flags & ts.TypeFlags.Instantiable)) {
+        const answer = thenableIdentity(ret, program, checker);
+        _floatingCache.set(sym, answer);
+        return answer;
+      }
+    }
+    return thenableIdentity(checker.getTypeAtLocation(call), program, checker);
+  } catch (_e) {
+    return null;
+  }
+}
+
+// rejectionHandled reports whether a statement call is the end of a chain
+// that handles the rejection: `.catch(fn)`, `.then(ok, fail)`, or a
+// `.finally(fn)` on such a chain.
+function rejectionHandled(call) {
+  const callee = call.expression;
+  if (!ts.isPropertyAccessExpression(callee)) return false;
+  const name = callee.name.text;
+  if (name === 'catch') return call.arguments.length >= 1;
+  if (name === 'then') return call.arguments.length >= 2;
+  if (name === 'finally') {
+    let inner = callee.expression;
+    while (ts.isParenthesizedExpression(inner)) inner = inner.expression;
+    return ts.isCallExpression(inner) && rejectionHandled(inner);
+  }
+  return false;
+}
+
+// floatingCall returns {call, identity, method} when an expression statement
+// is a call that leaves a thenable unheld, or null.
+function floatingCall(stmt, program, checker) {
+  let expr = stmt.expression;
+  while (ts.isParenthesizedExpression(expr)) expr = expr.expression;
+  if (!ts.isCallExpression(expr) || rejectionHandled(expr)) return null;
+  const identity = floatingIdentity(expr, program, checker);
+  if (!identity) return null;
+  const callee = expr.expression;
+  const method = ts.isPropertyAccessExpression(callee)
+    ? callee.name.text
+    : ts.isIdentifier(callee)
+      ? callee.text
+      : '';
+  return { call: expr, identity, method };
+}
+
+// misuseRecord builds one aggregate packet, in the shape of emissionRecord.
+function misuseRecord(agg, relPath, snapshot) {
+  return {
+    packet_schema: PACKET_SCHEMA,
+    site_key: '', // stamped in emit(), like every packet
+    site_kind: SITE_KIND_MISUSE,
+    snapshot_id: snapshot,
+    file_path: relPath,
+    line_number: agg.line,
+    symbol: agg.symbol,
+    func: agg.method,
+    receiver: '',
+    client_type: agg.identity,
+    snippet: agg.snippet,
+    enclosing_function_body: '',
+    callers: [],
+    callees: [],
+    client_construction: [],
+    const_args: [
+      { index: 0, name: 'misuse_class', value: agg.cls, how: 'aggregate' },
+      { index: 0, name: 'misuse_count', value: String(agg.count), how: 'aggregate' },
+    ],
+    macro_expansion: false,
+    provenance: {
+      // The identity is the checker's answer, never a guess from the text.
+      client_type_resolved: true,
+      confidence_tier: 'high',
+      callers_total: 0,
+      callers_included: 0,
+      callees_total: 0,
+      callees_included: 0,
+    },
+    lang: 'typescript',
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Program construction + file discovery
 // ---------------------------------------------------------------------------
 
@@ -1473,8 +1749,34 @@ function runRetrieve(root, snapshot, filesArg, includeTests) {
       agg.count++;
     };
 
+    // Per-file misuse state: aggregates keyed (function, class, identity).
+    const misuse = new Map();
+    const noteMisuse = (node, cls, identity, method) => {
+      const enc = enclosingFunction(node);
+      const key = `${enc.name}\0${cls}\0${identity}`;
+      let agg = misuse.get(key);
+      if (!agg) {
+        const { line } = sf.getLineAndCharacterOfPosition(node.getStart());
+        agg = {
+          line: line + 1,
+          method,
+          snippet: cap(node.getText()),
+          cls,
+          identity,
+          symbol: enc.name,
+          count: 0,
+        };
+        misuse.set(key, agg);
+      }
+      agg.count++;
+    };
+
     const visit = (node) => {
       if (ts.isCatchClause(node)) catchClauses.push(node);
+      if (ts.isExpressionStatement(node)) {
+        const fl = floatingCall(node, program, checker);
+        if (fl) noteMisuse(fl.call, 'missing_await', fl.identity, fl.method);
+      }
       if (
         ts.isCallExpression(node) &&
         ts.isPropertyAccessExpression(node.expression)
@@ -1504,6 +1806,9 @@ function runRetrieve(root, snapshot, filesArg, includeTests) {
         // G3: some constructions ARE handler registrations (bullmq Worker).
         const rec = jobSiteFromNew(node, sf, relPath, snapshot, checker, program);
         if (rec) records.push(rec);
+        // Unsized-construction inventory: pools and caches.
+        const unsized = unsizedSiteFromNew(node, sf, relPath, snapshot, checker, program);
+        if (unsized) records.push(unsized);
       } else if (ts.isMethodDeclaration(node)) {
         // G2: NestJS route decorators register the decorated class method.
         records.push(...nestRouteRecords(node, sf, relPath, snapshot, checker));
@@ -1520,6 +1825,9 @@ function runRetrieve(root, snapshot, filesArg, includeTests) {
     }
     for (const agg of [...aggs.values()].sort((a, b) => a.line - b.line)) {
       records.push(emissionRecord(agg, relPath, snapshot));
+    }
+    for (const agg of [...misuse.values()].sort((a, b) => a.line - b.line)) {
+      records.push(misuseRecord(agg, relPath, snapshot));
     }
   }
 
@@ -1869,6 +2177,46 @@ function jobSiteFromNew(node, sf, relPath, snapshot, checker, program) {
     provenance: {
       client_type_resolved: true,
       confidence_tier: tier,
+      callers_total: 0,
+      callers_included: 0,
+      callees_total: 0,
+      callees_included: 0,
+    },
+    lang: 'typescript',
+  };
+}
+
+// unsizedSiteFromNew emits the unsized-construction record for a `new` of a
+// class in BOUND_CONSTRUCTORS, or null for any other new-expression. `func`
+// is the class name, as in goindex and pyindex; `receiver` is empty, since a
+// construction has none.
+function unsizedSiteFromNew(node, sf, relPath, snapshot, checker, program) {
+  const res = boundConstructorType(node, checker, program);
+  if (!res) return null;
+
+  const { line } = sf.getLineAndCharacterOfPosition(node.getStart());
+  return {
+    packet_schema: PACKET_SCHEMA,
+    site_key: '', // stamped in emit()
+    snapshot_id: snapshot,
+    file_path: relPath,
+    line_number: line + 1,
+    symbol: enclosingFunction(node).name,
+    func: res.clientType.slice(res.clientType.lastIndexOf('.') + 1),
+    receiver: '',
+    client_type: res.clientType,
+    client_version: res.version,
+    snippet: cap(node.getText()),
+    enclosing_function_body: '',
+    callers: [],
+    callees: [],
+    const_args: boundConstArgs(BOUND_CONSTRUCTORS.get(res.clientType), node, checker),
+    macro_expansion: false,
+    site_kind: SITE_KIND_UNSIZED,
+    client_construction: [],
+    provenance: {
+      client_type_resolved: true,
+      confidence_tier: res.tier,
       callers_total: 0,
       callers_included: 0,
       callees_total: 0,

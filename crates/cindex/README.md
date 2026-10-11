@@ -108,6 +108,10 @@ generating the db is user-run tooling (`cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
   `tus_incomplete_paths`), and `includes_missing` / `decls_unresolved` say
   why. An incomplete TU still emits the sites that DID resolve, but its zero
   is never reported as a clean one: `rvl scan` shows the lane as `partial`.
+  On the incremental path, which has no roll-call, the packet index flags
+  each path in `tus_incomplete_paths` and COVERAGE prints
+  `C/C++: <n> files INCOMPLETE` on every pass, including one that re-parses
+  nothing.
   `calls_callee_unresolved` counts only calls clang formed whose callee did
   not resolve; it is not a completeness claim (it was `calls_unresolved`).
 - Files not listed in the db are not scanned.
@@ -263,6 +267,7 @@ The hardest typing story in the inventory, split into explicit tiers:
 | **Virtual dispatch** (weak or strong verb) | emitted at the STATIC interface identity | **mid tier:** `provenance.callee_candidates` = 1 + overriding definitions in the TU (>1 = ambiguous dispatch) |
 | **Uninstantiated template** (dependent callee) | **abstains** — counted in `calls_callee_unresolved`, never guessed | — |
 | Weak verb on an in-repo, non-virtual type | not emitted (noise floor) | — |
+| Accessor of a standard-library ownership or reference wrapper: `get` on `std::unique_ptr`, `std::shared_ptr`, `std::reference_wrapper`; `lock` on `std::weak_ptr`; `value` on `std::optional` | not emitted (no I/O). `std::future<T>::get` blocks, so it is emitted | — |
 | No-db `.c` allowlist match | emitted | LOW: `client_type_resolved: false` |
 
 A virtual call is emitted against the interface where the method is declared:
@@ -334,6 +339,8 @@ and pin the CURLOPT_TIMEOUT const-arg discrimination, the macro flag, the
 virtual/template tiers, the no-db allowlist tier, and the failed-TU
 accounting; `testdata/fixture-emission` pins the G4 aggregates (syslog,
 spdlog, glog). `testdata/fixture-server` pins the civetweb/mongoose G2
-server entries and the `mg_match` event-handler gate. Engine-dependent tests skip (loudly) without libclang; the pure
+server entries and the `mg_match` event-handler gate. `testdata/fixture-std`
+pins the standard-library wrapper accessors that are not sites, and the
+`std::future<T>::get` that is. Engine-dependent tests skip (loudly) without libclang; the pure
 compile-db plumbing (shell splitting, arg filtering, the allowlist) is unit
 tested and always runs.

@@ -37,6 +37,80 @@ rvl report [PATH] --out shape.json  # write that JSON payload to a file
 Reporting is local-only today: `rvl report` shows or writes the payload, it
 does not transmit it.
 
+### What the report leaves out
+
+Two kinds of unknown surface are not in the payload. The report gives a
+count for each, and never a name.
+
+- **Repo-internal surfaces.** When a retriever marks a call as a call to a
+  function that the scanned repository declares
+  (`provenance.api_in_repo`), the surface is the repository's own code. A
+  spec for it helps no other repository, and its name identifies the
+  repository. The payload has `repo_internal_surfaces` and
+  `repo_internal_sites` in place of the surfaces. The Go and Java retrievers
+  set the mark. A surface from a retriever that does not set it is reported
+  as before.
+- **Unresolved client types.** A site with an empty client type has no API
+  identity to report. The payload has `unresolved_sites` in place of those
+  sites. A large number tells you that retrieval did not resolve receivers.
+
+The table that `rvl report` prints states both counts below the surfaces.
+
+### The spec-authoring queue
+
+```bash
+rvl report [PATH] --queue          # table: one row per finding with no spec
+rvl report [PATH] --queue --json   # the same rows as JSON
+```
+
+`--queue` shows every finding with no spec, and where it goes. It is a local
+view and it is not the payload: it names the repo-internal surfaces that the
+payload only counts, and `rvl` never sends it. You cannot use `--queue` with
+`--out` or `--combine`. The JSON has `"local_only": true`.
+
+A finding becomes a spec only if it passes two gates. `rvl` computes both
+from facts that the retriever states:
+
+- **Deterministic.** The client type resolved, so a rule has an identity to
+  key on.
+- **Transferable.** The retriever did not mark the called API as declared in
+  the scanned repository (`provenance.api_in_repo`). A retriever that does not
+  set the mark is read as "not in the repository".
+
+| deterministic | transferable | `quadrant` | `lane` |
+| --- | --- | --- | --- |
+| yes | yes | `deterministic_transferable` | `api_spec` (an API spec, lane G1) |
+| yes | no | `deterministic_not_transferable` | `agent` (no spec) |
+| no | yes | `transferable_not_deterministic` | `agent` (no spec) |
+| no | no | `neither` | `agent` (no spec) |
+
+The rows in the `api_spec` lane are the surfaces of the payload. A function
+that one repository declares and calls from many sites is deterministic and
+not transferable: a rule can decide each site, and no other repository has a
+site for the spec to judge. Such a finding is not waiting for a spec. It
+stays with the agent lenses.
+
+Each row has `client_type`, `method`, `lang`, `site_count` and `routing`.
+`routing` has `deterministic`, `transferable`, `quadrant` and `lane`. The
+table shows an unresolved client type as `(unresolved)`.
+
+### Combine the reports of several repositories
+
+```sh
+rvl report repo-a --out a.json
+rvl report repo-b --out b.json
+rvl report --combine a.json b.json          # ranked table
+rvl report --combine a.json b.json --json   # the combined list as JSON
+```
+
+`--combine` does not scan. It reads report payloads and lists each surface
+with `repo_count`, the number of payloads that have the surface, and
+`site_count`, the sum of the sites. The order is `repo_count` first, then
+`site_count`. One repository that calls an API many times cannot push that
+API above an API that many repositories share. The combined list also sums
+the three counts above. If a file is not a report payload, the command
+fails and names the file.
+
 The "code never leaves" claim above is scoped to the deterministic scan and
 this report preview. The one surface that deliberately sends more is below.
 
