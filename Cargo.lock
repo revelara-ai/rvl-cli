@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "cindex"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "clang-sys",
@@ -610,9 +610,9 @@ checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.190"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "ce5d3ddc6d3fa000eb1536d85e147bfe31aacaba692ed6a876f95cb7c855be78"
 
 [[package]]
 name = "libloading"
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "rustindex"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "rvl"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -914,7 +914,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-bounds"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "rvl-core",
  "rvl-spec",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-cache"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -939,7 +939,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-config"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "ignore",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-content"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "ignore",
  "regex",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-core"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-data"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -992,7 +992,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-emission"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "rvl-core",
  "rvl-spec",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-index"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-misuse"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "rvl-core",
  "rvl-spec",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-propagate"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-skills"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-spec"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-structure"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1074,14 +1074,14 @@ dependencies = [
 
 [[package]]
 name = "rvl-testgate"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "serde_yaml",
 ]
 
 [[package]]
 name = "rvl-triage"
-version = "1.5.0"
+version = "1.6.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1317,9 +1317,9 @@ dependencies = [
 
 [[package]]
 name = "toml"
-version = "1.1.7+spec-1.1.0"
+version = "1.1.8+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7874cd34dd99040fc24e30923aa64a60a81ff3ddfe2b8129ccc84ba24949deed"
+checksum = "20489e00e4d8741d6be680764cc12e270655e375a20d1011e844a9c3379e678d"
 dependencies = [
  "indexmap",
  "serde_core",
@@ -1341,9 +1341,9 @@ dependencies = [
 
 [[package]]
 name = "toml_parser"
-version = "1.1.4+spec-1.1.0"
+version = "1.1.5+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bed810ee007d8e7f9cf20b4774e7198142fa27186e0f805871da7f3c39eaf333"
+checksum = "baa693a8032d7e1cada7d0041e96126df243179ff061456783ac7f12bda4744c"
 dependencies = [
  "winnow",
 ]

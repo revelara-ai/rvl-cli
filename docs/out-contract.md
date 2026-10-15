@@ -75,7 +75,7 @@ The orchestrator uses it to:
     },
     "retrieval": [
       { "lang": "go", "calls_resolved": 18233, "candidates": 412,
-        "unretrieved": { "io.ReadAll": 3 } }
+        "unretrieved": { "io.Copy": 3 } }
     ],
     "structure": { "total": 6, "violates": 1, "satisfies": 3, "abstain": 1,
                    "not_applicable": 1 }
@@ -97,7 +97,9 @@ The orchestrator uses it to:
   "hook_agent": null,
   "blend": null
 }
-```## Field semantics
+```
+
+## Field semantics
 
 - `findings` is the ladder, post-waiver: every row the human sees, including
   suppressed and gate-exempt rows (flagged, never dropped). `severity` is the
@@ -172,7 +174,7 @@ The orchestrator uses it to:
     is every call in non-test code whose callee the type checker resolved
     (crude by design: most are not I/O); `unretrieved` counts calls the
     helper's corpus knows are I/O and its tables do not retrieve, keyed by
-    surface (`io.ReadAll`). The counts are whole-repo even under
+    surface (`io.Copy` is an example), and is `{}` when there is none. The counts are whole-repo even under
     `--incremental`, but a warm pass that re-parsed no file of a language has
     no row for it: absent means not measured this run, never zero.
   - `dependency_trees_uninstalled`: workspaces that declare dependencies
@@ -209,16 +211,17 @@ The orchestrator uses it to:
 - `structure` is the repo-structure lane: one eval row per control (RC-033,
   RC-057, RC-058, RC-034, RC-070, RC-006) in that order, with the same five
   fields as a `sites` row and no `scope`: a row is about the repository, not
-  about a file. `site_id` is always `repo`, because the lane judges the
-  repository and not a location, so `class` (`repo_structure.RC-XXX`) is the
-  key of a row. Every verdict is present, `satisfies`, `abstain` and
-  `not_applicable` included, and the rows are pre-waiver engine truth. The
-  violations among them are also ladder rows in `findings`, post-waiver. The
-  rows are kept out of `sites` on purpose: `coverage.resolved`,
-  `coverage.total`, `undecided` and `covered_classes` count call sites only.
-  The array is empty when the lane did not run (`--changed-only`, or a
-  `--retrieved` stream with no `repo_structure` record). An empty array never
-  means that the repository satisfies the controls.
+  about a file. `site_id` is always `repo`, because the lane
+  judges the repository and not a location, so `class`
+  (`repo_structure.RC-XXX`) is the key of a row. Every verdict is present,
+  `satisfies`, `abstain` and `not_applicable` included, and the rows are
+  pre-waiver engine truth. The violations among them are also ladder rows in
+  `findings`, post-waiver. The rows are kept out of `sites` on purpose:
+  `coverage.resolved`, `coverage.total`, `undecided` and `covered_classes`
+  count call sites only. The array is empty when the lane did not run
+  (`--changed-only`, or a `--retrieved` stream with no `repo_structure`
+  record). An empty array never means that the repository satisfies the
+  controls.
 - `undecided` lists each site the engine reached and abstained on, with its
   lever and its path-derived scope (`runtime` | `migration` | `test_support`
   | `dev_only` | `backfill`). Scope exists so a consumer can rank runtime

@@ -173,6 +173,16 @@ earns no credit. The scan then keeps looking for other bounds instead of
 reporting a violation, because the call can still carry its own. With no
 matching decorator spec, any value earns credit, as before.
 
+For a Rust call, the `decorator` mechanism also covers a timeout wrapper
+around the awaited call: `tokio::time::timeout(d, client.get(url).send()).await`
+or `tokio::time::timeout_at(deadline, ...)`. The wrapper drops the future
+when the time is up, which cancels the call, so it is a whole-call bound.
+The credit needs three things: the API spec lists `decorator`, the call is
+inside the wrapper's own parentheses in the same statement, and the wrapper
+is awaited. A `timeout` around another future in the same function earns
+nothing, and neither does a `.timeout(d)` method, which is the `call_arg`
+question.
+
 An API spec can name a `capacity_arg`, the constructor argument that gives
 the receiver a finite capacity (`{"name": "maxsize", "position": 0}` for
 `queue.Queue.put`). Such a call blocks only when the receiver can fill, so
@@ -196,6 +206,22 @@ One limit to know: goindex attaches every construction of a type in the
 module to every site using it, so one `Timeout`-bearing literal is evidence
 for every `http.Client` call in the repo. The reason names the file and line
 it came from.
+
+### Go reads of a whole reader
+
+`goindex` reports `io.ReadAll` and `io/ioutil.ReadAll` as call sites. The call
+has no client, so the packet has `client_type` `io` (or `io/ioutil`) and the
+reader expression in `receiver`. What bounds the read is the reader, so the
+packet names where the reader comes from in `framework_type`:
+`net/http.Response.Body` for a response body, `net/http.Request.Body` for a
+request body, `os.File` for a file. A spec keyed on that name and `ReadAll`
+applies to those reads only. `goindex` follows the reader through a local
+that is assigned once and through a call that takes one reader, such as
+`io.LimitReader(resp.Body, n)`. When it cannot find the origin, for example
+for an `io.Reader` parameter, the field is absent and only a spec keyed on
+`io` applies. The same call is also an unsized construction of class `read`
+(see below): that packet is about the size of the read, and this one is
+about how long it can block.
 
 ## Unsized constructions
 

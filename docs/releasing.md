@@ -18,6 +18,11 @@ and commented in place: `installers = []` (dist 0.32 can only emit a Homebrew
 `github-build-setup`, which splices `.github/build-setup.yml` into each
 per-target build job.
 
+A release ships the `rvl` app and nothing else: no other app and no source
+tarball (`source-tarball = false`). CI runs `dist plan` on every change and
+`ci/check-release-plan.sh` fails it when the plan lists a second app, anything
+of the evaluation harness, or a source tarball.
+
 ## Shipping the retriever helpers
 
 Each helper reaches a released `rvl` by the cheapest route its nature allows,
@@ -62,7 +67,8 @@ so a fresh install scans with no setup:
 
 Each release publishes two supply-chain assets beside the archives:
 
-- **`rvl.cdx.xml`**, a CycloneDX SBOM of the Rust dependency tree.
+- **`rvl.cdx.xml`**, a CycloneDX SBOM of the Rust
+  dependency tree.
   `cargo-cyclonedx = true` in `dist-workspace.toml` makes the generated
   workflow build it in the global-artifacts job. It lists crates only. The Go
   modules of `goindex` (see `helpers/goindex/go.mod`) and the vendored
@@ -76,6 +82,7 @@ Each release publishes two supply-chain assets beside the archives:
 
 To verify a downloaded archive with
 [slsa-verifier](https://github.com/slsa-framework/slsa-verifier):
+
 ```bash
 slsa-verifier verify-artifact rvl-x86_64-unknown-linux-gnu.tar.xz \
   --provenance-path rvl.intoto.jsonl \
