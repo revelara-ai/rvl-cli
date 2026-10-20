@@ -7412,8 +7412,154 @@ fn config_bin(home: &std::path::Path) -> Command {
     cmd.env("HOME", home)
         .env_remove("RVL_API_KEY")
         .env_remove("RVL_API_URL")
-        .env_remove("RVL_ORG_NAME");
+        .env_remove("RVL_ORG_NAME")
+        .env_remove("RVL_CONTEXT");
     cmd
+}
+
+/// Two named contexts in one file. No org_name, so `status` makes no org
+/// lookup and prints its header before the (refused) connection check.
+const TWO_CONTEXTS: &str = "\
+current_context: prod
+contexts:
+  prod:
+    api_url: http://127.0.0.1:1
+    api_key: pk_prod_abcdef123456
+  staging:
+    api_url: http://localhost:1
+    api_key: pk_staging_abcdef123456
+";
+
+/// A local URL whose server drops every connection at once, so `status`
+/// fails fast instead of waiting for a connect timeout.
+fn closing_server() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            drop(conn);
+        }
+    });
+    url
+}
+
+#[test]
+fn context_flag_selects_the_server_for_every_command_from_one_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    std::fs::create_dir_all(home.join(".revelara")).unwrap();
+    let (prod, staging) = (closing_server(), closing_server());
+    std::fs::write(
+        home.join(".revelara/config.yaml"),
+        TWO_CONTEXTS
+            .replace("http://127.0.0.1:1", &prod)
+            .replace("http://localhost:1", &staging),
+    )
+    .unwrap();
+
+    for (args, name, url) in [
+        (vec!["--context", "staging", "status"], "staging", &staging),
+        (vec!["--context", "prod", "status"], "prod", &prod),
+        (vec!["status", "--context", "staging"], "staging", &staging),
+        (vec!["status"], "prod", &prod),
+    ] {
+        let out = config_bin(home).args(&args).output().unwrap();
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!("Context: {name}\nAPI URL: {url}\n")),
+            "{args:?}: {stdout}"
+        );
+        assert!(!stdout.contains("abcdef123456"), "key printed: {stdout}");
+    }
+
+    let out = config_bin(home)
+        .env("RVL_CONTEXT", "staging")
+        .args(["config", "show"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with(&format!("api_url: {staging}\n")));
+
+    let out = config_bin(home)
+        .args(["--context", "qa", "status"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(
+        stderr.contains("unknown context \"qa\"; known contexts: prod, staging"),
+        "{stderr}"
+    );
+
+    // An unknown context fails a scan too, instead of reaching production.
+    let out = config_bin(home)
+        .args(["--context", "qa", "sync"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)
+        .unwrap()
+        .contains("known contexts"));
+}
+
+#[test]
+fn config_context_commands_list_switch_and_add() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    std::fs::create_dir_all(home.join(".revelara")).unwrap();
+    let cfg_path = home.join(".revelara/config.yaml");
+    std::fs::write(&cfg_path, TWO_CONTEXTS).unwrap();
+
+    let out = config_bin(home)
+        .args(["config", "get-contexts"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "{stdout}");
+    assert!(stdout.contains("*        prod"), "{stdout}");
+    assert!(!stdout.contains("pk_"), "a key must never print: {stdout}");
+
+    let out = config_bin(home)
+        .args(["config", "use-context", "staging"])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        TWO_CONTEXTS.replace("current_context: prod", "current_context: staging")
+    );
+
+    let out = config_bin(home)
+        .args([
+            "config",
+            "set-context",
+            "dev",
+            "--url",
+            "https://dev.example.com",
+            "--key",
+            "pk_dev",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = config_bin(home)
+        .args(["--context", "dev", "config", "show"])
+        .output()
+        .unwrap();
+    assert!(String::from_utf8(out.stdout)
+        .unwrap()
+        .starts_with("api_url: https://dev.example.com\n"));
+
+    let out = config_bin(home)
+        .args(["config", "use-context", "nope"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
 }
 
 #[test]
@@ -7435,12 +7581,48 @@ fn config_show_masks_the_api_key() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert_eq!(
         stdout,
-        "api_url: https://api.revelara.ai\napi_key: pk_l...3456\norg_name: acme\n"
+        "api_url: https://api.revelara.ai\napi_key: (set)\norg_name: acme\n"
     );
     assert!(
         !stdout.contains("pk_live_abcdef123456"),
         "full key must never print: {stdout}"
     );
+}
+
+/// The upgrade needs no action: a file with no contexts reads as context
+/// `default`, and no read rewrites it (an earlier change: a migration that ran on
+/// every invocation moved files during `--help` and unknown commands).
+#[test]
+fn a_file_with_no_contexts_reads_as_default_and_no_read_rewrites_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path();
+    std::fs::create_dir_all(home.join(".revelara")).unwrap();
+    let cfg_path = home.join(".revelara/config.yaml");
+    let url = closing_server();
+    let legacy = format!("api_url: {url}\napi_key: pk_live_abcdef123456\n");
+    std::fs::write(&cfg_path, &legacy).unwrap();
+
+    let out = config_bin(home).arg("status").output().unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(
+        stdout.contains(&format!("Context: default\nAPI URL: {url}\n")),
+        "{stdout}"
+    );
+    let out = config_bin(home)
+        .args(["config", "get-contexts"])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("*        default"), "{stdout}");
+
+    for args in [
+        vec!["config", "show"],
+        vec!["--help"],
+        vec!["no-such-command"],
+    ] {
+        config_bin(home).args(&args).output().unwrap();
+    }
+    assert_eq!(std::fs::read_to_string(&cfg_path).unwrap(), legacy);
 }
 
 #[test]
@@ -7467,18 +7649,12 @@ fn config_set_round_trips_and_preserves_unknown_yaml_keys() {
     );
     assert_eq!(stdout, "Set org_name = my-org\n");
 
-    let text = std::fs::read_to_string(&cfg_path).unwrap();
-    assert!(
-        text.contains("org_name: my-org\n"),
-        "value not persisted: {text}"
-    );
-    assert!(
-        text.contains("future_key: keep-me\n"),
-        "unknown key clobbered on rewrite: {text}"
-    );
-    assert!(
-        text.contains("api_key: pk_live_abcdef123456\n"),
-        "sibling key lost on rewrite: {text}"
+    // The first write moves a file with no contexts into context `default`,
+    // keeping the unknown key and the sibling values.
+    assert_eq!(
+        std::fs::read_to_string(&cfg_path).unwrap(),
+        "future_key: keep-me\ncontexts:\n  default:\n    api_url: https://api.revelara.ai\n    \
+         api_key: pk_live_abcdef123456\n    org_name: my-org\ncurrent_context: default\n"
     );
 
     // Round-trip: show reads back the value just set.
@@ -7489,7 +7665,7 @@ fn config_set_round_trips_and_preserves_unknown_yaml_keys() {
     assert!(out.status.success());
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("org_name: my-org\n"), "{stdout}");
-    assert!(stdout.contains("api_key: pk_l...3456\n"), "{stdout}");
+    assert!(stdout.contains("api_key: (set)\n"), "{stdout}");
 }
 
 #[test]

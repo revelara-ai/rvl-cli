@@ -173,7 +173,7 @@ dependencies = [
 
 [[package]]
 name = "cindex"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "clang-sys",
@@ -752,9 +752,9 @@ checksum = "63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69"
 
 [[package]]
 name = "redb"
-version = "4.3.0"
+version = "4.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb338a6c67830a61bed824b78c2bb034ab1ff401a20616bd7957524f4fdc2f22"
+checksum = "39178e0a867f9e3eaa6292a4ab1dd3613f2519c5b564341e1e7b29b270736cc4"
 dependencies = [
  "libc",
 ]
@@ -813,7 +813,7 @@ dependencies = [
 
 [[package]]
 name = "rustindex"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "hex",
@@ -822,7 +822,7 @@ dependencies = [
  "rvl-testgate",
  "scip",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.1",
 ]
 
 [[package]]
@@ -875,7 +875,7 @@ dependencies = [
 
 [[package]]
 name = "rvl"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -907,14 +907,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.11.0",
+ "sha2 0.11.1",
  "tempfile",
  "toml",
 ]
 
 [[package]]
 name = "rvl-bounds"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "rvl-core",
  "rvl-spec",
@@ -922,7 +922,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-cache"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -932,14 +932,14 @@ dependencies = [
  "rvl-core",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.1",
  "tempfile",
  "ureq",
 ]
 
 [[package]]
 name = "rvl-config"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "ignore",
@@ -954,7 +954,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-content"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "ignore",
  "regex",
@@ -966,7 +966,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-core"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -975,7 +975,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-data"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -985,14 +985,14 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
- "sha2 0.11.0",
+ "sha2 0.11.1",
  "tempfile",
  "ureq",
 ]
 
 [[package]]
 name = "rvl-emission"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "rvl-core",
  "rvl-spec",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-index"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "blake3",
@@ -1014,7 +1014,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-misuse"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "rvl-core",
  "rvl-spec",
@@ -1022,7 +1022,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-propagate"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1033,7 +1033,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-skills"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "ed25519-dalek",
@@ -1044,7 +1044,7 @@ dependencies = [
  "rvl-core",
  "serde",
  "serde_json",
- "sha2 0.11.0",
+ "sha2 0.11.1",
  "tar",
  "tempfile",
  "ureq",
@@ -1052,7 +1052,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-spec"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1062,7 +1062,7 @@ dependencies = [
 
 [[package]]
 name = "rvl-structure"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1074,14 +1074,14 @@ dependencies = [
 
 [[package]]
 name = "rvl-testgate"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "serde_yaml",
 ]
 
 [[package]]
 name = "rvl-triage"
-version = "1.6.0"
+version = "1.7.0"
 dependencies = [
  "anyhow",
  "rvl-core",
@@ -1151,9 +1151,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.154"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
 dependencies = [
  "itoa",
  "memchr",
@@ -1197,9 +1197,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.0"
+version = "0.11.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "446ba717509524cb3f22f17ecc096f10f4822d76ab5c0b9822c5f9c284e825f4"
+checksum = "47d7069beb7d6ac7b9acd1039986e73443f24234f41074da099d6f994ac9ad19"
 dependencies = [
  "cfg-if",
  "cpufeatures 0.3.0",
