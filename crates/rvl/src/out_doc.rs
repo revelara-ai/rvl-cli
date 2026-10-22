@@ -63,6 +63,14 @@ pub struct OutDoc {
     /// stream with no `repo_structure` record). The violations among them
     /// are also ladder rows in `findings`, post-waiver.
     pub structure: Vec<OutSite>,
+    /// One row per config setting the config lane read, with its verdict,
+    /// control and rule: the sites behind `coverage.config.by_key`.
+    /// Pre-waiver, ordered by (format, file, line, resource, key), at most
+    /// [`crate::config_lane::CONFIG_SITES_CAP`] rows. Empty when the lane did
+    /// not run. Additive.
+    pub config_sites: Vec<crate::config_lane::ConfigSite>,
+    /// The settings the cap left out of `config_sites`.
+    pub config_sites_overflow: usize,
     /// The hook-adjudication agent block verbatim when `--hook` ran; null
     /// otherwise. Provenance-tagged and separate, exactly as rendered.
     pub hook_agent: Option<String>,
@@ -114,6 +122,9 @@ pub struct OutFinding {
     pub site_count: usize,
     pub suppressed: bool,
     pub gate_exempt: bool,
+    /// The causal factor codes of `control`. Empty when the spec cache
+    /// names none.
+    pub factors: Vec<String>,
 }
 
 /// The subject of a finding, in the wire shape the server reads
@@ -305,6 +316,7 @@ pub fn build(
     propagated: &[rvl_propagate::Finding],
     sites: &[rvl_core::Site],
     structure: &[OutSite],
+    config_sites: Option<&crate::config_lane::ConfigSites>,
     hook_agent_block: Option<&str>,
     blend: Option<&crate::blend::BlendSummary>,
     blocked: bool,
@@ -328,6 +340,7 @@ pub fn build(
             site_count: f.site_count,
             suppressed: f.suppressed,
             gate_exempt: f.gate_exempt,
+            factors: f.factors.clone(),
         })
         .collect();
 
@@ -458,6 +471,8 @@ pub fn build(
         undecided,
         covered_classes: covered.into_iter().collect(),
         structure: structure.to_vec(),
+        config_sites: config_sites.map(|c| c.rows.clone()).unwrap_or_default(),
+        config_sites_overflow: config_sites.map_or(0, |c| c.overflow),
         hook_agent: hook_agent_block.map(|b| b.to_string()),
         blend: blend.cloned(),
     }
@@ -486,6 +501,7 @@ mod tests {
             class_rule: "t.m".into(),
             suppressed: false,
             gate_exempt: false,
+            factors: Vec::new(),
         };
         let blocked = render::blocking_count(std::slice::from_ref(&f)) > 0;
         let doc = build(
@@ -495,6 +511,7 @@ mod tests {
             &[],
             &[],
             &[],
+            None,
             None,
             None,
             blocked,
@@ -528,6 +545,7 @@ mod tests {
             class_rule: "github.com/cli/cli/v2/api.Client.Do".into(),
             suppressed: false,
             gate_exempt: false,
+            factors: Vec::new(),
         };
         let doc = build(
             std::slice::from_ref(&f),
@@ -536,6 +554,7 @@ mod tests {
             &[],
             &[],
             &[],
+            None,
             None,
             None,
             false,
@@ -559,6 +578,7 @@ mod tests {
             class_rule: class.into(),
             suppressed: false,
             gate_exempt: false,
+            factors: Vec::new(),
         }
     }
 
@@ -570,6 +590,7 @@ mod tests {
             &[],
             &[],
             &[],
+            None,
             None,
             None,
             false,
@@ -653,7 +674,7 @@ mod tests {
             candidates: 97,
             unretrieved,
         }];
-        let doc = build(&[], &cov, None, &[], &[], &[], None, None, false);
+        let doc = build(&[], &cov, None, &[], &[], &[], None, None, None, false);
         let v = serde_json::to_value(&doc.coverage).unwrap();
         assert_eq!(v["retrieval"][0]["lang"], "go");
         assert_eq!(v["retrieval"][0]["candidates"], 97);
@@ -704,6 +725,7 @@ mod tests {
             &[],
             None,
             None,
+            None,
             false,
         );
         let v = serde_json::to_value(&doc).unwrap();
@@ -740,7 +762,7 @@ mod tests {
             by_lang: vec![lc("Go", 900, 1000, 100), lc("Python", 0, 7184, 5173)],
             ..Default::default()
         };
-        let doc = build(&[], &cov, None, &[], &[], &[], None, None, false);
+        let doc = build(&[], &cov, None, &[], &[], &[], None, None, None, false);
         let v = serde_json::to_value(&doc.coverage.by_language).unwrap();
         assert_eq!(
             v,
@@ -750,7 +772,7 @@ mod tests {
             ])
         );
         cov.empty_api_corpus = true;
-        let doc = build(&[], &cov, None, &[], &[], &[], None, None, false);
+        let doc = build(&[], &cov, None, &[], &[], &[], None, None, None, false);
         assert!(!doc.coverage.by_language[1].corpus_gap);
     }
 
@@ -777,7 +799,18 @@ mod tests {
             ),
             ..Default::default()
         };
-        let doc = build(&[], &coverage, None, &[], &[], &rows, None, None, false);
+        let doc = build(
+            &[],
+            &coverage,
+            None,
+            &[],
+            &[],
+            &rows,
+            None,
+            None,
+            None,
+            false,
+        );
         let v = serde_json::to_value(&doc).unwrap();
         assert_eq!(v["structure"].as_array().unwrap().len(), 3);
         assert_eq!(v["structure"][0]["site_id"], "repo");
@@ -805,6 +838,7 @@ mod tests {
             &[],
             &[],
             &[],
+            None,
             None,
             None,
             false,
@@ -852,6 +886,7 @@ mod tests {
             &propagated,
             sites,
             structure,
+            None,
             None,
             None,
             false,

@@ -1065,6 +1065,127 @@ fn scan_surfaces_server_entry_findings_from_a_retrieved_stream() {
     );
 }
 
+/// Scan a route registration with no health endpoint and no rate limiter
+/// against `specs`, writing `--out` into `dir`. Returns the ladder (stdout)
+/// and the `--out` document.
+fn scan_server_entry_with_specs(dir: &std::path::Path, specs: &str) -> (String, serde_json::Value) {
+    let (packets_path, _) = write_scan_fixtures(dir);
+    let mut stream = std::fs::read_to_string(&packets_path).unwrap();
+    stream.push_str(&server_entry_line(
+        "routes.go",
+        10,
+        r#"mux.HandleFunc("/users", usersHandler)"#,
+    ));
+    stream.push('\n');
+    std::fs::write(&packets_path, stream).unwrap();
+    let specs_path = dir.join("server_specs.json");
+    std::fs::write(&specs_path, specs).unwrap();
+    let out_path = dir.join("findings.json");
+    let out = bin()
+        .args(["scan", "--retrieved"])
+        .arg(&packets_path)
+        .arg("--specs-file")
+        .arg(&specs_path)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", dir.join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout} {stderr}");
+    let doc = serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    (stdout, doc)
+}
+
+/// The `--out` row of the finding whose control is `control`.
+fn out_finding<'a>(doc: &'a serde_json::Value, control: &str) -> &'a serde_json::Value {
+    doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["control"] == control)
+        .unwrap_or_else(|| panic!("no {control} finding: {doc}"))
+}
+
+/// A finding of a control that the spec cache's `control_factors` section
+/// names carries those codes in `--out`, on the ladder's detail line and in
+/// `explain`. A control with no entry carries none.
+#[test]
+fn scan_findings_carry_the_control_factors_of_the_spec_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut specs: serde_json::Value = serde_json::from_str(SERVER_SPECS_SEED).unwrap();
+    specs["control_factors"] = serde_json::json!([
+        {"control": "RC-020", "factors": ["CF-0007", "CF-0021"]},
+        {"control": "RC-099", "factors": ["CF-0001"]},
+    ]);
+    let (stdout, doc) = scan_server_entry_with_specs(dir.path(), &specs.to_string());
+
+    let rc020 = out_finding(&doc, "RC-020");
+    assert_eq!(
+        rc020["factors"],
+        serde_json::json!(["CF-0007", "CF-0021"]),
+        "{doc}"
+    );
+    assert_eq!(
+        out_finding(&doc, "RC-069")["factors"],
+        serde_json::json!([]),
+        "a control with no entry has no factors: {doc}"
+    );
+    assert!(
+        stdout.contains("control RC-020 (factors CF-0007, CF-0021)"),
+        "the detail line shows the codes: {stdout}"
+    );
+    assert!(
+        !stdout.contains("CF-0001"),
+        "only the finding's own control's codes: {stdout}"
+    );
+
+    let id = rc020["id"].as_str().unwrap();
+    let out = bin()
+        .args(["explain", id])
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let explained = String::from_utf8(out.stdout).unwrap();
+    assert!(out.status.success(), "explain failed: {explained}");
+    assert!(
+        explained.contains("factors: CF-0007, CF-0021"),
+        "explain lists the codes: {explained}"
+    );
+}
+
+/// A spec cache without the `control_factors` section, as every cache before
+/// it is, scans exactly as before: the same findings, each with no factors.
+#[test]
+fn scan_without_a_control_factors_section_scans_as_before() {
+    let with_dir = tempfile::tempdir().unwrap();
+    let mut specs: serde_json::Value = serde_json::from_str(SERVER_SPECS_SEED).unwrap();
+    specs["control_factors"] = serde_json::json!([
+        {"control": "RC-020", "factors": ["CF-0007"]},
+    ]);
+    let (_, with) = scan_server_entry_with_specs(with_dir.path(), &specs.to_string());
+
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!SERVER_SPECS_SEED.contains("control_factors"));
+    let (stdout, doc) = scan_server_entry_with_specs(dir.path(), SERVER_SPECS_SEED);
+    let findings = doc["findings"].as_array().unwrap();
+    assert!(!findings.is_empty(), "fixture must produce findings: {doc}");
+    for f in findings {
+        assert_eq!(f["factors"], serde_json::json!([]), "{doc}");
+    }
+    assert!(!stdout.contains("factors"), "{stdout}");
+    let ids = |d: &serde_json::Value| -> Vec<String> {
+        d["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| f["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(ids(&doc), ids(&with), "the section changes no finding");
+}
+
 /// a liveness probe path in a manifest of the scanned repository
 /// is joined to the route that serves it. A handler that holds an I/O call
 /// site is an advisory finding. A probe path that no route serves abstains.
@@ -4242,8 +4363,6 @@ fn copy_fixture_to(dst: &std::path::Path) {
 #[cfg(unix)]
 #[test]
 fn hook_scan_with_consent_runs_the_stub_agent_and_records_telemetry() {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let dir = tempfile::tempdir().unwrap();
     let Some(goindex_bin) = build_goindex(dir.path()) else {
         return;
@@ -4267,8 +4386,7 @@ fn hook_scan_with_consent_runs_the_stub_agent_and_records_telemetry() {
 
     // The stub approved agent: proof of invocation + a valid empty verdict set.
     let stub = dir.path().join("agent-stub.sh");
-    std::fs::write(&stub, "#!/bin/sh\necho '[]'\n").unwrap();
-    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    rvl_testgate::write_executable(&stub, "#!/bin/sh\necho '[]'\n");
 
     // Empty specs: every fixture site abstains (no spec), i.e. is undecided.
     let specs = dir.path().join("specs.json");
@@ -5040,12 +5158,13 @@ fn run_bounded(
         // Kill the whole group before reaping the leader, so its pid (the
         // group id) cannot have been reused by an unrelated process.
         #[cfg(unix)]
-        let _ = std::process::Command::new("kill")
-            .args(["-s", "KILL", "--", &format!("-{}", child.id())])
-            .stderr(std::process::Stdio::null())
-            .status();
+        let group_killed = kill_process_group(child.id());
         let _ = child.kill();
         let _ = child.wait();
+        #[cfg(unix)]
+        if let Err(e) = group_killed {
+            panic!("{tag} timed out and its process group could not be killed: {e}");
+        }
         return Ok(None);
     };
     let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap_or_default();
@@ -5053,6 +5172,100 @@ fn run_bounded(
         status,
         format!("{}{}", read(&out_path), read(&err_path)),
     )))
+}
+
+/// SIGKILL every process in group `pgid` with killpg(2). Not by running
+/// `kill`: a slim image has no kill binary, and a group kill that silently
+/// did nothing left the build's children running with the cause hidden.
+/// ESRCH (no such group, so nothing left to kill) is success; any other
+/// failure is an error.
+#[cfg(unix)]
+fn kill_process_group(pgid: u32) -> std::io::Result<()> {
+    let pgid = libc::pid_t::try_from(pgid).map_err(std::io::Error::other)?;
+    // SAFETY: killpg takes two integers and touches no memory of ours.
+    if unsafe { libc::killpg(pgid, libc::SIGKILL) } == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.raw_os_error() == Some(libc::ESRCH) {
+        return Ok(());
+    }
+    Err(std::io::Error::new(
+        err.kind(),
+        format!("killpg({pgid}, SIGKILL): {err}"),
+    ))
+}
+
+/// Set in the child run of the test below, which is the one that holds the
+/// assertions; the parent run only clears PATH for it.
+const NO_KILL_ON_PATH_CHILD: &str = "RVL_TEST_NO_KILL_ON_PATH_CHILD";
+
+/// run_bounded's group kill must not depend on a `kill` binary. The test
+/// binary runs itself again with PATH empty, so no `kill` can be found; in
+/// that run a bounded command times out with a grandchild sleeping in its
+/// group, and the grandchild must be gone afterwards.
+#[cfg(unix)]
+#[test]
+fn run_bounded_kills_the_group_with_no_kill_binary_on_path() {
+    const NAME: &str = "run_bounded_kills_the_group_with_no_kill_binary_on_path";
+    let Some(sleep) = std::env::var_os(NO_KILL_ON_PATH_CHILD) else {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let sleep = std::env::split_paths(&path)
+            .map(|d| d.join("sleep"))
+            .find(|p| p.is_file())
+            .expect("this test machine has no `sleep` on PATH");
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([NAME, "--exact", "--nocapture", "--test-threads=1"])
+            .env(NO_KILL_ON_PATH_CHILD, &sleep)
+            .env("PATH", "")
+            .output()
+            .expect("rerun the test binary");
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(out.status.success(), "the PATH-less run failed:\n{all}");
+        assert!(
+            all.contains("1 passed"),
+            "the PATH-less run ran no test:\n{all}"
+        );
+        return;
+    };
+    assert_eq!(std::env::var_os("PATH").as_deref(), Some("".as_ref()));
+
+    let dir = tempfile::tempdir().unwrap();
+    let pid_file = dir.path().join("sleeper.pid");
+    let mut cmd = std::process::Command::new("/bin/sh");
+    cmd.args(["-c", r#""$0" 600 & echo $! > "$1"; wait"#])
+        .arg(&sleep)
+        .arg(&pid_file);
+    let ran = run_bounded(
+        &mut cmd,
+        dir.path(),
+        "sleeper",
+        std::time::Duration::from_secs(1),
+    )
+    .expect("the bounded command must start");
+    assert!(ran.is_none(), "a command that sleeps 600s must time out");
+
+    let pid: libc::pid_t = std::fs::read_to_string(&pid_file)
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let gone_by = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let gone = loop {
+        // SAFETY: signal 0 only checks that the pid exists.
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            break std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        }
+        if std::time::Instant::now() >= gone_by {
+            break false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    assert!(gone, "the grandchild {pid} must be killed with its group");
 }
 
 /// A dotnet build that never ends must fail the test within the bound, name
@@ -5063,13 +5276,12 @@ fn run_bounded(
 #[cfg(unix)]
 #[test]
 fn csindex_build_that_never_ends_fails_within_the_bound() {
-    use std::os::unix::fs::PermissionsExt as _;
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("sleeper.pid");
     let fake = dir.path().join("dotnet");
-    std::fs::write(
+    rvl_testgate::write_executable(
         &fake,
-        format!(
+        &format!(
             "#!/bin/sh\n\
              if [ \"$1\" = --version ]; then echo 8.0.0; exit 0; fi\n\
              sleep 600 &\n\
@@ -5077,9 +5289,7 @@ fn csindex_build_that_never_ends_fails_within_the_bound() {
              wait\n",
             pid_file.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
 
     let bound = std::time::Duration::from_secs(3);
     let start = std::time::Instant::now();
@@ -7166,12 +7376,7 @@ fn detect_sweep(home: &std::path::Path, path: &std::path::Path, cache: &std::pat
 fn put_executable(dir: &std::path::Path, name: &str) {
     std::fs::create_dir_all(dir).unwrap();
     let path = dir.join(name);
-    std::fs::write(&path, b"#!/bin/sh\nexit 0\n").unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    rvl_testgate::write_executable(&path, "#!/bin/sh\nexit 0\n");
 }
 
 /// END TO END, BOTH HALVES OF THE INVERSION. rvl-cli detects

@@ -86,6 +86,12 @@ pub struct Finding {
     /// information.
     #[serde(default)]
     pub gate_exempt: bool,
+    /// The causal factor codes (`CF-0007`) of `control`, from the spec
+    /// cache's `control_factors`. Empty when the control has none or the
+    /// cache predates the section; defaulted so an older last-scan state
+    /// still loads.
+    #[serde(default)]
+    pub factors: Vec<String>,
 }
 
 /// The git operation a blocking verdict stops. The verdict line
@@ -141,6 +147,11 @@ pub struct Coverage {
     /// alone, and presenting it as the blend is the bug at a new
     /// seam. `None` when no blend ran or it completed.
     pub blend_incomplete: Option<String>,
+    /// Agent gate rows whose site's class maps to no control. They stay
+    /// advisory, and the coverage block says why: a row with no control
+    /// cannot be waived by control, tracked on the coverage page, or tied to
+    /// a causal factor.
+    pub agent_no_control: usize,
     /// Distinct machine-generated files whose packets were dropped before
     /// evaluation. Reported, never silent: excluding files
     /// without saying so reads as having scanned them, and it moves every
@@ -742,7 +753,7 @@ fn paint(s: &str, code: &str, color: bool) -> String {
 }
 
 /// Render the severity-ladder hook output. `elapsed` is a caller-formatted
-/// timing string (e.g. "0.4s (warm)"). `config` is the G6 config lane's
+/// timing string (e.g. "scan complete in 0.42s"). `config` is the G6 config lane's
 /// coverage (None or empty renders nothing extra); config FINDINGS themselves
 /// ride in `findings` like any other finding, only the coverage lines differ.
 pub fn render_ladder(
@@ -885,6 +896,16 @@ pub fn render_ladder(
             "  0 API specs in the commercial spec cache \u{2014} every API surface abstained as \
              no_spec; run `{BIN} sync`, and if it persists the published artifact is empty \
              (report it)"
+        );
+        let _ = writeln!(o, "{}", paint(&line, "33", color));
+    }
+    if cov.agent_no_control > 0 {
+        let n = cov.agent_no_control;
+        let line = format!(
+            "  {n} agent violation{} advisory, not blocking \u{2014} no control maps to the \
+             site's API class, so the row cannot be waived by control, tracked on the coverage \
+             page, or tied to a causal factor",
+            if n == 1 { "" } else { "s" }
         );
         let _ = writeln!(o, "{}", paint(&line, "33", color));
     }
@@ -1136,7 +1157,11 @@ fn write_finding_line(o: &mut String, f: &Finding, color: bool) {
     let _ = writeln!(o, "    {}", paint(&meta, "2", color));
     let mut tail = String::new();
     if !f.control.is_empty() {
-        let _ = write!(tail, "control {} \u{00b7} ", f.control);
+        let _ = write!(tail, "control {}", f.control);
+        if !f.factors.is_empty() {
+            let _ = write!(tail, " (factors {})", f.factors.join(", "));
+        }
+        let _ = write!(tail, " \u{00b7} ");
     }
     let _ = write!(tail, "explain: {BIN} explain {}", f.id);
     let _ = writeln!(o, "    {}", paint(&tail, "2", color));
@@ -1172,6 +1197,14 @@ pub fn render_explain(f: &Finding, incidents: &[(String, bool, String)], color: 
     }
     if !f.control.is_empty() {
         let _ = writeln!(o, "  {}: {}", paint("control", "1", color), f.control);
+    }
+    if !f.factors.is_empty() {
+        let _ = writeln!(
+            o,
+            "  {}: {}",
+            paint("factors", "1", color),
+            f.factors.join(", ")
+        );
     }
     if !f.fix.is_empty() {
         let _ = writeln!(o, "  {}: {}", paint("fix", "1", color), f.fix);
