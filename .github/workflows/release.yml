@@ -143,7 +143,6 @@ jobs:
             exit 1
           fi
           case "${targets[0]}" in
-            x86_64-apple-darwin)     export GOOS=darwin GOARCH=amd64 ;;
             aarch64-apple-darwin)    export GOOS=darwin GOARCH=arm64 ;;
             x86_64-unknown-linux-*)  export GOOS=linux  GOARCH=amd64 ;;
             aarch64-unknown-linux-*) export GOOS=linux  GOARCH=arm64 ;;
@@ -167,6 +166,17 @@ jobs:
           fi
           ci/fetch-libclang.sh "${targets[0]}" "$GITHUB_WORKSPACE/crates/rvl/dist-extras"
           echo "CINDEX_REQUIRE_VENDORED_LIBCLANG=1" >> "$GITHUB_ENV"
+        shell: "bash"
+      - name: "Fetch the pinned ONNX Runtime for this target"
+        run: |
+          set -euo pipefail
+          targets=(${{ join(matrix.targets, ' ') }})
+          if [ "${#targets[@]}" -ne 1 ]; then
+            echo "ONNX Runtime packaging assumes one target per job, got: ${targets[*]}" >&2
+            exit 1
+          fi
+          ci/fetch-onnxruntime.sh "${targets[0]}" "$GITHUB_WORKSPACE/crates/rvl/dist-extras"
+          echo "RVL_REQUIRE_VENDORED_ONNXRUNTIME=1" >> "$GITHUB_ENV"
         shell: "bash"
       - name: Install dist
         run: ${{ matrix.install_dist.run }}
@@ -271,14 +281,26 @@ jobs:
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ steps.cargo-cyclonedx.output.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
+
+  custom-smoke:
+    needs:
+      - plan
+      - build-local-artifacts
+    uses: ./.github/workflows/smoke.yml
+    with:
+      plan: ${{ needs.plan.outputs.val }}
+    secrets: inherit
+    permissions:
+      "contents": "read"
   # Determines if we should publish/announce
   host:
     needs:
       - plan
       - build-local-artifacts
       - build-global-artifacts
+      - custom-smoke
     # Only run if we're "publishing", and only if plan, local and global didn't fail (skipped is fine)
-    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
+    if: ${{ always() && needs.plan.result == 'success' && needs.plan.outputs.publishing == 'true' && (needs.build-global-artifacts.result == 'skipped' || needs.build-global-artifacts.result == 'success') && (needs.custom-smoke.result == 'skipped' || needs.custom-smoke.result == 'success') && (needs.build-local-artifacts.result == 'skipped' || needs.build-local-artifacts.result == 'success') }}
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     runs-on: "ubuntu-22.04"

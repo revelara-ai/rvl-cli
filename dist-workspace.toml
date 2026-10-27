@@ -30,8 +30,9 @@ installers = []
 publish-jobs = ["./publish-cask"]
 # Supply chain. Each release carries a CycloneDX SBOM of the Rust
 # dependency tree as a release asset (rvl.cdx.xml), built by cargo-cyclonedx in
-# the global-artifacts job. It lists crates only: goindex's Go modules and the
-# vendored libclang are in the archive and not in the SBOM.
+# the global-artifacts job. It lists crates only: goindex's Go modules, the
+# vendored libclang and the vendored ONNX Runtime are in the archive and not in
+# the SBOM.
 cargo-cyclonedx = true
 # SLSA Build Level 3 provenance for every release asset, published on the
 # release as rvl.intoto.jsonl by .github/workflows/slsa-provenance.yml (see
@@ -39,19 +40,34 @@ cargo-cyclonedx = true
 # dist's `github-attestations`, which stores an attestation in GitHub's API
 # and publishes no file with the release.
 post-announce-jobs = ["./slsa-provenance"]
+# A smoke test of every archive before anything is published:
+# .github/workflows/smoke.yml unpacks each target's archive on that target's
+# own runner, runs `rvl --version` and scans a fixture repository with seed
+# specs (ci/smoke-archive.sh). A global-artifacts job, because that is the one
+# custom slot that runs after the per-target builds and that `host` waits for:
+# `host` runs only when it succeeded, so an archive that does not start or does
+# not scan is never uploaded.
+global-artifacts-jobs = ["./smoke"]
 # Publish jobs default to id-token+packages write and NOTHING else, which means
 # `contents: none` and a failing `actions/checkout` of this repo. The cask job
 # needs to read this repo (for ci/render-cask.sh) and nothing more; it reaches
 # the tap with a PAT, not GITHUB_TOKEN. The provenance job needs exactly what
 # slsa-github-generator documents: read the run, an OIDC token to sign with,
-# and write access to upload the provenance to the release.
-github-custom-job-permissions = { "publish-cask" = { contents = "read" }, "slsa-provenance" = { actions = "read", id-token = "write", contents = "write" } }
+# and write access to upload the provenance to the release. The smoke job reads
+# this repo for its script and fixture; the archives it tests are artifacts of
+# the same run, which need no permission.
+github-custom-job-permissions = { "publish-cask" = { contents = "read" }, "slsa-provenance" = { actions = "read", id-token = "write", contents = "write" }, "smoke" = { contents = "read" } }
 # No source.tar.gz on the release. The cask installs only the per-target
 # archives and nothing reads the tarball; ci/check-release-plan.sh fails the
 # build if the plan lists one again.
 source-tarball = false
-# Target platforms to build apps for (Rust target-triple syntax)
-targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-apple-darwin", "x86_64-unknown-linux-gnu"]
+# Target platforms to build apps for (Rust target-triple syntax).
+#
+# No x86_64-apple-darwin: ONNX Runtime publishes no Intel macOS build after
+# 1.23.2, so a release cannot vendor the pinned runtime the model lane loads
+# there (crates/rvl-model/onnxruntime.pin). Intel macOS got its last release in
+# 1.7.1. ci/check-release-plan.sh fails the build if the plan lists it again.
+targets = ["aarch64-apple-darwin", "aarch64-unknown-linux-gnu", "x86_64-unknown-linux-gnu"]
 # Which actions to run on pull requests
 pr-run-mode = "plan"
 # Extra steps spliced into each per-target build job before `dist build`.

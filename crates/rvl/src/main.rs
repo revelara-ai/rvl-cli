@@ -3,10 +3,13 @@ mod agent;
 mod autosync;
 mod base_ref;
 mod blend;
+mod budget;
 mod changed;
+mod child;
 mod compat;
 mod config_lane;
 mod context_files;
+mod decision;
 mod devscope;
 mod doctor;
 mod embedded_helpers;
@@ -38,7 +41,8 @@ use std::process::ExitCode;
 /// * `0` — the scan completed and nothing blocking remains after waivers
 ///   ("commit clean").
 /// * `1` — the scan could not complete: no verifiable spec cache, a retriever
-///   error under `--strict`, an IO failure. The SCANNER broke; the code was
+///   error (a helper past its time limit included) under `--strict`, an IO
+///   failure. The SCANNER broke; the code was
 ///   never judged. (`ExitCode::FAILURE`, and `rvl_data::Failure::runtime`.)
 /// * `2` — usage error: an unknown or invalid flag/argument. (clap's default,
 ///   and `rvl_data::Failure::usage`.)
@@ -138,10 +142,22 @@ enum Cmd {
         #[arg(long)]
         incremental: bool,
         /// Fail CLOSED when the incremental wall budget is exhausted or a
-        /// retriever errors (CI). Default is fail-open: degrade to the reused
+        /// retriever errors or times out (CI), with exit 1. Default is fail-open: degrade to the reused
         /// portion so a scan never blocks.
         #[arg(long)]
         strict: bool,
+        /// Wall-clock budget for the scan's helpers and agent calls together
+        /// (e.g. 90, 90s, 15m, 1h; 0 for none). A helper still running when
+        /// it runs out is killed with its process group and its language is
+        /// reported degraded; `--strict` makes that exit 1. Default 30m, or
+        /// `scanner.timeout` in `.revelara.yaml`. Not `--timeout`, which is
+        /// the submission-mode HTTP timeout.
+        #[arg(long, value_name = "DURATION", value_parser = budget::parse_limit)]
+        scan_budget: Option<budget::Limit>,
+        /// Timeout for any one helper run (same format; 0 for none). Default
+        /// 20m, or `scanner.helper_timeout` in `.revelara.yaml`.
+        #[arg(long, value_name = "DURATION", value_parser = budget::parse_limit)]
+        helper_timeout: Option<budget::Limit>,
         /// Also scan test code for API surfaces. By default the
         /// Python and TypeScript retrievers skip test paths (`tests/`,
         /// `e2e/`, `*.test.ts`, `conftest.py`, the Playwright/Jest/Vitest
@@ -414,6 +430,16 @@ enum Cmd {
         /// The check a scan hands off: silent, always exit 0.
         #[arg(long, hide = true)]
         background: bool,
+        /// With --background: also sync the decision model bundle, for a
+        /// repository that turned the lane on.
+        #[arg(long, hide = true, requires = "background")]
+        model: bool,
+    },
+    /// The decision model the scan's model lane runs
+    /// (`scanner.decision_model: on` in .revelara.yaml).
+    Model {
+        #[command(subcommand)]
+        cmd: ModelCmd,
     },
     /// Spec-cache maintenance.
     Cache {
@@ -778,6 +804,14 @@ enum IndexCmd {
     },
     /// Show how many files are indexed.
     Status,
+}
+
+#[derive(Subcommand)]
+enum ModelCmd {
+    /// Download the published model bundle, verify its signature and every
+    /// file's sha256, and cache it (needs an API key; RVL_OFFLINE=1 keeps the
+    /// cached bundle).
+    Sync,
 }
 
 #[derive(Subcommand)]
@@ -2275,6 +2309,7 @@ fn run_helper(
     name: &str,
     files: &[String],
     include_tests: bool,
+    limits: &budget::Limits,
 ) -> anyhow::Result<Result<String, (DegradeKind, String)>> {
     // Only the helpers that implement the skip are told to lift it; the rest
     // would reject the flag (see `Lang::helper_skips_tests`).
@@ -2304,6 +2339,19 @@ fn run_helper(
         .flatten();
     let mut merged = String::new();
     for batch in &batches {
+        // A spent budget starts nothing: the language degrades like any
+        // other that could not be read, and the scan goes on to the lanes
+        // that need no helper.
+        if let Some(cause) = limits.spent() {
+            return Ok(Err((
+                DegradeKind::Failed,
+                format!(
+                    "not run: {cause} was spent before {} could start, so this language is \
+                     degraded",
+                    helper.path.display()
+                ),
+            )));
+        }
         let argv = helper_argv(helper, root, name, batch, include_tests);
         let (program, args) = argv.split_first().expect("argv always has a program");
         let mut cmd = std::process::Command::new(program);
@@ -2316,8 +2364,23 @@ fn run_helper(
         if helper.kind == HelperKind::NodeScript {
             cmd.env("NODE_PATH", node_path_for(root));
         }
-        let output = match cmd.output() {
-            Ok(o) => o,
+        let deadline = limits.child_deadline();
+        let output = match child::run(&mut cmd, deadline.map(|(at, _)| at)) {
+            Ok(child::Ran::Exited(o)) => o,
+            // Killed with its whole process group at the deadline. Degraded,
+            // never fatal by itself: `retrieval_verdict` decides that, and
+            // `--strict` makes it exit 1 like every other degraded lane.
+            Ok(child::Ran::TimedOut) => {
+                let cause = deadline.map(|(_, c)| c).expect("only a deadline times out");
+                return Ok(Err((
+                    DegradeKind::Failed,
+                    format!(
+                        "timed out: {} was still running when {cause} ran out, so its process \
+                         group was killed and this language is degraded",
+                        helper.path.display()
+                    ),
+                )));
+            }
             // The INTERPRETER is missing, not the helper: `dotnet`, `java`,
             // `node` or `python3` is absent even though the helper file itself
             // resolved. That is the same "not set up yet" state a helper's own
@@ -2963,6 +3026,7 @@ fn resolve_packet_stream(
     path: &Path,
     strict: bool,
     include_tests: bool,
+    limits: &budget::Limits,
 ) -> anyhow::Result<RetrievedStream> {
     if let Some(p) = retrieved {
         let text = std::fs::read_to_string(p)
@@ -3130,7 +3194,7 @@ fn resolve_packet_stream(
             source: helper.source.clone(),
             drift: helper_drift(lang, &helper),
         });
-        match run_helper(lang, &helper, path, &name, &[], include_tests)? {
+        match run_helper(lang, &helper, path, &name, &[], include_tests, limits)? {
             Ok(out) => {
                 // Drop machine-generated files BEFORE counting. Filtering after
                 // the roll-call was built left "Java 33744 sites" printed above
@@ -3848,6 +3912,32 @@ fn stdout_color(mode: Option<&str>) -> bool {
     )
 }
 
+/// The decision-model lane, when `.revelara.yaml` turns it on: after the
+/// deterministic lanes, inside what is left of the scan budget.
+fn decision_lane(
+    store: &CacheStore,
+    keyset: &Keyset,
+    path: &Path,
+    findings: &[rvl_propagate::Finding],
+    sites: &[rvl_core::Site],
+    specs: &rvl_spec::SpecCache,
+    limits: &budget::Limits,
+) -> Option<decision::LaneOutput> {
+    let cfg = decision::enabled(path)?;
+    let budget = limits
+        .remaining()
+        .map_or(decision::MODEL_BUDGET, |r| r.min(decision::MODEL_BUDGET));
+    Some(decision::run(
+        &cfg,
+        store.root(),
+        keyset,
+        findings,
+        sites,
+        specs,
+        budget,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_scan(
     store: &CacheStore,
@@ -3863,6 +3953,7 @@ fn run_scan(
     strict: bool,
     include_tests: bool,
     blend: bool,
+    limits: budget::Limits,
 ) -> anyhow::Result<ExitCode> {
     let start = std::time::Instant::now();
     // The full path treats "no language detected" as a clean pass too,
@@ -3937,7 +4028,8 @@ fn run_scan(
             &structure.rows,
             lane.as_ref(),
             None,
-            // No language, so no call site the blend could be asked about.
+            // No call site for the decision model or the blend.
+            None,
             None,
             out,
             color,
@@ -3957,7 +4049,7 @@ fn run_scan(
             render::GatedOperation::Commit,
         );
     }
-    let stream = resolve_packet_stream(retrieved, path, strict, include_tests)?;
+    let stream = resolve_packet_stream(retrieved, path, strict, include_tests, &limits)?;
     let (findings, mut items, sites, specs, server, empty_api_corpus, judgments) =
         resolve_findings(
             store,
@@ -3979,6 +4071,7 @@ fn run_scan(
     // The G6 config lane: same repo, same specs, per-format retrievers.
     let lane = config_lane::run(path, &specs, &snapshot_name(path));
     structure.extend(server_to_findings(&server, &lane.liveness_probes));
+    let model = decision_lane(store, keyset, path, &findings, &sites, &specs, &limits);
     let blended = blend.then(|| {
         blend::run(
             path,
@@ -3987,6 +4080,7 @@ fn run_scan(
             &sites,
             &judgments,
             stdout_color(color),
+            &limits,
         )
     });
     render_scan_output(
@@ -4000,6 +4094,7 @@ fn run_scan(
         &structure_rows,
         Some(&lane),
         None,
+        model.as_ref(),
         blended.as_ref(),
         out,
         color,
@@ -4124,6 +4219,8 @@ fn render_scan_output(
     structure_rows: &[out_doc::OutSite],
     config: Option<&config_lane::LaneOutput>,
     hook_agent: Option<&agent::HookOutput>,
+    // The decision-model lane; None when the repo did not turn it on.
+    model: Option<&decision::LaneOutput>,
     // `scan --blend`; None when not requested.
     blended: Option<&blend::BlendOutput>,
     out: Option<&std::path::Path>,
@@ -4192,6 +4289,9 @@ fn render_scan_output(
     (coverage.by_design, coverage.by_design_classes) = by_design_coverage(findings);
     coverage.by_lang = lang_coverage(findings, sites);
     coverage.blend_incomplete = blended.and_then(|b| b.incomplete.clone());
+    coverage.decision_model = model
+        .map(|m| m.summary.coverage.clone())
+        .unwrap_or_default();
     coverage.agent_no_control = hook_agent
         .map(|a| a.gate_findings.as_slice())
         .into_iter()
@@ -4231,6 +4331,10 @@ fn render_scan_output(
     // built from `findings`, which agent verdicts never touch.
     if let Some(a) = hook_agent {
         ladder_findings.extend(a.gate_findings.iter().cloned());
+    }
+    // Decision-model violations: advisory rows, waivable as `model.<control>`.
+    if let Some(m) = model {
+        ladder_findings.extend(m.findings.iter().cloned());
     }
     // `--blend` follows the same rule: rows only in gate mode, agent-tagged.
     if let Some(b) = blended {
@@ -4280,6 +4384,7 @@ fn render_scan_output(
             blended.map(|b| &b.summary),
             blocked,
         )
+        .with_decision_model(model.map(|m| m.summary.clone()))
     });
 
     let elapsed = format!("scan complete in {:.2}s", start.elapsed().as_secs_f64());
@@ -4369,6 +4474,10 @@ struct HelperRetriever {
     /// path does: the merged `RepoConfig` no longer knows whose count it is.
     dependencies_uninstalled:
         std::sync::Arc<std::sync::Mutex<Vec<render::DependenciesUninstalled>>>,
+    /// The scan's limits, capped at the retrieval wall budget, so a helper
+    /// still running when that budget runs out is killed rather than left
+    /// behind by the abandoned worker thread.
+    limits: budget::Limits,
 }
 
 impl HelperRetriever {
@@ -4419,7 +4528,15 @@ impl HelperRetriever {
             // combination); an index half built each way would make the
             // reused portion and the re-parsed portion answer different
             // questions.
-            let stream = match run_helper(lang, &helper, &self.root, &self.name, &files, false)? {
+            let stream = match run_helper(
+                lang,
+                &helper,
+                &self.root,
+                &self.name,
+                &files,
+                false,
+                &self.limits,
+            )? {
                 Ok(s) => s,
                 Err((kind, reason)) => {
                     self.push_degradation(LangDegradation { lang, kind, reason });
@@ -4824,10 +4941,16 @@ where
 /// Run one warm incremental pass: hash-gate the candidate sources, reuse indexed
 /// packets, and budget-retrieve the changed files. Shared by `scan --incremental`
 /// and `report --incremental` so both assemble sites the same way.
+///
+/// `scope`, when given, is the gate's changed set (repo-relative): only those
+/// files, plus the C/C++ TUs that include a header in it, are hash-gated and
+/// retrieved. See [`scoped_candidates`].
 fn incremental_scan_pass(
     index_dir: &std::path::Path,
     path: &std::path::Path,
     strict: bool,
+    limits: &budget::Limits,
+    scope: Option<&std::collections::BTreeSet<String>>,
 ) -> anyhow::Result<IncrementalScan> {
     // PREFLIGHT THE ROOT BEFORE READING THE EMPTY SET AS BENIGN.
     // `walk_source_files` swallows every `read_dir` error by
@@ -4860,8 +4983,10 @@ fn incremental_scan_pass(
     }
 
     let index = open_packet_index(index_dir, rvl_index::DEFAULT_OPEN_TIMEOUT)?;
+    let candidates = pass_candidates(&index, path, candidates, scope)?;
     let name = snapshot_name(path);
     let root = path.to_path_buf();
+    let limits = *limits;
 
     // Shared with the retriever so degradations survive its move into the
     // budget thread.
@@ -4889,6 +5014,10 @@ fn incremental_scan_pass(
             dependencies_uninstalled: std::sync::Arc::clone(&dependencies),
             root: root.clone(),
             name: name.clone(),
+            limits: limits.within(
+                INCREMENTAL_WALL_BUDGET,
+                budget::Cause::IncrementalBudget(INCREMENTAL_WALL_BUDGET),
+            ),
         };
         let changed_owned = changed.to_vec();
         let changed_len = changed_owned.len();
@@ -4917,6 +5046,84 @@ fn incremental_scan_pass(
         strict,
     )?;
     Ok(scan)
+}
+
+/// The candidates a pass hash-gates: every walked source when unscoped, the
+/// change and its dependents when scoped (see [`scoped_candidates`]).
+fn pass_candidates(
+    index: &rvl_index::PacketIndex,
+    root: &Path,
+    walked: Vec<PathBuf>,
+    scope: Option<&std::collections::BTreeSet<String>>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    match scope {
+        Some(scope) => scoped_candidates(index, root, walked, scope),
+        None => Ok(walked),
+    }
+}
+
+/// The scope a warm pass retrieves under: the git changed set under
+/// `--changed-only`, and none otherwise. Scoping is a property of
+/// `--changed-only`; an unscoped pass still re-parses everything stale.
+fn retrieval_scope(
+    resolved: &anyhow::Result<changed::ChangedSet>,
+    changed_only: bool,
+) -> Option<std::collections::BTreeSet<String>> {
+    match resolved {
+        Ok(cs) if changed_only => Some(changed_set(&cs.files)),
+        _ => None,
+    }
+}
+
+/// The candidates a change-scoped pass hash-gates: the walked sources in
+/// `scope`, plus every TU the index knows to include a header in `scope`.
+///
+/// THE INDEX'S STALENESS IS NOT THE CHANGE. Without this, a `--changed-only`
+/// pass re-parsed every file whose hash differed from the index and filtered
+/// to the changed set only afterwards. In a long-lived checkout whose index
+/// was last warmed thousands of files ago, a 3-file commit asked the helpers
+/// for all of them, hit the retrieval cap, and the gate failed open having
+/// scanned nothing. Every site outside the changed set is dropped by the gate
+/// anyway, so retrieving it bought nothing; the files left stale are re-parsed
+/// by the next unscoped pass or background warm.
+fn scoped_candidates(
+    index: &rvl_index::PacketIndex,
+    root: &Path,
+    walked: Vec<PathBuf>,
+    scope: &std::collections::BTreeSet<String>,
+) -> anyhow::Result<Vec<PathBuf>> {
+    // Headers are not walked (no helper reads one), so the changed set names
+    // them directly; they only serve to pull in the TUs that include them.
+    let mut unknown_header = false;
+    let mut dependents = Vec::new();
+    for rel in scope {
+        let header = root.join(rel);
+        if is_c_header(&header) {
+            let tus = index.dependents(&header)?;
+            unknown_header |= tus.is_empty();
+            dependents.extend(tus);
+        }
+    }
+    let mut out: Vec<PathBuf> = walked
+        .into_iter()
+        // A header no indexed TU includes may still be included by a TU the
+        // index has not seen, so every C/C++ TU stays a candidate: fresh ones
+        // are reused, which is what a warm index makes cheap.
+        .filter(|p| {
+            scope.contains(&repo_relative(root, p))
+                || (unknown_header && lang_of_path(p) == Some(Lang::CCpp))
+        })
+        .collect();
+    // The index keys its entries by canonical path; dedupe on that spelling so
+    // a TU both changed and included is retrieved once.
+    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let mut listed: std::collections::HashSet<PathBuf> = out.iter().map(|p| canon(p)).collect();
+    for tu in dependents {
+        if listed.insert(canon(&tu)) {
+            out.push(tu);
+        }
+    }
+    Ok(out)
 }
 
 /// The distinct languages a set of files would be retrieved as. The
@@ -5197,6 +5404,9 @@ fn run_index_build(
         dependencies_uninstalled: std::sync::Arc::clone(&dependencies),
         root: root.clone(),
         name,
+        // Not under the commit path's wall budget, but a hung helper must
+        // still not outlive the warm: the default limits apply.
+        limits: budget::Limits::resolve(&root, None, None),
     };
     let scan = incremental_sites(&idx, &root, &candidates, |changed| {
         let (sites, repo_cfg) = retriever.retrieve_full(changed)?;
@@ -5341,6 +5551,7 @@ fn run_scan_incremental(
     hook: Option<&str>,
     base_chain: &base_ref::Chain,
     blend: bool,
+    limits: budget::Limits,
 ) -> anyhow::Result<ExitCode> {
     let start = std::time::Instant::now();
 
@@ -5389,7 +5600,12 @@ fn run_scan_incremental(
         }
     }
 
-    let scan = incremental_scan_pass(index_dir, path, strict)?;
+    // RETRIEVE ONLY THE CHANGE. Under --changed-only the gate keeps nothing
+    // outside the changed set, so the pass must not spend its retrieval cap
+    // re-parsing the rest of the repository's index drift (see
+    // `scoped_candidates`).
+    let scope = retrieval_scope(&resolved, changed_only);
+    let scan = incremental_scan_pass(index_dir, path, strict, &limits, scope.as_ref())?;
 
     // SAY WHY THE LANGUAGE LANE IS EMPTY. A gate that prints an
     // empty report looks as broken as one that errors, so the no-source case
@@ -5541,6 +5757,7 @@ fn run_scan_incremental(
             stdout_color(color),
         )
     });
+    let model = decision_lane(store, keyset, path, &findings, &sites, &specs, &limits);
     // `--blend`: the same residue, whole repo, or the
     // changed set under --changed-only so the agent never sees files the
     // report is not about.
@@ -5552,6 +5769,7 @@ fn run_scan_incremental(
             &sites,
             &judgments,
             stdout_color(color),
+            &limits,
         )
     });
     render_scan_output(
@@ -5565,6 +5783,7 @@ fn run_scan_incremental(
         &structure_rows,
         Some(&lane),
         hook_agent.as_ref(),
+        model.as_ref(),
         blended.as_ref(),
         out,
         color,
@@ -5631,7 +5850,13 @@ fn run_explain(
     // `explain` is lenient on purpose: it exists to resolve one finding id, so
     // a degraded language must not stop it printing the finding the user asked
     // about. Strictness belongs to `scan`, which is what gates.
-    let stream = resolve_packet_stream(retrieved, path, false, false)?;
+    let stream = resolve_packet_stream(
+        retrieved,
+        path,
+        false,
+        false,
+        &budget::Limits::resolve(path, None, None),
+    )?;
     let (_findings, mut items, _sites, specs, server, _empty_api_corpus, _judgments) =
         resolve_findings(
             store,
@@ -5700,7 +5925,13 @@ fn run_suppress(
             }
             None => {
                 let scan_path = path.unwrap_or(&cwd);
-                let stream = resolve_packet_stream(retrieved, scan_path, false, false)?;
+                let stream = resolve_packet_stream(
+                    retrieved,
+                    scan_path,
+                    false,
+                    false,
+                    &budget::Limits::resolve(scan_path, None, None),
+                )?;
                 let (_findings, mut items, _sites, specs, server, _empty_api_corpus, _judgments) =
                     resolve_findings(
                         store,
@@ -5789,7 +6020,13 @@ fn run_report(
     // Same resolve->scan pipeline scan uses, via the shared building blocks.
     let (findings, sites) = if incremental && retrieved.is_none() {
         // report is read-only and never blocks a workflow: fail-open (strict=false).
-        let scan = incremental_scan_pass(index_dir, path, false)?;
+        let scan = incremental_scan_pass(
+            index_dir,
+            path,
+            false,
+            &budget::Limits::resolve(path, None, None),
+            None,
+        )?;
         eprintln!(
             "incremental: reused {} files from index, retrieved {} changed",
             scan.reused_files, scan.retrieved_files
@@ -5815,7 +6052,13 @@ fn run_report(
             )?;
         (findings, sites)
     } else {
-        let stream = resolve_packet_stream(retrieved, path, false, false)?;
+        let stream = resolve_packet_stream(
+            retrieved,
+            path,
+            false,
+            false,
+            &budget::Limits::resolve(path, None, None),
+        )?;
         let (findings, _items, sites, _specs, _server, _empty_api_corpus, _judgments) =
             resolve_findings(
                 store,
@@ -7449,6 +7692,8 @@ fn run() -> anyhow::Result<ExitCode> {
             color,
             incremental,
             strict,
+            scan_budget,
+            helper_timeout,
             include_tests,
             changed_only,
             base,
@@ -7463,6 +7708,13 @@ fn run() -> anyhow::Result<ExitCode> {
         } => {
             autosync::set_pin(autosync::resolve_pin(spec_version));
             let path = path.unwrap_or_else(|| PathBuf::from("."));
+            // The clock starts here, before any lane runs. A replayed stream
+            // runs no helper, so it has nothing to bound.
+            let limits = if retrieved.is_some() {
+                budget::Limits::none()
+            } else {
+                budget::Limits::resolve(&path, scan_budget, helper_timeout)
+            };
             let tiers = tier_filter(oss_only);
             // The base-ref chain, resolved once and used twice:
             // to pick the changed-set question below, and HERE to decide what
@@ -7552,6 +7804,7 @@ fn run() -> anyhow::Result<ExitCode> {
                     hook.as_deref(),
                     &base_chain,
                     blend,
+                    limits,
                 )
             } else {
                 // Hook adjudication is delta-scoped by definition; without
@@ -7577,11 +7830,13 @@ fn run() -> anyhow::Result<ExitCode> {
                     strict,
                     include_tests,
                     blend,
+                    limits,
                 )
             };
             // After the scan, never before: the check it starts can install
             // a new cache, and that must apply to the NEXT run only.
-            autosync::after_scan(&cfg, specs_file.is_none());
+            let model_lane = rvl_model::ModelConfig::load(&path).is_ok_and(|c| c.decision_model);
+            autosync::after_scan(&cfg, specs_file.is_none(), model_lane);
             result
         }
         Cmd::Report {
@@ -7648,8 +7903,32 @@ fn run() -> anyhow::Result<ExitCode> {
             specs_file.as_deref(),
             judgments.as_deref(),
         ),
-        Cmd::Sync { background: true } => Ok(autosync::background(&cfg, &store, &keyset)),
-        Cmd::Sync { background: false } => {
+        Cmd::Sync {
+            background: true,
+            model,
+        } => Ok(autosync::background(&cfg, &store, &keyset, model)),
+        Cmd::Model {
+            cmd: ModelCmd::Sync,
+        } => {
+            if cfg.org_key.is_empty() && !cfg.offline {
+                eprintln!(
+                    "the decision model needs an API key: set RVL_API_KEY (or `api_key` in \
+                     ~/.revelara/config.yaml)"
+                );
+                return Ok(ExitCode::FAILURE);
+            }
+            let outcome = autosync::sync_model(&cfg, &keyset)?;
+            if outcome.is_current() || outcome == rvl_cache::model::ModelSyncOutcome::Offline {
+                println!("{}", outcome.message());
+                Ok(ExitCode::SUCCESS)
+            } else {
+                eprintln!("{}", outcome.message());
+                Ok(ExitCode::FAILURE)
+            }
+        }
+        Cmd::Sync {
+            background: false, ..
+        } => {
             // Tiered sync. The OSS vocabulary tier syncs with
             // NO credentials — the public binary works out of the box; the
             // commercial tier still requires the org key. No-key is no longer
@@ -8422,7 +8701,14 @@ mod tests {
             r#"{"kind":"repo_config","snapshot_id":"x","constructions":[],"retrieval":[{"lang":"go","calls_resolved":900,"candidates":40,"unretrieved":{"io.ReadAll":3}}]}"#,
         )
         .unwrap();
-        let stream = resolve_packet_stream(Some(p.as_path()), dir.path(), false, false).unwrap();
+        let stream = resolve_packet_stream(
+            Some(p.as_path()),
+            dir.path(),
+            false,
+            false,
+            &budget::Limits::none(),
+        )
+        .unwrap();
         assert_eq!(stream.retrieval.len(), 1);
         assert_eq!(stream.retrieval[0].candidates, 40);
         assert_eq!(stream.retrieval[0].unretrieved.get("io.ReadAll"), Some(&3));
@@ -8606,9 +8892,11 @@ mod tests {
         std::env::set_var("RVL_GOINDEX", &go);
         std::env::set_var("RVL_RUSTINDEX", &rs);
         std::env::set_var("RVL_CSINDEX", &cs);
-        let default = resolve_packet_stream(None, tmp.path(), false, false);
+        let default =
+            resolve_packet_stream(None, tmp.path(), false, false, &budget::Limits::none());
         let default_ran = (go_ran.exists(), rs_ran.exists(), cs_ran.exists());
-        let with_tests = resolve_packet_stream(None, tmp.path(), false, true);
+        let with_tests =
+            resolve_packet_stream(None, tmp.path(), false, true, &budget::Limits::none());
         let with_tests_ran = (go_ran.exists(), rs_ran.exists(), cs_ran.exists());
         for v in ["RVL_GOINDEX", "RVL_RUSTINDEX", "RVL_CSINDEX"] {
             std::env::remove_var(v);
@@ -10061,6 +10349,102 @@ mod tests {
         );
     }
 
+    /// A change-scoped pass hash-gates only the change: the walked sources in
+    /// the changed set, and for a changed header the TUs that include it, or
+    /// every TU when the index knows no includer yet.
+    #[test]
+    fn a_scoped_pass_gates_only_the_changed_files_and_a_headers_tus() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let idx = rvl_index::PacketIndex::open(&root.join("packets.redb")).unwrap();
+        let (a, b, go) = (root.join("a.c"), root.join("b.c"), root.join("m.go"));
+        let (known, unknown) = (root.join("api.h"), root.join("new.h"));
+        for f in [&a, &b, &go, &known, &unknown] {
+            std::fs::write(f, "x\n").unwrap();
+        }
+        idx.put_with_deps(
+            &a,
+            &rvl_index::hash_file(&a).unwrap(),
+            &[],
+            std::slice::from_ref(&known),
+        )
+        .unwrap();
+        let walked = walk_source_files(&root);
+        let scope =
+            |files: &[&str]| changed_set(&files.iter().map(|f| f.to_string()).collect::<Vec<_>>());
+
+        let got = scoped_candidates(&idx, &root, walked.clone(), &scope(&["m.go"])).unwrap();
+        assert_eq!(
+            got,
+            vec![go.clone()],
+            "the stale C files are not the change"
+        );
+        let got = scoped_candidates(&idx, &root, walked.clone(), &scope(&["api.h"])).unwrap();
+        assert_eq!(
+            got,
+            vec![a.clone()],
+            "a known header brings in its TUs only"
+        );
+        let got = scoped_candidates(&idx, &root, walked, &scope(&["new.h"])).unwrap();
+        assert_eq!(
+            got,
+            vec![a, b],
+            "an unknown header keeps every TU a candidate"
+        );
+    }
+
+    /// An unscoped warm pass asks the retriever for every stale file; only
+    /// `--changed-only` narrows the request to the change. Pinned on the
+    /// request itself, so no wall clock decides whether it holds.
+    #[test]
+    fn an_unscoped_pass_asks_for_every_stale_file_and_a_scoped_one_for_the_change() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        for i in 0..5 {
+            let pkg = root.join(format!("pkg{i}"));
+            std::fs::create_dir_all(&pkg).unwrap();
+            std::fs::write(pkg.join("f.go"), format!("package pkg{i}\n")).unwrap();
+        }
+        let root = root.canonicalize().unwrap();
+        let walked = walk_source_files(&root);
+        let resolved: anyhow::Result<changed::ChangedSet> = Ok(changed::ChangedSet {
+            files: vec!["pkg0/f.go".to_string()],
+            source: "test".to_string(),
+            dirty: Vec::new(),
+        });
+        // A fresh index per pass, so every walked file is stale in each.
+        let requested = |changed_only: bool| {
+            let idx =
+                rvl_index::PacketIndex::open(&dir.path().join(format!("{changed_only}.redb")))
+                    .unwrap();
+            let scope = retrieval_scope(&resolved, changed_only);
+            let candidates = pass_candidates(&idx, &root, walked.clone(), scope.as_ref()).unwrap();
+            let asked = std::cell::RefCell::new(Vec::new());
+            incremental_sites(&idx, &root, &candidates, |changed| {
+                asked
+                    .borrow_mut()
+                    .extend(changed.iter().map(|c| repo_relative(&root, c)));
+                Ok(RetrieveResult::default())
+            })
+            .unwrap();
+            let mut asked = asked.into_inner();
+            asked.sort();
+            asked
+        };
+
+        let all: Vec<String> = (0..5).map(|i| format!("pkg{i}/f.go")).collect();
+        assert_eq!(
+            requested(false),
+            all,
+            "an unscoped pass asks for the stale baseline"
+        );
+        assert_eq!(
+            requested(true),
+            vec!["pkg0/f.go".to_string()],
+            "--changed-only asks for the change"
+        );
+    }
+
     /// One language's record becomes one line, named for the lane, and a
     /// fully installed tree becomes none. Batches restating the
     /// same workspaces are counted once.
@@ -10204,7 +10588,7 @@ mod tests {
             detect_languages(dir.path()).is_empty(),
             "the fixture must genuinely have no source"
         );
-        let stream = resolve_packet_stream(None, dir.path(), false, false)
+        let stream = resolve_packet_stream(None, dir.path(), false, false, &budget::Limits::none())
             .expect("no language is not an error: nothing was needed");
         assert!(stream.text.is_empty());
         assert!(
@@ -10228,8 +10612,14 @@ mod tests {
             "the fixture must genuinely have no candidate source"
         );
 
-        let scan = incremental_scan_pass(&dir.path().join("index"), &repo, false)
-            .expect("no supported source is not an error: nothing was needed");
+        let scan = incremental_scan_pass(
+            &dir.path().join("index"),
+            &repo,
+            false,
+            &budget::Limits::none(),
+            None,
+        )
+        .expect("no supported source is not an error: nothing was needed");
         assert!(scan.sites.is_empty());
         assert!(
             scan.no_supported_sources,

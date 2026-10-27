@@ -1,0 +1,66 @@
+{
+  "added_tokens": [
+    {
+      "content": "[PAD]",
+      "id": 0,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    },
+    {
+      "content": "[UNK]",
+      "id": 1,
+      "lstrip": false,
+      "normalized": false,
+      "rstrip": false,
+      "single_word": false,
+      "special": true
+    }
+  ],
+  "decoder": null,
+  "model": {
+    "type": "WordLevel",
+    "unk_token": "[UNK]",
+    "vocab": {
+      "[PAD]": 0,
+      "[UNK]": 1,
+      "a": 22,
+      "block": 10,
+      "budget": 8,
+      "call": 20,
+      "cancel": 5,
+      "client": 19,
+      "context": 4,
+      "deadline": 3,
+      "fixture": 18,
+      "forever": 9,
+      "get": 26,
+      "hang": 15,
+      "http": 25,
+      "infinite": 14,
+      "limit": 6,
+      "loop": 12,
+      "mock": 17,
+      "no": 24,
+      "retry": 7,
+      "sleep": 13,
+      "test": 16,
+      "the": 21,
+      "timeout": 2,
+      "wait": 11,
+      "with": 23
+    }
+  },
+  "normalizer": {
+    "type": "Lowercase"
+  },
+  "padding": null,
+  "post_processor": null,
+  "pre_tokenizer": {
+    "type": "Whitespace"
+  },
+  "truncation": null,
+  "version": "1.0"
+}

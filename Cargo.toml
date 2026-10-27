@@ -19,6 +19,7 @@ members = [
     "crates/cindex",
     "crates/rustindex",
     "crates/rvl-testgate",
+    "crates/rvl-model",
 ]
 
 # The rustindex fixture is its own cargo workspace (stub crates named like the
@@ -27,7 +28,7 @@ members = [
 exclude = ["crates/rustindex/testdata/fixture"]
 
 [workspace.package]
-version = "1.7.1"
+version = "1.8.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/revelara-ai/rvl-cli"
@@ -38,7 +39,7 @@ serde = { version = "1", features = ["derive"] }
 # float_roundtrip: correctly-rounded float parsing, matching Go's
 # strconv.ParseFloat. Without it serde_json's fast path can land 1 ULP off and
 # silently rewrite numbers on any JSON round trip.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 serde_yaml = "0.9"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
