@@ -19,25 +19,24 @@
 //! * any other control abstains, and the coverage line names it.
 //!
 //! Each decision's reason is the frame cell the model's cell head ranks top,
-//! masked to the frame's cells, with that cell's definition: "RC-022
-//! violates, M2: <definition>". A top cell of another kind than the verdict
-//! (an S cell under `violates`) is not shown: the reason is unknown. A model
-//! without a cell head says the reason is not in this model.
+//! masked to the frame's cells, with that cell's definition: "RC-022 violates,
+//! M2: <definition>". Under the other verdicts, a top cell of another kind is
+//! not shown: the reason is unknown. A model without a cell head says the
+//! reason is not in this model.
 //!
 //! Model findings are advisory: their severity is not graded.
 
 use serde::Serialize;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+use indicatif::ProgressBar;
 
 use rvl_cache::model::{ModelManifest, ModelStore, MODEL_DIR};
 use rvl_model::render::{self, Layout, Question};
 use rvl_spec::frames::{Frame, CALL_SITE};
 
 use crate::render as ladder;
-
-/// The longest the model may run in one scan, inside the scan budget.
-pub const MODEL_BUDGET: Duration = Duration::from_secs(60);
 
 /// The lane's part of the `--out` document.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -76,6 +75,10 @@ pub struct Decision {
     pub reason: String,
     pub model_id: String,
     pub weights_digest: String,
+    /// The model said `violates` and this abstain replaced it, because its
+    /// top cell is not a manifestation cell of the frame.
+    #[serde(skip)]
+    pub off_cell: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -113,15 +116,19 @@ pub fn enabled(repo_root: &Path) -> Option<rvl_model::ModelConfig> {
 }
 
 /// Run the lane over the deterministic lanes' verdicts.
+#[allow(clippy::too_many_arguments)]
 pub fn run(
     cfg: &rvl_model::ModelConfig,
+    repo_root: &Path,
     cache_root: &Path,
     keyset: &rvl_cache::Keyset,
     findings: &[rvl_propagate::Finding],
     sites: &[rvl_core::Site],
     specs: &rvl_spec::SpecCache,
     budget: Duration,
+    progress: &ProgressBar,
 ) -> LaneOutput {
+    crate::progress::step(progress, "Loading the decision model");
     let loaded = ModelStore::open(&cache_root.join(MODEL_DIR)).and_then(|s| s.load(keyset));
     let cached = match loaded {
         Ok(c) => c,
@@ -149,18 +156,19 @@ pub fn run(
         out_of_distribution,
         ..Summary::default()
     };
-    let mut budget_line = None;
+    let mut budget_lines = Vec::new();
     if !asks.is_empty() {
-        match infer(cfg, &cached.dir, m, &asks, budget) {
-            Ok((digest, decisions, line)) => {
+        let imports = imports_of(repo_root, &asks);
+        match infer(cfg, &cached.dir, m, &asks, &imports, budget, progress) {
+            Ok((digest, decisions, lines)) => {
                 summary.weights_digest = digest;
                 summary.sites = decisions;
-                budget_line = line;
+                budget_lines = lines;
             }
             Err(e) => summary.not_run = Some(format!("{e:#}")),
         }
     }
-    summary.coverage = coverage_lines(&summary, budget_line, specs.frames_rejected());
+    summary.coverage = coverage_lines(&summary, budget_lines, specs.frames_rejected());
     LaneOutput {
         findings: summary.sites.iter().filter_map(finding_of).collect(),
         summary,
@@ -172,7 +180,7 @@ fn not_run(why: String) -> LaneOutput {
         not_run: Some(why),
         ..Summary::default()
     };
-    summary.coverage = coverage_lines(&summary, None, 0);
+    summary.coverage = coverage_lines(&summary, Vec::new(), 0);
     LaneOutput {
         findings: Vec::new(),
         summary,
@@ -238,14 +246,18 @@ fn select<'a>(
     }
 }
 
-/// Load the runtime and the bundle, and ask every question.
+/// Load the runtime and the bundle, and ask every question, the status line
+/// counting them. Returns the weights digest, the decisions and, when the
+/// budget cut inference short, the coverage lines that say so.
 fn infer(
     cfg: &rvl_model::ModelConfig,
     dir: &Path,
     m: &ModelManifest,
     asks: &[Ask],
+    imports: &Imports,
     budget: Duration,
-) -> anyhow::Result<(String, Vec<Decision>, Option<String>)> {
+    progress: &ProgressBar,
+) -> anyhow::Result<(String, Vec<Decision>, Vec<String>)> {
     let layout = match m.layout.as_str() {
         "compact" => Layout::Compact,
         "full" => Layout::Full,
@@ -264,34 +276,131 @@ fn infer(
         &m.model_file().name,
     )?;
     let digest = bundle.weights_digest.clone();
-    let mut classifier = rvl_model::Classifier::new(
-        runtime,
-        bundle,
-        rvl_model::Options {
-            threads: cfg.threads,
-            ..Default::default()
-        },
-    )?;
-    let texts: Vec<String> = asks.iter().map(|a| input_of(a, layout)).collect();
+    let opts = rvl_model::Options {
+        threads: cfg.threads,
+        ..Default::default()
+    };
+    let mut classifier = rvl_model::Classifier::new(runtime, bundle, opts)?;
+    let texts: Vec<String> = asks.iter().map(|a| input_of(a, imports, layout)).collect();
     let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-    let c = classifier.classify(&refs, budget)?;
+    progress.set_message("Running the decision model");
+    progress.set_position(0);
+    progress.set_length(refs.len() as u64);
+    // `classify`'s budget, measured from this call, with the count moved on
+    // between batches.
+    let start = Instant::now();
+    let mut c = classifier.classify_until(
+        &refs,
+        batch_hook(progress, opts.batch_size, || start.elapsed() >= budget),
+    )?;
+    c.coverage.budget_ms = Some(budget.as_millis());
     let cells = classifier.cells();
-    let decisions = asks
+    let decisions: Vec<Decision> = asks
         .iter()
         .zip(&c.records)
         .map(|(a, r)| decide(a, r, cells))
         .collect();
-    Ok((digest, decisions, c.coverage.line()))
+    if let Some(path) = std::env::var_os(INPUTS_ENV) {
+        if let Err(e) = write_inputs(Path::new(&path), &texts, &decisions) {
+            eprintln!("warning: {INPUTS_ENV}: {}: {e}", Path::new(&path).display());
+        }
+    }
+    let mut lines: Vec<String> = c.coverage.line().into_iter().collect();
+    lines.extend(cut_line(&asks[c.coverage.inferred..]));
+    Ok((digest, decisions, lines))
+}
+
+/// The file stays on this machine.
+pub const INPUTS_ENV: &str = "RVL_DECISION_MODEL_INPUTS";
+
+#[derive(Serialize)]
+struct InputRow<'a> {
+    #[serde(flatten)]
+    decision: &'a Decision,
+    off_cell: bool,
+    text: &'a str,
+}
+
+/// Write the [`INPUTS_ENV`] file.
+fn write_inputs(path: &Path, texts: &[String], decisions: &[Decision]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for (text, d) in texts.iter().zip(decisions) {
+        let row = InputRow {
+            decision: d,
+            off_cell: d.off_cell,
+            text,
+        };
+        serde_json::to_writer(&mut out, &row)?;
+        out.write_all(b"\n")?;
+    }
+    out.flush()
+}
+
+/// What a budget cut dropped: the questions are asked site by site in scan
+/// order, each site's frames in turn, so the cut is the tail of that order.
+/// `None` when nothing was cut.
+fn cut_line(cut: &[Ask]) -> Option<String> {
+    let first = cut.first()?;
+    let files: std::collections::BTreeSet<&str> =
+        cut.iter().map(|a| a.site.file_path.as_str()).collect();
+    Some(format!(
+        "decision model: questions are asked site by site in scan order, so the budget cut \
+         the last {} question(s), in {} file(s) from {} on; \
+         `scanner.decision_model_budget` raises the budget (a hook and --changed-only hold \
+         it to {}s)",
+        cut.len(),
+        files.len(),
+        first.site.file_path,
+        rvl_model::DEFAULT_BUDGET.as_secs()
+    ))
+}
+
+/// The hook `classify_until` asks before each batch of `batch` questions:
+/// when the budget is not spent, the count moves on by the batch about to be
+/// asked. A spent budget leaves the count where it is: the rest abstain.
+fn batch_hook<'a>(
+    progress: &'a ProgressBar,
+    batch: usize,
+    mut expired: impl FnMut() -> bool + 'a,
+) -> impl FnMut() -> bool + 'a {
+    move || {
+        if expired() {
+            return true;
+        }
+        let next = progress.position() + batch as u64;
+        progress.set_position(progress.length().map_or(next, |len| next.min(len)));
+        false
+    }
+}
+
+/// The import block of each file asked about, by its path in the site.
+type Imports = std::collections::HashMap<String, String>;
+
+/// Each file is read once, however many questions its sites are asked. A
+/// file that cannot be read has no import block.
+fn imports_of(repo_root: &Path, asks: &[Ask]) -> Imports {
+    let mut out = Imports::new();
+    for a in asks {
+        let file = &a.site.file_path;
+        if !out.contains_key(file) {
+            let source = std::fs::read_to_string(repo_root.join(file)).unwrap_or_default();
+            out.insert(file.clone(), render::imports_block(file, &source));
+        }
+    }
+    out
 }
 
 /// The model's input for one question.
-fn input_of(a: &Ask, layout: Layout) -> String {
-    render::render_input(&site_of(a), &question_of(a.frame), layout)
+fn input_of(a: &Ask, imports: &Imports, layout: Layout) -> String {
+    render::render_input(&site_of(a, imports), &question_of(a.frame), layout)
 }
 
-/// The model's input site, from what rvl retrieved.
-fn site_of(a: &Ask) -> render::Site {
+/// The model's input site, from what rvl retrieved: the file's import
+/// block, and the definition called at the site ([`callee_at`]).
+fn site_of(a: &Ask, imports: &Imports) -> render::Site {
     let s = a.site;
+    let callee = callee_at(s);
     render::Site {
         class: a.class.clone(),
         scope: s.scope().as_str().to_string(),
@@ -299,9 +408,23 @@ fn site_of(a: &Ask) -> render::Site {
         file: s.file_path.clone(),
         site: format!("{}:{}", s.file_path, s.line_number),
         snippet: s.snippet.clone(),
+        imports: imports.get(&s.file_path).cloned().unwrap_or_default(),
+        callee_name: callee.map(|c| c.symbol.clone()).unwrap_or_default(),
+        callee_definition: callee.map(|c| c.source.clone()).unwrap_or_default(),
         packet: render::SitePacket::from(s),
         ..render::Site::default()
     }
+}
+
+/// The function called at the site: the retriever's callee whose name is
+/// the site's method, or none. The retrievers' callees are every in-repo
+/// function the enclosing function calls, so the first of them is often
+/// another call. A Python callee is qualified (`Client.publish`), so only its
+/// last segment is compared.
+fn callee_at(s: &rvl_core::Site) -> Option<&rvl_core::Snippet> {
+    s.callees
+        .iter()
+        .find(|c| !s.method.is_empty() && c.symbol.rsplit(['.', ':']).next() == Some(&s.method))
 }
 
 /// A frame from a cache written before control names were published renders
@@ -332,10 +455,11 @@ fn kind_of(verdict: &str) -> Option<&'static str> {
 /// One record as a decision with its reason.
 fn decide(a: &Ask, r: &rvl_model::Record, cells: Option<&[String]>) -> Decision {
     let control = &a.frame.control;
-    let verdict = match &r.verdict {
+    let mut verdict = match &r.verdict {
         rvl_model::Verdict::Label(l) => l.clone(),
         rvl_model::Verdict::Abstain(_) => "abstain".to_string(),
     };
+    let mut off_cell = false;
     let (cell, reason) = match (kind_of(&verdict), cells) {
         (None, _) if r.confidence.is_none() => (
             None,
@@ -355,6 +479,16 @@ fn decide(a: &Ask, r: &rvl_model::Record, cells: Option<&[String]>) -> Decision 
                     Some(c.id.clone()),
                     format!("{control} {verdict}, {}: {}", c.id, c.definition),
                 ),
+                _ if verdict == "violates" => {
+                    off_cell = true;
+                    let top = top.map_or("no cell of the frame ranked".to_string(), |c| {
+                        format!("its top cell {} is not a manifestation cell", c.id)
+                    });
+                    (
+                        None,
+                        format!("{control} abstains: the model says violates, but {top}"),
+                    )
+                }
                 Some(c) => (
                     None,
                     format!(
@@ -370,17 +504,22 @@ fn decide(a: &Ask, r: &rvl_model::Record, cells: Option<&[String]>) -> Decision 
             }
         }
     };
+    if off_cell {
+        verdict = "abstain".to_string();
+    }
     Decision {
         site_id: format!("{}:{}", a.site.file_path, a.site.line_number),
         class: a.class.clone(),
         control: control.clone(),
         frame_version: a.frame.version.clone(),
         verdict,
-        confidence: r.confidence,
+        // An abstain has no confidence.
+        confidence: r.confidence.filter(|_| !off_cell),
         cell,
         reason,
         model_id: r.model_id.clone(),
         weights_digest: r.weights_digest.clone(),
+        off_cell,
     }
 }
 
@@ -416,7 +555,7 @@ fn finding_of(d: &Decision) -> Option<ladder::Finding> {
     })
 }
 
-fn coverage_lines(s: &Summary, budget_line: Option<String>, frames_rejected: usize) -> Vec<String> {
+fn coverage_lines(s: &Summary, budget_lines: Vec<String>, frames_rejected: usize) -> Vec<String> {
     let mut out = Vec::new();
     if let Some(why) = &s.not_run {
         out.push(format!("decision model: not run \u{2014} {why}"));
@@ -445,15 +584,28 @@ fn coverage_lines(s: &Summary, budget_line: Option<String>, frames_rejected: usi
             parts.join(" \u{00b7} ")
         ));
     }
-    if let Some(line) = budget_line {
-        out.push(line);
-    }
+    out.extend(budget_lines);
     let named = |rows: &[Unserved]| {
         rows.iter()
             .map(|u| format!("{} ({})", u.control, u.sites))
             .collect::<Vec<_>>()
             .join(" \u{00b7} ")
     };
+    let mut off_cell: std::collections::BTreeMap<&str, usize> = Default::default();
+    for d in s.sites.iter().filter(|d| d.off_cell) {
+        *off_cell.entry(d.control.as_str()).or_default() += 1;
+    }
+    if !off_cell.is_empty() {
+        let rows: Vec<String> = off_cell
+            .iter()
+            .map(|(control, n)| format!("{control} ({n})"))
+            .collect();
+        out.push(format!(
+            "decision model abstains where it says violates but its top cell is not a \
+             manifestation cell: {}",
+            rows.join(" \u{00b7} ")
+        ));
+    }
     if !s.out_of_distribution.is_empty() {
         out.push(format!(
             "decision model abstains out of distribution, on class families it does not \
@@ -529,13 +681,110 @@ mod tests {
         assert_eq!(d.cell.as_deref(), Some("M2"));
         assert_eq!(d.reason, "RC-022 violates, M2: def M2");
 
-        let r = record("violates", vec![1.0, 0.0, 5.0, 0.0]);
+        let r = record("satisfies", vec![9.0, 0.0, 5.0, 0.0]);
         let d = decide(&ask(&site, &f), &r, Some(&ids));
-        assert_eq!(d.cell, None, "an S cell is not a reason to violate");
+        assert_eq!(d.cell, None, "an M cell is not a reason to satisfy");
         assert!(d.reason.contains("reason unknown"), "{}", d.reason);
 
         let d = decide(&ask(&site, &f), &record("violates", vec![]), None);
         assert_eq!(d.reason, "RC-022 violates, reason: not in this model");
+    }
+
+    #[test]
+    fn the_inputs_file_has_each_text_beside_its_decision() {
+        let site = rvl_core::Site {
+            file_path: "a.go".into(),
+            line_number: 7,
+            ..Default::default()
+        };
+        let f = frame(&[("M1", "manifestation"), ("S1", "satisfying")]);
+        let ids: Vec<String> = ["M1", "S1"].map(String::from).to_vec();
+        let off = decide(
+            &ask(&site, &f),
+            &record("violates", vec![0.0, 3.0]),
+            Some(&ids),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inputs.jsonl");
+        write_inputs(&path, &["Class: a.B.C".into()], &[off]).unwrap();
+        let row: serde_json::Value =
+            serde_json::from_str(std::fs::read_to_string(&path).unwrap().trim()).unwrap();
+        assert_eq!(row["site_id"], "a.go:7");
+        assert_eq!(row["verdict"], "abstain");
+        assert_eq!(row["off_cell"], true);
+        assert_eq!(row["text"], "Class: a.B.C");
+    }
+
+    #[test]
+    fn a_budget_cut_names_what_it_dropped() {
+        let site = |file: &str| rvl_core::Site {
+            file_path: file.into(),
+            ..rvl_core::Site::default()
+        };
+        let (a, b, c) = (site("a.go"), site("b.go"), site("c.go"));
+        let f = frame(&[]);
+        let asks = [ask(&a, &f), ask(&b, &f), ask(&b, &f), ask(&c, &f)];
+        assert_eq!(cut_line(&asks[4..]), None, "nothing cut");
+        assert_eq!(
+            cut_line(&asks[1..]).unwrap(),
+            "decision model: questions are asked site by site in scan order, so the budget \
+             cut the last 3 question(s), in 2 file(s) from b.go on; \
+             `scanner.decision_model_budget` raises the budget (a hook and --changed-only \
+             hold it to 60s)"
+        );
+    }
+
+    #[test]
+    fn a_violation_whose_top_cell_is_not_a_manifestation_cell_abstains() {
+        let site = rvl_core::Site::default();
+        let ids: Vec<String> = ["M1", "S1", "C3"].map(String::from).to_vec();
+        let f = frame(&[
+            ("M1", "manifestation"),
+            ("S1", "satisfying"),
+            ("C3", "context"),
+        ]);
+        let off = decide(
+            &ask(&site, &f),
+            &record("violates", vec![1.0, 0.0, 5.0]),
+            Some(&ids),
+        );
+        assert_eq!(off.verdict, "abstain");
+        assert_eq!((off.cell.as_ref(), off.confidence), (None, None));
+        assert_eq!(
+            off.reason,
+            "RC-022 abstains: the model says violates, but its top cell C3 is not a \
+             manifestation cell"
+        );
+        assert!(finding_of(&off).is_none(), "an abstain is not a finding");
+        let none = decide(
+            &ask(&site, &frame(&[])),
+            &record("violates", vec![]),
+            Some(&[]),
+        );
+        assert_eq!(none.verdict, "abstain", "{}", none.reason);
+
+        let on = decide(
+            &ask(&site, &f),
+            &record("violates", vec![5.0, 0.0, 1.0]),
+            Some(&ids),
+        );
+        assert_eq!(on.verdict, "violates");
+        let s = Summary {
+            model_id: "m".into(),
+            sites: vec![off, none, on],
+            ..Summary::default()
+        };
+        let lines = coverage_lines(&s, Vec::new(), 0);
+        assert!(
+            lines[0].contains("3 site question(s) asked")
+                && lines[0].contains("1 violates")
+                && lines[0].contains("2 abstain"),
+            "{lines:?}"
+        );
+        assert!(
+            lines[1].contains("top cell is not a manifestation cell: RC-022 (2)"),
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -577,12 +826,160 @@ mod tests {
                 "full" => Layout::Full,
                 _ => Layout::Compact,
             };
-            let text = input_of(&a, layout);
+            let text = input_of(&a, &Imports::new(), layout);
             assert_eq!(text, g["text"].as_str().unwrap(), "{layout:?}");
             assert!(text.contains("\nControl: RC-022 Retry, Backoff and Request Coalescing\n"));
             checked += 1;
         }
         assert_eq!(checked, 2, "the golden under both layouts");
+    }
+
+    fn frame_of_text(control: &str, text: &str) -> Frame {
+        let after = |prefix: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(prefix))
+                .unwrap_or("")
+                .to_string()
+        };
+        let (version, question) = after(&format!("Question ({control}, "))
+            .split_once("): ")
+            .map(|(v, q)| (v.to_string(), q.to_string()))
+            .unwrap();
+        let cells: Vec<serde_json::Value> = text
+            .lines()
+            .skip_while(|l| !l.starts_with("Cells of the "))
+            .skip(1)
+            .take_while(|l| l.starts_with("  "))
+            .map(|l| {
+                let (id, rest) = l.trim().split_once("  [").unwrap();
+                let (verdict, definition) = rest.split_once("] ").unwrap();
+                serde_json::json!({"id": id, "kind": "manifestation", "verdict": verdict, "definition": definition})
+            })
+            .collect();
+        serde_json::from_value(serde_json::json!({
+            "control": control, "version": version, "habitat": "call_site", "question": question,
+            "control_name": after(&format!("Control meaning: {control} - ")), "cells": cells,
+        }))
+        .unwrap()
+    }
+
+    /// A file whose import lines are the block's, each on its line, the
+    /// other lines code that imports nothing.
+    fn file_of_imports(block: &str) -> String {
+        let mut lines: Vec<String> = Vec::new();
+        for l in block.lines() {
+            let (n, text) = l.split_once(" | ").unwrap();
+            let n: usize = n.trim().parse().unwrap();
+            lines.resize(n - 1, "x = 1".into());
+            lines.push(text.into());
+        }
+        lines.push("x = 1".into());
+        lines.join("\n")
+    }
+
+    #[test]
+    fn imports_and_the_callee_render_the_goldens_byte_for_byte() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../rvl-model/testdata/render-goldens/render-goldens.jsonl"
+        );
+        let goldens = std::fs::read_to_string(path).unwrap();
+        let mut checked = [0usize; 3];
+        for line in goldens.lines().filter(|l| !l.trim().is_empty()) {
+            let g: serde_json::Value = serde_json::from_str(line).unwrap();
+            let (row, sp) = (&g["input"]["row"], &g["input"]["site_packet"]);
+            let packet = &row["packet"];
+            let str_of = |v: &serde_json::Value| v.as_str().unwrap_or("").to_string();
+            // A frame row of a runtime site whose retriever packet is rvl's:
+            // what the lane asks.
+            if row["kind"] != "frame_question"
+                || row["scope"] != "runtime"
+                || sp["file_path"] != row["file"]
+                || !row["question"]["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Cells of the ")
+            {
+                continue;
+            }
+            let root = tempfile::tempdir().unwrap();
+            let file = str_of(&row["file"]);
+            std::fs::create_dir_all(root.path().join(&file).parent().unwrap()).unwrap();
+            std::fs::write(
+                root.path().join(&file),
+                file_of_imports(&str_of(&packet["imports"])),
+            )
+            .unwrap();
+            let mut site: rvl_core::Site = serde_json::from_value(sp.clone()).unwrap();
+            site.snippet = str_of(&packet["snippet"]);
+            site.lang = str_of(&row["language"]);
+            if !str_of(&packet["callee_definition"]).is_empty() {
+                // The goldens' site packets name no method: the callee is
+                // the one called at the site.
+                site.method = str_of(&packet["callee_name"])
+                    .rsplit('.')
+                    .next()
+                    .unwrap()
+                    .to_string();
+                site.callees = vec![rvl_core::Snippet {
+                    file: file.clone(),
+                    line: 1,
+                    symbol: str_of(&packet["callee_name"]),
+                    source: str_of(&packet["callee_definition"]),
+                }];
+            }
+            let f = frame_of_text(&str_of(&row["control"]), &str_of(&row["question"]["text"]));
+            let a = Ask {
+                site: &site,
+                class: str_of(&row["class"]),
+                frame: &f,
+            };
+            let layout = match g["layout"].as_str().unwrap() {
+                "full" => Layout::Full,
+                _ => Layout::Compact,
+            };
+            let imports = imports_of(root.path(), std::slice::from_ref(&a));
+            let text = input_of(&a, &imports, layout);
+            assert_eq!(text, str_of(&g["text"]), "{} {layout:?}", row["id"]);
+            checked[0] += 1;
+            checked[1] += !str_of(&packet["imports"]).is_empty() as usize;
+            checked[2] += !site.callees.is_empty() as usize;
+        }
+        assert_eq!(
+            checked,
+            [54, 30, 26],
+            "goldens checked: all, with an import block, with a callee definition"
+        );
+    }
+
+    #[test]
+    fn the_callee_block_is_the_function_called_at_the_site_or_none() {
+        let snippet = |symbol: &str| rvl_core::Snippet {
+            symbol: symbol.into(),
+            source: format!("def {symbol}(): ..."),
+            ..rvl_core::Snippet::default()
+        };
+        let mut site = rvl_core::Site {
+            method: "publish".into(),
+            callees: vec![snippet("_token"), snippet("QueueClient.publish")],
+            ..rvl_core::Site::default()
+        };
+        let f = frame(&[]);
+        let imports = Imports::new();
+        let s = site_of(&ask(&site, &f), &imports);
+        assert_eq!(s.callee_name, "QueueClient.publish");
+        assert_eq!(s.callee_definition, "def QueueClient.publish(): ...");
+        // The enclosing function calls in-repo code, but not at the site.
+        site.method = "get".into();
+        let s = site_of(&ask(&site, &f), &imports);
+        assert_eq!(
+            (s.callee_name, s.callee_definition),
+            (String::new(), String::new())
+        );
+        // A site that names no method has no callee.
+        site.method.clear();
+        site.callees = vec![snippet("")];
+        assert!(callee_at(&site).is_none());
     }
 
     #[test]
@@ -653,6 +1050,36 @@ mod tests {
         assert!(sel.out_of_distribution.is_empty());
     }
 
+    /// `classify_until`'s loop over 20 questions in batches of 8, the hook
+    /// asked before each batch; the budget is spent after `budget_batches`.
+    fn ask_twenty(budget_batches: usize) -> (u64, usize) {
+        let progress = indicatif::ProgressBar::hidden();
+        progress.set_length(20);
+        let mut checks = 0;
+        let mut hook = batch_hook(&progress, 8, || {
+            checks += 1;
+            checks > budget_batches
+        });
+        let mut inferred = 0;
+        for batch in [(); 20].chunks(8) {
+            if hook() {
+                break;
+            }
+            inferred += batch.len();
+        }
+        (progress.position(), 20 - inferred)
+    }
+
+    #[test]
+    fn the_question_count_moves_one_batch_at_a_time_and_the_budget_still_stops_it() {
+        assert_eq!(ask_twenty(usize::MAX), (20, 0), "every question asked");
+        assert_eq!(
+            ask_twenty(1),
+            (8, 12),
+            "the budget stop abstains the rest, and the count does not pass it"
+        );
+    }
+
     #[test]
     fn unserved_and_withheld_controls_are_named_on_the_coverage_line() {
         let s = Summary {
@@ -668,7 +1095,7 @@ mod tests {
             }],
             ..Summary::default()
         };
-        let lines = coverage_lines(&s, None, 1);
+        let lines = coverage_lines(&s, Vec::new(), 1);
         assert!(
             lines[1].contains("out of distribution") && lines[1].contains("RC-019 (3)"),
             "{lines:?}"

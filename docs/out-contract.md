@@ -49,6 +49,7 @@ The orchestrator uses it to:
     "total": 1780,
     "abstain": { "no_spec": 90, "bounds": 40, "judge": 30, "other": 6 },
     "generated_skipped": 3,
+    "proto_builders_skipped": 0,
     "test_files_skipped": 12,
     "parse_incomplete_files": 0,
     "dependency_trees_uninstalled": 0,
@@ -175,6 +176,11 @@ The orchestrator uses it to:
     test files its packet index flagged when they were first retrieved as
     well as the ones it re-parsed this pass. `rvl scan --include-tests`
     makes the second zero by scanning them.
+  - `proto_builders_skipped`: `newBuilder*` call sites on a protobuf
+    message class that a `.proto` file in the repository declares, dropped
+    after retrieval. Building a message is not a client call. One per
+    builder chain: the chain's links are dropped with it, not counted.
+    Counted on the full scan; a warm scan reports 0.
   - `retrieval[]`: the retrieval denominator, one row per language whose
     helper measures it (Go today). `resolved`/`total` is resolution over the
     sites the extractor RETRIEVED, and the extractor's tables decide what is
@@ -291,6 +297,9 @@ The orchestrator uses it to:
   `abstain`), `confidence` (null on an abstain), `cell` (the frame cell
   given as the reason, null when the model has no cell head or its top cell
   is not of the verdict's kind), `reason`, `model_id` and `weights_digest`.
+  When the model says `violates` but its top cell is not a manifestation
+  cell of the frame, the row is an `abstain` (no `cell`, no `confidence`,
+  and the `reason` says so), and a COVERAGE line counts these per control.
   `unserved` counts the site questions of controls the model does not
   serve, per control (`{"control", "sites"}`); they abstain.
   `out_of_distribution` counts, in the same shape, the site questions of a
@@ -316,7 +325,9 @@ The orchestrator uses it to:
   vocabulary/structure lanes it keeps a fixed prefix (`server_entry.`,
   `emission.`, `unsized.`, `repo_structure.`, `config.`, `model.`). The server's precision arm
   (fleet FP evidence) attributes findings to specs through this field.
-  The misuse lane has the prefix `misuse.` (`misuse.discarded_error`).
+  The misuse lane has the prefix `misuse.` (`misuse.discarded_error`), and
+  the construction rules the prefix `construction.`
+  (`construction.database/sql.Open(arg1)`).
 - `findings[].factors` is the list of causal factor codes (`CF-0007`) of
   the row's `control`, read from the spec cache's `control_factors`
   section. It is `[]` when the row has no control, when the cache names

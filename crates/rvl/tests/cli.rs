@@ -2707,6 +2707,99 @@ fn scan_surfaces_misuse_shapes_and_keeps_them_out_of_g1_coverage() {
     assert_eq!(rows.len(), 1, "only G1 findings belong in --out: {rows:?}");
 }
 
+// --- construction rules (crypto, TLS and database constructions) ---
+
+/// A spec cache with the construction rules the spec producer is asked to
+/// publish, plus the deadline facts of the Go construction classes: each one
+/// is in-memory work (`sql.Open` dials nothing), so the deadline lane does
+/// not ask about it.
+fn construction_specs(dir: &std::path::Path) -> std::path::PathBuf {
+    let rules = manifest_dir().join("../rvl-config/testdata/construction_rules.json");
+    let mut specs: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(rules).unwrap()).unwrap();
+    let no = |t: &str, m: &str| {
+        serde_json::json!({"type": t, "method": m, "blocking": "no", "confidence": 0.95,
+                           "rationale": "builds a value in memory"})
+    };
+    specs["apis"] = serde_json::json!([
+        no("crypto/tls.Config", "InsecureSkipVerify"),
+        no("crypto/tls.Config", "MinVersion"),
+        no("crypto/des", "NewCipher"),
+        no("crypto/md5", "Sum"),
+        no("database/sql", "Open"),
+    ]);
+    let path = dir.join("specs.json");
+    std::fs::write(&path, specs.to_string()).unwrap();
+    path
+}
+
+/// Go, live end to end: goindex reports the construction fixture's TLS,
+/// cipher, hash and database constructions as call sites, and the
+/// construction rules judge them. Each violated rule is one blocking
+/// `construction.<key>` row under its control; the hash and the TLS field
+/// set from a variable are not findings; no output carries the password.
+#[test]
+fn live_go_scan_judges_construction_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(goindex_bin) = build_goindex(dir.path()) else {
+        return;
+    };
+    let out_path = dir.path().join("out.json");
+    let out = bin()
+        .arg("scan")
+        .arg(goindex_fixture().with_file_name("constructionfixture"))
+        .arg("--specs-file")
+        .arg(construction_specs(dir.path()))
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_GOINDEX", &goindex_bin)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    let doc = std::fs::read_to_string(&out_path).unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "a high rule blocks: {stdout}\n{stderr}"
+    );
+    let parsed: serde_json::Value = serde_json::from_str(&doc).unwrap();
+    let mut classes: Vec<(String, String)> = parsed["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["class"].as_str().unwrap().starts_with("construction."))
+        .map(|f| {
+            (
+                f["class"].as_str().unwrap().to_string(),
+                f["control"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    classes.sort();
+    let want = [
+        ("construction.crypto/des.NewCipher", "RC-059"),
+        (
+            "construction.crypto/tls.Config.InsecureSkipVerify(InsecureSkipVerify)",
+            "RC-059",
+        ),
+        (
+            "construction.crypto/tls.Config.MinVersion(MinVersion)",
+            "RC-059",
+        ),
+        ("construction.database/sql.Open(arg1)", "RC-056"),
+    ]
+    .map(|(c, r)| (c.to_string(), r.to_string()));
+    assert_eq!(classes, want, "{stdout}");
+    for text in [&stdout, &stderr, &doc] {
+        assert!(
+            !text.contains("hunter2"),
+            "a password reached the output: {text}"
+        );
+    }
+}
+
 /// The hand-authored SEED misuse-shape corpus (test-grade).
 fn misuse_seed_specs() -> std::path::PathBuf {
     manifest_dir()
@@ -4070,6 +4163,62 @@ fn live_java_scan_surfaces_unsized_constructions() {
     assert!(
         !stdout.contains("BLOCKING"),
         "construction-bound findings are advisory: {stdout}"
+    );
+}
+
+/// Java, live end to end: the protobuf fixture's AdService.java builds `Ad`
+/// and `AdResponse` messages with `newBuilder()...build()`. The classes are
+/// generated from demo.proto and are not in the tree; the sites are dropped
+/// as out of scope and COVERAGE counts them, while the vendor `Widget`
+/// builder, which no `.proto` declares, stays a site.
+#[test]
+fn live_java_scan_drops_generated_protobuf_builder_sites() {
+    let Some(javaindex) = javaindex_ready() else {
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let out_path = dir.path().join("findings.json");
+    let out = bin()
+        .arg("scan")
+        .arg(
+            helpers_dir()
+                .join("javaindex")
+                .join("testdata")
+                .join("fixture_proto"),
+        )
+        .arg("--specs-file")
+        .arg(java_seed_specs())
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_JAVAINDEX", &javaindex)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() || out.status.code() == Some(1),
+        "scan errored: {stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let classes: Vec<&str> = doc["sites"]
+        .as_array()
+        .expect("sites must be an array")
+        .iter()
+        .filter_map(|r| r["class"].as_str())
+        .collect();
+    assert!(
+        !classes.iter().any(|c| c.starts_with("hipstershop.")),
+        "a generated message builder is not a call site: {classes:?}"
+    );
+    assert!(
+        classes.contains(&"com.acme.vendor.Widget.newBuilder"),
+        "a builder no .proto declares stays a site: {classes:?}"
+    );
+    assert!(
+        stdout.contains("2 generated protobuf builder sites excluded"),
+        "the exclusion is counted in COVERAGE: {stdout}"
     );
 }
 
@@ -9599,5 +9748,62 @@ fn factor_lookup_with_an_empty_description_exits_2() {
         let stderr = String::from_utf8(out.stderr).unwrap();
         assert!(stderr.contains("the description is empty"), "{stderr}");
         assert!(out.stdout.is_empty());
+    }
+}
+
+#[test]
+fn no_scan_output_carries_a_literal_credential() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "hunter2s3cr3t";
+    let db = dir.path().join("app/db.py");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+    let source = format!(
+        "import psycopg2\n\ndef f():\n    psycopg2.connect(\"postgresql://u:{secret}@db/app\", password='{secret}')\n"
+    );
+    std::fs::write(&db, &source).unwrap();
+    let packet = serde_json::json!({
+        "snapshot_id": "fixture",
+        "file_path": db.to_str().unwrap(),
+        "line_number": 4,
+        "func": "connect",
+        "client_type": "psycopg2",
+        "lang": "python",
+        "snippet": source.lines().nth(3).unwrap().trim(),
+        "enclosing_function_body": source,
+        "const_args": [
+            {"index": 0, "value": format!("\"postgresql://u:{secret}@db/app\""), "how": "literal"},
+            {"index": 1, "name": "password", "value": format!("'{secret}'"), "how": "literal"}
+        ]
+    });
+    let packets = dir.path().join("retrieved.jsonl");
+    std::fs::write(&packets, format!("{packet}\n")).unwrap();
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, r#"{"apis":[],"configs":[]}"#).unwrap();
+    let out_path = dir.path().join("scan.json");
+    let run = |args: &[&str]| {
+        let out = bin()
+            .args(args)
+            .arg("--retrieved")
+            .arg(&packets)
+            .arg("--specs-file")
+            .arg(&specs)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .output()
+            .expect("failed to run rvl");
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    let printed = [
+        run(&["scan", "--out", out_path.to_str().unwrap()]),
+        run(&["scan", "--format", "json"]),
+        run(&["report", "--json"]),
+        run(&["report", "--queue", "--json"]),
+    ];
+    let doc = std::fs::read_to_string(&out_path).unwrap();
+    for text in printed.iter().chain([&doc]) {
+        assert!(!text.contains(secret), "a credential was written: {text}");
     }
 }
