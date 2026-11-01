@@ -96,3 +96,15 @@ defect. See "Misuse shapes" in `docs/retrievers.md`.
 
 A cold full load is paid at explicit init, never on the hook path; the
 incremental path (`-files`) reloads only what changed.
+
+## Retrieval budgets
+
+These flags bound how much of the search reaches a packet:
+
+| Flag | Default | What it caps |
+| --- | --- | --- |
+| `-max-callers` | 4 | ancestors emitted per site (`provenance.hit_caller_budget`) |
+| `-max-callees` | 4 | in-repo callees emitted per site |
+| `-max-snippet` | 2400 | bytes per snippet (`// ... truncated`) |
+| `-max-depth` | 12 | levels of the upward walk (`provenance.hit_depth_cap`) |
+| `-max-ctors` | 2 | constructions emitted per site |

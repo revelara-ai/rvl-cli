@@ -2736,8 +2736,10 @@ fn construction_specs(dir: &std::path::Path) -> std::path::PathBuf {
 /// Go, live end to end: goindex reports the construction fixture's TLS,
 /// cipher, hash and database constructions as call sites, and the
 /// construction rules judge them. Each violated rule is one blocking
-/// `construction.<key>` row under its control; the hash and the TLS field
-/// set from a variable are not findings; no output carries the password.
+/// `construction.<key>` row under its control; the hash, the TLS field set
+/// from a variable and the config that re-verifies the peer are not
+/// findings; the skips behind an option field are one advisory row of their
+/// own; no output carries the password.
 #[test]
 fn live_go_scan_judges_construction_rules() {
     let dir = tempfile::tempdir().unwrap();
@@ -2765,7 +2767,7 @@ fn live_go_scan_judges_construction_rules() {
         "a high rule blocks: {stdout}\n{stderr}"
     );
     let parsed: serde_json::Value = serde_json::from_str(&doc).unwrap();
-    let mut classes: Vec<(String, String)> = parsed["findings"]
+    let mut classes: Vec<(String, String, String, u64)> = parsed["findings"]
         .as_array()
         .unwrap()
         .iter()
@@ -2774,23 +2776,30 @@ fn live_go_scan_judges_construction_rules() {
             (
                 f["class"].as_str().unwrap().to_string(),
                 f["control"].as_str().unwrap().to_string(),
+                f["base_severity"].as_str().unwrap().to_string(),
+                f["site_count"].as_u64().unwrap(),
             )
         })
         .collect();
     classes.sort();
+    let skip = "construction.crypto/tls.Config.InsecureSkipVerify(InsecureSkipVerify)";
+    // Unconditional: the package variable, the loopback dial, the closure
+    // built under an if and the skip under a local. Behind an option:
+    // OptedOut, NotVerified, Skipped, Verified's else branch and the
+    // parameter DialInsecure is called with.
     let want = [
-        ("construction.crypto/des.NewCipher", "RC-059"),
-        (
-            "construction.crypto/tls.Config.InsecureSkipVerify(InsecureSkipVerify)",
-            "RC-059",
-        ),
+        ("construction.crypto/des.NewCipher", "RC-059", "high", 1),
+        (skip, "RC-059", "high", 4),
+        (skip, "RC-059", "medium", 5),
         (
             "construction.crypto/tls.Config.MinVersion(MinVersion)",
             "RC-059",
+            "medium",
+            1,
         ),
-        ("construction.database/sql.Open(arg1)", "RC-056"),
+        ("construction.database/sql.Open(arg1)", "RC-056", "high", 1),
     ]
-    .map(|(c, r)| (c.to_string(), r.to_string()));
+    .map(|(c, r, s, n)| (c.to_string(), r.to_string(), s.to_string(), n));
     assert_eq!(classes, want, "{stdout}");
     for text in [&stdout, &stderr, &doc] {
         assert!(
@@ -2798,6 +2807,222 @@ fn live_go_scan_judges_construction_rules() {
             "a password reached the output: {text}"
         );
     }
+}
+
+/// Python, live end to end: pyindex reports the condition that guards each
+/// TLS setting of the construction fixture, and a setting behind an option,
+/// an attribute or the function's own parameter, is an advisory row of its
+/// own. The unguarded settings, the one under a local read from a call and
+/// the one in a closure still block.
+#[test]
+fn live_python_scan_judges_a_tls_opt_out_advisory() {
+    let dir = tempfile::tempdir().unwrap();
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        rvl_testgate::skip(
+            "live_python_scan_judges_a_tls_opt_out_advisory",
+            "no python3",
+        );
+        return;
+    }
+    let pyindex = helpers_dir().join("pyindex");
+    let out_path = dir.path().join("out.json");
+    let out = bin()
+        .arg("scan")
+        .arg(pyindex.join("testdata").join("fixture_constructions"))
+        .arg("--specs-file")
+        .arg(construction_specs(dir.path()))
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_PYINDEX", pyindex.join("pyindex.py"))
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert_eq!(out.status.code(), Some(3), "{stdout}\n{stderr}");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let none = "construction.ssl.CERT_NONE";
+    let hostname = "construction.ssl.SSLContext.check_hostname(check_hostname)";
+    let mut got: Vec<(String, String, u64)> = parsed["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| [none, hostname].contains(&f["class"].as_str().unwrap()))
+        .map(|f| {
+            (
+                f["class"].as_str().unwrap().to_string(),
+                f["base_severity"].as_str().unwrap().to_string(),
+                f["site_count"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    got.sort();
+    let want = [
+        // app.py's unguarded context, the local read from a call, the closure.
+        (none, "high", 3),
+        // The attribute option, the keyword parameter, the parameter in a
+        // conjunction.
+        (none, "medium", 3),
+        (hostname, "high", 1),
+        // The attribute option, the parameter in a conjunction, the else
+        // branch of an option.
+        (hostname, "medium", 3),
+    ]
+    .map(|(c, s, n)| (c.to_string(), s.to_string(), n));
+    assert_eq!(got, want, "{stdout}");
+}
+
+/// Go, live end to end, on a real repository's pre-commit gate: the
+/// TLS-verification rule published with `gate: introduced` blocks the
+/// unconditional skip the commit adds and nothing else. The skip already at
+/// the base, the skip behind an option and the config that re-verifies the
+/// peer do not block; a waiver clears the block; a full scan of the same
+/// tree is advisory.
+#[test]
+fn live_go_pre_commit_blocks_only_the_tls_skip_a_change_introduces() {
+    let dir = tempfile::tempdir().unwrap();
+    let Some(goindex_bin) = build_goindex(dir.path()) else {
+        return;
+    };
+    let skip = "crypto/tls.Config.InsecureSkipVerify(InsecureSkipVerify)";
+    let specs = construction_specs(dir.path());
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&specs).unwrap()).unwrap();
+    for k in doc["config_keys"].as_array_mut().unwrap() {
+        if k["key"] == skip {
+            k["gate"] = "introduced".into();
+        }
+    }
+    std::fs::write(&specs, doc.to_string()).unwrap();
+
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("go.mod"), "module gatefixture\n\ngo 1.21\n").unwrap();
+    let base = "package gatefixture\n\nimport (\n\t\"crypto/tls\"\n\t\"crypto/x509\"\n)\n\n\
+                // Dials its own loopback listener, since before this change.\n\
+                func Loopback() *tls.Config {\n\treturn &tls.Config{InsecureSkipVerify: true}\n}\n";
+    std::fs::write(root.join("tls.go"), base).unwrap();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "-A"],
+        &["commit", "-qm", "seed"],
+    ] {
+        stage(&root, args);
+    }
+    let scan = |extra: &[&str]| {
+        let out_path = dir.path().join("out.json");
+        let out = bin()
+            .arg("scan")
+            .arg(&root)
+            .arg("--incremental")
+            .args(extra)
+            .arg("--specs-file")
+            .arg(&specs)
+            .arg("--out")
+            .arg(&out_path)
+            .env("RVL_GOINDEX", &goindex_bin)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .env("RVL_INDEX_DIR", dir.path().join("index"))
+            .env("HOME", dir.path().join("home"))
+            .output()
+            .expect("failed to run rvl");
+        let stdout = String::from_utf8(out.stdout).unwrap();
+        let stderr = String::from_utf8(out.stderr).unwrap();
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap())
+                .unwrap_or_else(|e| panic!("{e}: {stdout}\n{stderr}"));
+        let mut rows: Vec<(String, String, String, String)> = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["class"] == format!("construction.{skip}"))
+            .map(|f| {
+                let s = |k: &str| f[k].as_str().unwrap().to_string();
+                (
+                    s("site"),
+                    s("severity"),
+                    s("base_severity"),
+                    s("description"),
+                )
+            })
+            .collect();
+        rows.sort();
+        (out.status.code(), rows, format!("{stdout}\n{stderr}"))
+    };
+    let hook = ["--changed-only", "--hook", "pre-commit"];
+
+    // The same line at the base: the commit touches the file elsewhere.
+    std::fs::write(root.join("tls.go"), format!("{base}\n// Reviewed.\n")).unwrap();
+    stage(&root, &["add", "-A"]);
+    let (code, rows, out) = scan(&hook);
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(rows.len(), 1, "{rows:?}\n{out}");
+    assert_eq!(
+        (rows[0].1.as_str(), rows[0].2.as_str()),
+        ("advisory", "high")
+    );
+
+    // The commit adds an unconditional skip, an opt-out and a re-verified one.
+    let change = "\ntype options struct{ Insecure bool }\n\n\
+                  func Dial() *tls.Config {\n\treturn &tls.Config{InsecureSkipVerify: true}\n}\n\n\
+                  func OptedOut(o options) *tls.Config {\n\tif o.Insecure {\n\
+                  \t\treturn &tls.Config{InsecureSkipVerify: true}\n\t}\n\treturn &tls.Config{}\n}\n\n\
+                  func Reverified() *tls.Config {\n\treturn &tls.Config{\n\
+                  \t\tInsecureSkipVerify: true,\n\
+                  \t\tVerifyPeerCertificate: func(raw [][]byte, _ [][]*x509.Certificate) error { return nil },\n\
+                  \t}\n}\n";
+    std::fs::write(root.join("tls.go"), format!("{base}{change}")).unwrap();
+    stage(&root, &["add", "-A"]);
+    let (code, rows, out) = scan(&hook);
+    assert_eq!(code, Some(EXIT_BLOCKED), "{out}");
+    let blocking: Vec<_> = rows.iter().filter(|r| r.1 == "blocking").collect();
+    assert_eq!(blocking.len(), 1, "{rows:#?}\n{out}");
+    let (site, _, _, description) = blocking[0];
+    assert_eq!(site, "tls.go:16", "the skip in Dial: {rows:#?}");
+    for part in [
+        "introduced by this change",
+        "fix: verify the peer",
+        &format!("scanner.waivers in .revelara.yaml: {{matcher: \"construction.{skip}\""),
+    ] {
+        assert!(description.contains(part), "{part}: {description}");
+    }
+    let advisory: Vec<_> = rows
+        .iter()
+        .filter(|r| r.1 == "advisory")
+        .map(|r| (r.0.as_str(), r.2.as_str()))
+        .collect();
+    // The skip at the base, and the opt-out at its own severity. The
+    // re-verified config is no finding at all.
+    assert_eq!(
+        advisory,
+        [("tls.go:10", "high"), ("tls.go:21", "medium")],
+        "{out}"
+    );
+
+    // A full scan of the same tree: the gated rule never blocks there.
+    let (code, rows, out) = scan(&[]);
+    assert!(rows.iter().all(|r| r.1 == "advisory"), "{rows:#?}\n{out}");
+    assert_eq!(code, Some(0), "{out}");
+
+    // A waiver on the rule clears the block.
+    std::fs::write(
+        root.join(".revelara.yaml"),
+        format!(
+            "scanner:\n  waivers:\n    - matcher: \"construction.{skip}\"\n      \
+             paths: [\"tls.go\"]\n      reason: \"dials its own listener\"\n"
+        ),
+    )
+    .unwrap();
+    stage(&root, &["add", "-A"]);
+    let (code, _, out) = scan(&hook);
+    assert_eq!(code, Some(0), "{out}");
 }
 
 /// The hand-authored SEED misuse-shape corpus (test-grade).
@@ -9434,6 +9659,16 @@ const TEST_KEYSET_ENV: &str = "RVL_TEST_KEYSET_HEX";
 /// install it as the cache under `<root>/cache`. Returns the public half, hex
 /// encoded, which is the only thing a scan needs to trust the result.
 fn install_signed_commercial_tier(root: &std::path::Path, apis: &str) -> String {
+    install_signed_tier_with_judgments(root, apis, None)
+}
+
+/// [`install_signed_commercial_tier`], with a `judgments` section in the same
+/// signed envelope when `judgments` is set.
+fn install_signed_tier_with_judgments(
+    root: &std::path::Path,
+    apis: &str,
+    judgments: Option<&str>,
+) -> String {
     use base64::Engine;
     use ed25519_dalek::Signer;
 
@@ -9441,8 +9676,9 @@ fn install_signed_commercial_tier(root: &std::path::Path, apis: &str) -> String 
     let key_hex = hex::encode(signing.verifying_key().to_bytes());
     let keyset = rvl_cache::Keyset::from_hex(&[key_hex.as_str()]).unwrap();
     let bytes = format!(
-        r#"{{"schema":1,"content_version":"{}.1","specs":{{"apis":{apis},"configs":[]}}}}"#,
-        rvl_cache::today_utc()
+        r#"{{"schema":1,"content_version":"{}.1","specs":{{"apis":{apis},"configs":[]}}{}}}"#,
+        rvl_cache::today_utc(),
+        judgments.map_or(String::new(), |j| format!(r#","judgments":{j}"#)),
     )
     .into_bytes();
     let sig = base64::engine::general_purpose::STANDARD.encode(signing.sign(&bytes).to_bytes());
@@ -9528,6 +9764,96 @@ fn a_signed_populated_commercial_tier_does_not_warn() {
     assert!(!stderr.contains("0 API specs"), "{stderr}");
     assert!(!stdout.contains("0 API specs"), "{stdout}");
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The `requests.get` spec, for a signed tier on which the fixture violates.
+const REQUESTS_GET_API: &str = r#"[{"type":"requests","method":"get","site_count":1,"blocking":"yes","bounded_by":["call_arg"],"confidence":0.95,"rationale":"requests defaults to no timeout"}]"#;
+
+/// Scan the runtime fixture on a signed tier whose one judgment is
+/// `judgment`, then explain the finding. Returns the exit code, the `--out`
+/// finding and the explain text.
+fn scan_and_explain_signed_judgment(
+    tag: &str,
+    judgment: serde_json::Value,
+) -> (Option<i32>, serde_json::Value, String) {
+    let (root, packets, _) = write_runtime_python_fixture(tag);
+    let judgments = serde_json::json!([judgment]).to_string();
+    let key_hex = install_signed_tier_with_judgments(&root, REQUESTS_GET_API, Some(&judgments));
+    let out_path = root.join("findings.json");
+    let env = |c: &mut Command| {
+        c.env("RVL_CACHE_DIR", root.join("cache"))
+            .env("HOME", root.join("home"))
+            .env(TEST_KEYSET_ENV, &key_hex);
+    };
+    let mut scan = bin();
+    scan.args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--out")
+        .arg(&out_path);
+    env(&mut scan);
+    let out = scan.output().expect("failed to run rvl");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let finding = out_finding(&doc, "RC-019").clone();
+
+    let mut explain = bin();
+    explain.args(["explain", finding["id"].as_str().unwrap()]);
+    env(&mut explain);
+    let ex = explain.output().expect("failed to run rvl");
+    let explained = String::from_utf8_lossy(&ex.stdout).into_owned();
+    assert!(ex.status.success(), "explain failed: {explained}");
+    let _ = std::fs::remove_dir_all(&root);
+    (out.status.code(), finding, explained)
+}
+
+fn requests_get_judgment() -> serde_json::Value {
+    serde_json::from_str::<serde_json::Value>(RELIABILITY_SEED).unwrap()[0].clone()
+}
+
+/// Judgment provenance rides from the signed artifact through triage to
+/// `explain` and the `--out` row, and changes nothing that grades: the same
+/// judgment without it gives the same exit, severity and base severity.
+#[cfg(debug_assertions)]
+#[test]
+fn judgment_provenance_rides_from_the_signed_artifact_to_explain() {
+    let mut with = requests_get_judgment();
+    with["source_kind"] = "incident".into();
+    with["source_refs"] = serde_json::json!(["s3-us-east-1-2017", "gh-2018-10-21"]);
+    with["source_note"] = "a hung dependency call held every worker".into();
+    let (code, row, explained) = scan_and_explain_signed_judgment("provenance-with", with);
+
+    assert!(
+        explained.contains(
+            "  authored from: incident s3-us-east-1-2017, gh-2018-10-21\n    \
+             a hung dependency call held every worker\n"
+        ),
+        "{explained}"
+    );
+    assert_eq!(row["source_kind"], "incident", "{row}");
+    assert_eq!(
+        row["source_refs"],
+        serde_json::json!(["s3-us-east-1-2017", "gh-2018-10-21"])
+    );
+    assert_eq!(
+        row["source_note"],
+        "a hung dependency call held every worker"
+    );
+
+    let (bare_code, bare_row, bare_explained) =
+        scan_and_explain_signed_judgment("provenance-without", requests_get_judgment());
+    assert!(
+        !bare_explained.contains("authored from"),
+        "{bare_explained}"
+    );
+    for key in ["source_kind", "source_refs", "source_note"] {
+        assert!(bare_row.get(key).is_none(), "{key} absent: {bare_row}");
+    }
+
+    assert_eq!(code, Some(EXIT_BLOCKED));
+    assert_eq!(code, bare_code, "provenance never decides the exit");
+    for key in ["severity", "base_severity", "control", "fix", "class"] {
+        assert_eq!(row[key], bare_row[key], "{key}");
+    }
 }
 
 /// A key outside the keyset is still refused: the seam adds named keys, it

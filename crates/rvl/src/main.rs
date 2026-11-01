@@ -50,6 +50,7 @@ use std::process::ExitCode;
 ///   and `rvl_data::Failure::usage`.)
 /// * `3` — the scan completed and BLOCKING findings remain: fix or suppress
 ///   them. This is the gate firing.
+/// * `4` — an `--incremental` scan read no code site: see [`EXIT_UNREAD`].
 ///
 /// "Blocked" gets its own code instead of reusing `1` because a hook must be
 /// able to distinguish "your code has a problem" from "the scanner is broken",
@@ -57,6 +58,15 @@ use std::process::ExitCode;
 /// makes the contract additive: no previously non-zero code changed meaning,
 /// only the previously-and-wrongly-zero blocked case moved.
 const EXIT_BLOCKED: u8 = 3;
+
+/// `4`: an `--incremental` scan read NO code site because the code it was
+/// asked about went unread: a helper failed, was killed, or emitted nothing,
+/// or the scan budget ran out. Not `3`, because nothing was judged, and not
+/// `1`, because the other lanes did run and report. A change with no code to
+/// read (docs, config, code without call sites) is not this case and exits
+/// `0`. A full scan keeps failing open here; `--strict` still turns any
+/// degradation into `1` before a verdict is printed.
+const EXIT_UNREAD: u8 = 4;
 
 #[derive(Parser)]
 #[command(name = rvl_data::BIN, version, about = "Revelara reliability scanner")]
@@ -143,9 +153,9 @@ enum Cmd {
         /// files whose content hash changed. Ignored when `--retrieved` is given.
         #[arg(long)]
         incremental: bool,
-        /// Fail CLOSED when the incremental wall budget is exhausted or a
-        /// retriever errors or times out (CI), with exit 1. Default is fail-open: degrade to the reused
-        /// portion so a scan never blocks.
+        /// Fail CLOSED when the scan budget is exhausted or a retriever errors
+        /// or times out (CI), with exit 1. Default is fail-open: degrade to the
+        /// reused portion so a scan never blocks.
         #[arg(long)]
         strict: bool,
         /// Wall-clock budget for the scan's helpers and agent calls together
@@ -985,8 +995,9 @@ fn triage_to_findings(
                 // Matched against `.revelara.yaml` waivers; written by suppress.
                 class_rule: format!("{}.{}", ck.client_type, ck.method),
                 suppressed: false,
-                gate_exempt: false,
+                gate_exempt: it.gate_exempt,
                 factors: Vec::new(),
+                provenance: it.provenance.clone(),
             }
         })
         .collect()
@@ -1036,6 +1047,7 @@ fn structure_to_findings(findings: &[rvl_structure::StructureFinding]) -> Vec<re
                 suppressed: false,
                 gate_exempt: false,
                 factors: Vec::new(),
+                provenance: Default::default(),
             }
         })
         .collect()
@@ -1135,6 +1147,7 @@ fn server_to_findings(
                 suppressed: false,
                 gate_exempt: false,
                 factors: Vec::new(),
+                provenance: Default::default(),
             }
         })
         .chain(liveness_handler_finding(&server.routes, probes))
@@ -1176,6 +1189,7 @@ fn liveness_handler_finding(
         suppressed: false,
         gate_exempt: false,
         factors: Vec::new(),
+        provenance: Default::default(),
     })
 }
 
@@ -3017,6 +3031,9 @@ struct RetrievedStream {
     /// off its repo-scoped record. Empty for a helper that does not measure
     /// one.
     retrieval: Vec<rvl_core::RetrievalCensus>,
+    /// Languages whose helper read the whole tree, so every walked file of
+    /// theirs can seed the packet index: see [`seed_packet_index`].
+    seedable: Vec<Lang>,
 }
 
 /// Resolve the packet-stream TEXT feeding the pipeline. With `--retrieved`,
@@ -3067,6 +3084,9 @@ fn resolve_packet_stream(
             retrievers: Vec::new(),
             // A captured stream carries its census on the same record.
             retrieval: cfg.retrieval,
+            // A captured stream may describe another tree, or another
+            // revision of this one: it never seeds the index.
+            seedable: Vec::new(),
         });
     }
     let mut langs = detect_languages(path);
@@ -3112,6 +3132,7 @@ fn resolve_packet_stream(
                 })
                 .collect(),
             degraded: Vec::new(),
+            seedable: Vec::new(),
         });
     }
     // DISCOVERY PROBE. Resolve every detected language's helper
@@ -3172,6 +3193,7 @@ fn resolve_packet_stream(
     let mut status: Vec<render::LangStatus> = Vec::new();
     let mut retrievers: Vec<render::RetrieverInfo> = Vec::new();
     let mut retrieval: Vec<rvl_core::RetrievalCensus> = Vec::new();
+    let mut seedable: Vec<Lang> = Vec::new();
     for lang in langs {
         // A helper that cannot be FOUND is a degradation of that language too,
         // not a fatal error: an unrelated language's toolchain being absent is
@@ -3237,8 +3259,14 @@ fn resolve_packet_stream(
                 let sites = out.matches("\"site_key\"").count();
                 // ...unless the helper says part of what it parsed was lost
                 // to parse errors: then the count is a floor, not an answer.
-                // Same for a Rust workspace rustindex left out for its size.
-                let note = incomplete_parse_note(&out).or_else(|| rust_too_large_note(&out));
+                // Same for a Rust workspace rustindex left out for its size,
+                // which was not read at all, so its files must not seed the
+                // index as read with no sites.
+                let too_large = rust_too_large_note(&out);
+                if too_large.is_none() {
+                    seedable.push(lang);
+                }
+                let note = incomplete_parse_note(&out).or(too_large);
                 status.push(match note {
                     None => render::LangStatus {
                         lang: lang.to_string(),
@@ -3297,6 +3325,7 @@ fn resolve_packet_stream(
         degraded,
         retrievers,
         retrieval,
+        seedable,
     })
 }
 
@@ -3364,7 +3393,7 @@ fn resolve_findings(
     let (sites, repo_cfg, skipped) = rvl_core::parse_stream(stream);
     findings_from_sites(
         store, keyset, sites, &repo_cfg, skipped, specs_file, judgments, tiers, repo_root, verbose,
-        progress,
+        None, progress,
     )
 }
 
@@ -3465,6 +3494,9 @@ fn findings_from_sites(
     tier_filter: TierFilter,
     repo_root: Option<&std::path::Path>,
     verbose: bool,
+    // The lines a change-scoped scan's change adds, for the construction
+    // rules gated on what a change introduces. None outside such a scan.
+    added: Option<&changed::AddedLines>,
     // What this prints goes through it, so a scan's status line does not
     // garble it.
     progress: &indicatif::ProgressBar,
@@ -3746,7 +3778,7 @@ fn findings_from_sites(
     // config that skips verification, a DES cipher, a literal password in a
     // DSN), judged by config-key specs. Violations only, keyed
     // `construction.<rule key>`. The site keeps its deadline verdict too.
-    items.extend(construction_items(&sites, &cache));
+    items.extend(construction_items(&sites, &cache, added));
     Ok((
         findings,
         items,
@@ -3781,8 +3813,10 @@ fn misuse_items(
             severity: f.severity.to_string(),
             fix: f.fix,
             control: f.control,
+            provenance: Default::default(),
             site_count: f.occurrences,
             example_sites: f.evidence.into_iter().take(3).collect(),
+            gate_exempt: false,
         })
         .collect()
 }
@@ -3812,6 +3846,8 @@ fn unsized_items(
             site_count: f.evidence.len().max(1),
             example_sites: f.evidence.into_iter().take(3).collect(),
             control: f.control,
+            provenance: Default::default(),
+            gate_exempt: false,
         })
         .collect()
 }
@@ -3822,20 +3858,45 @@ fn unsized_items(
 /// `construction.database/sql.Open(arg1) — does not match
 /// no_literal_credential` and a waiver matches on `construction.<key>`. Like a
 /// config class, a rule with no judged severity is unjudged and never blocks.
+///
+/// A rule's gate ([`rvl_config::construction::Gate`]) decides what else may
+/// block. Under `introduced`, an unconditional violation at a line `added`
+/// says the change adds is a class of its own, "introduced by this change",
+/// whose row names the fix and the waiver; every other violation of the rule,
+/// and all of them when `added` is None (no change-scoped scan), is shown and
+/// exempt from the gate. An opt-out behind an option is already `medium`.
 fn construction_items(
     sites: &[rvl_core::Site],
     specs: &rvl_spec::SpecCache,
+    added: Option<&changed::AddedLines>,
 ) -> Vec<rvl_triage::TriagedItem> {
-    let mut classes: std::collections::BTreeMap<(String, String), Vec<_>> = Default::default();
+    use rvl_config::construction::Gate;
+    let introduced = |f: &rvl_config::construction::SiteFinding| {
+        let Some((file, line)) = f.site.rsplit_once(':') else {
+            return false;
+        };
+        f.severity == "high"
+            && added.is_some_and(|a| line.parse().is_ok_and(|l| a.contains(file, l)))
+    };
+    let mut classes: std::collections::BTreeMap<(String, String), (bool, Vec<_>)> =
+        Default::default();
     for f in rvl_config::construction::evaluate(sites, specs) {
-        if f.verdict == rvl_core::Verdict::Violates {
-            let rule = config_lane::rule_phrase(&f.reason).to_string();
-            classes.entry((f.key.clone(), rule)).or_default().push(f);
+        if f.verdict != rvl_core::Verdict::Violates {
+            continue;
         }
+        let phrase = config_lane::rule_phrase(&f.reason);
+        let (rule, exempt) = match rvl_config::construction::gate(specs, &f.key) {
+            Gate::Severity => (phrase.to_string(), false),
+            Gate::Introduced if introduced(&f) => (introduced_reason(&f, phrase), false),
+            Gate::Introduced | Gate::Advisory => (phrase.to_string(), true),
+        };
+        let class = classes.entry((f.key.clone(), rule)).or_default();
+        class.0 = exempt;
+        class.1.push(f);
     }
     classes
         .into_iter()
-        .map(|((key, rule), found)| {
+        .map(|((key, rule), (gate_exempt, found))| {
             let first = &found[0];
             rvl_triage::TriagedItem {
                 class: rvl_triage::ClassKey {
@@ -3853,11 +3914,149 @@ fn construction_items(
                 severity: first.severity.clone(),
                 fix: first.fix.clone(),
                 control: first.control.clone(),
+                provenance: Default::default(),
                 site_count: found.len(),
                 example_sites: found.iter().take(3).map(|f| f.site.clone()).collect(),
+                gate_exempt,
             }
         })
         .collect()
+}
+
+/// The reason of a violation a change introduces, which is its ladder row:
+/// what it is, the fix, and the `.revelara.yaml` waiver that accepts it.
+fn introduced_reason(f: &rvl_config::construction::SiteFinding, phrase: &str) -> String {
+    format!(
+        "introduced by this change ({phrase}); fix: {}; or waive it under scanner.waivers \
+         in .revelara.yaml: {{matcher: \"{}.{}\", paths: [\"<file glob>\"], reason: \"<why>\"}}",
+        f.fix,
+        rvl_config::construction::FORMAT,
+        f.key
+    )
+}
+
+#[cfg(test)]
+mod construction_gate_tests {
+    use super::*;
+    use rvl_spec::{SpecCache, SpecFile};
+
+    const SKIP: &str = "crypto/tls.Config.InsecureSkipVerify(InsecureSkipVerify)";
+
+    /// The construction rules, with `gate` on the TLS-verification rule.
+    fn specs(gate: &str) -> SpecCache {
+        let text = include_str!("../../rvl-config/testdata/construction_rules.json");
+        let mut file: SpecFile = serde_json::from_str(text).unwrap();
+        for k in file.config_keys.iter_mut().filter(|k| k.key == SKIP) {
+            k.gate = gate.into();
+        }
+        SpecCache::from_file(file)
+    }
+
+    /// `InsecureSkipVerify: true` at `tls.go:<line>`, in the given literal
+    /// and under the given guard.
+    fn skip(line: u32, snippet: &str, guard: &str) -> rvl_core::Site {
+        serde_json::from_value(serde_json::json!({
+            "file_path": "tls.go", "line_number": line, "client_type": "crypto/tls.Config",
+            "func": "InsecureSkipVerify", "symbol": "dial", "snippet": snippet, "guard": guard,
+            "const_args": [{"index": 0, "name": "InsecureSkipVerify", "value": "true",
+                            "how": "literal"}],
+        }))
+        .unwrap()
+    }
+
+    const BARE: &str = "&tls.Config{InsecureSkipVerify: true}";
+
+    fn ladder(
+        sites: &[rvl_core::Site],
+        gate: &str,
+        added: Option<&changed::AddedLines>,
+    ) -> Vec<render::Finding> {
+        let specs = specs(gate);
+        triage_to_findings(&construction_items(sites, &specs, added), Some(&specs))
+    }
+
+    fn blocking(findings: &[render::Finding]) -> Vec<&render::Finding> {
+        findings
+            .iter()
+            .filter(|f| render::classify(f) == render::Section::Blocking)
+            .collect()
+    }
+
+    #[test]
+    fn an_introduced_unconditional_skip_blocks_and_names_the_fix_and_the_waiver() {
+        let sites = [skip(7, BARE, ""), skip(30, BARE, "")];
+        let added = changed::AddedLines::of("tls.go", &[7]);
+        let found = ladder(&sites, "introduced", Some(&added));
+        let blocks = blocking(&found);
+        assert_eq!(blocks.len(), 1, "{found:#?}");
+        let b = blocks[0];
+        assert_eq!((b.site.as_str(), b.site_count), ("tls.go:7", 1));
+        assert_eq!(b.class_rule, format!("construction.{SKIP}"));
+        for part in [
+            "introduced by this change (equal to true)",
+            "fix: verify the peer",
+            "scanner.waivers",
+            &format!("matcher: \"construction.{SKIP}\""),
+        ] {
+            assert!(b.description.contains(part), "{part}: {}", b.description);
+        }
+        // The skip that was already at the base: shown, at its severity, and
+        // advisory.
+        let old: Vec<_> = found.iter().filter(|f| f.site == "tls.go:30").collect();
+        assert_eq!(old.len(), 1, "{found:#?}");
+        assert_eq!(old[0].severity, "high");
+        assert_eq!(render::classify(old[0]), render::Section::Advisory);
+    }
+
+    #[test]
+    fn a_gated_rule_is_advisory_outside_a_change_scoped_scan_or_at_a_line_it_did_not_add() {
+        let sites = [skip(7, BARE, "")];
+        for added in [None, Some(changed::AddedLines::of("tls.go", &[8]))] {
+            let found = ladder(&sites, "introduced", added.as_ref());
+            assert!(blocking(&found).is_empty(), "{added:?}: {found:#?}");
+            assert_eq!(found.len(), 1, "still shown: {found:#?}");
+        }
+        // A gate this binary does not know never blocks, introduced or not.
+        let added = changed::AddedLines::of("tls.go", &[7]);
+        let found = ladder(&sites, "on-review", Some(&added));
+        assert!(blocking(&found).is_empty(), "{found:#?}");
+        // With no gate the rule blocks by its severity, as before.
+        assert_eq!(blocking(&ladder(&sites, "", None)).len(), 1);
+    }
+
+    #[test]
+    fn an_introduced_opt_out_or_re_verified_skip_does_not_block() {
+        let reverified = "&tls.Config{InsecureSkipVerify: true, VerifyPeerCertificate: verify}";
+        let sites = [skip(7, BARE, "opts.Insecure"), skip(9, reverified, "")];
+        let added = changed::AddedLines::of("tls.go", &[7, 9]);
+        let found = ladder(&sites, "introduced", Some(&added));
+        assert!(blocking(&found).is_empty(), "{found:#?}");
+        // The opt-out is an advisory row; the re-verified config no finding.
+        assert_eq!(found.len(), 1, "{found:#?}");
+        assert_eq!(found[0].site, "tls.go:7");
+        assert_eq!(found[0].severity, "medium");
+    }
+
+    #[test]
+    fn a_waiver_clears_an_introduced_skip() {
+        let added = changed::AddedLines::of("tls.go", &[7]);
+        let mut found = ladder(&[skip(7, BARE, "")], "introduced", Some(&added));
+        let waivers = [waiver::Waiver {
+            rule: format!("construction.{SKIP}"),
+            paths: vec!["tls.go".into()],
+            expires: String::new(),
+            reason: "dials its own loopback listener".into(),
+        }];
+        for f in &mut found {
+            f.suppressed = waiver::is_waived(
+                &f.class_rule,
+                waiver::site_path(&f.site),
+                &waivers,
+                "2026-10-30",
+            );
+        }
+        assert!(blocking(&found).is_empty(), "{found:#?}");
+    }
 }
 
 /// Map emission-lane violations into triage items. The class key is
@@ -3886,8 +4085,10 @@ fn emission_items(
             severity: f.severity.to_string(),
             fix: f.fix,
             control: f.control.to_string(),
+            provenance: Default::default(),
             site_count: f.evidence.len().max(1),
             example_sites: f.evidence.into_iter().take(3).collect(),
+            gate_exempt: false,
         })
         .collect()
 }
@@ -3945,6 +4146,7 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
                 severity: severity.to_string(),
                 fix: SECRETS_FIX.to_string(),
                 control: SECRETS_CONTROL.to_string(),
+                provenance: Default::default(),
             });
         }
     }
@@ -4042,6 +4244,7 @@ fn model_budget(
 fn run_scan(
     store: &CacheStore,
     keyset: &Keyset,
+    index_dir: &std::path::Path,
     state_path: &std::path::Path,
     path: &std::path::Path,
     retrieved: Option<&std::path::Path>,
@@ -4155,10 +4358,17 @@ fn run_scan(
             Vec::new(),
             // The full path takes no `--hook`.
             render::GatedOperation::Commit,
+            false,
         );
     }
     progress::step(&progress, "Retrieving call sites");
     let stream = resolve_packet_stream(retrieved, path, strict, include_tests, &limits)?;
+    // The index is built with the test-path skip in place (see the
+    // `--include-tests` guard in `run`), so a scan that lifted it does not
+    // seed one.
+    if !include_tests {
+        progress.suspend(|| seed_packet_index(index_dir, path, &stream));
+    }
     progress::step(&progress, "Resolving findings");
     let (findings, mut items, sites, specs, server, empty_api_corpus, judgments) =
         resolve_findings(
@@ -4230,6 +4440,7 @@ fn run_scan(
         stream.retrieval.clone(),
         stream.dependencies_uninstalled.clone(),
         render::GatedOperation::Commit,
+        false,
     )
 }
 
@@ -4372,6 +4583,9 @@ fn render_scan_output(
     // What a blocking verdict stops, so the verdict and the bypass hint say
     // "push" under the pre-push hook.
     operation: render::GatedOperation,
+    // An incremental pass: no code read because the code went unread exits
+    // EXIT_UNREAD instead of failing open.
+    unread_fails: bool,
 ) -> anyhow::Result<ExitCode> {
     // Resolved = the scanner reached a conclusion (bounded/unbounded blocking,
     // or non-blocking). The rest abstain; bucket them by the lever that closes
@@ -4389,6 +4603,7 @@ fn render_scan_output(
         parse_incomplete,
         dependencies_uninstalled,
         degraded_note,
+        unread_fails,
         lang_status,
         retrievers,
         retrieval,
@@ -4485,6 +4700,14 @@ fn render_scan_output(
     // field, and the process exit code, so no pair of them can ever disagree
     // (invariant, extended to the document).
     let blocked = render::blocking_count(&ladder_findings) > 0;
+    let unread = !blocked && coverage.unread_exit();
+    let exit = if blocked {
+        EXIT_BLOCKED
+    } else if unread {
+        EXIT_UNREAD
+    } else {
+        0
+    };
 
     // Build the structured scan document (rvl-scan/v1) BEFORE the ladder
     // render consumes `coverage`. Deterministic-engine truth only; the agent
@@ -4502,7 +4725,7 @@ fn render_scan_output(
                 .map(|a| a.block.as_str())
                 .filter(|b| !b.is_empty()),
             blended.map(|b| &b.summary),
-            blocked,
+            exit,
         )
         .with_decision_model(model.map(|m| m.summary.clone()))
     });
@@ -4537,7 +4760,7 @@ fn render_scan_output(
     // here, so this is the single place the blocking verdict becomes a process
     // status — derived from the same `classify` the footer used, never a second
     // opinion. See EXIT_BLOCKED for the full contract.
-    if blocked {
+    if blocked || unread {
         // rvl-cli v1's `--mode eval`: the user disarmed this
         // gate deliberately, and an upgrade must not re-arm it. Reported, not
         // silent — the ladder above already printed every finding.
@@ -4549,7 +4772,7 @@ fn render_scan_output(
         // only bypass a blocked committer can find is `--no-verify`, which
         // skips every hook and leaves no record; the force-through leaves one.
         println!("{}", force::force_through_hint(operation));
-        return Ok(ExitCode::from(EXIT_BLOCKED));
+        return Ok(ExitCode::from(exit));
     }
     Ok(ExitCode::SUCCESS)
 }
@@ -4566,14 +4789,14 @@ fn render_scan_output(
 //   * Reuse and merge key on the full `site_key` (path:line:client_type:method),
 //     never file:line: one location can resolve to several sites with different
 //     verdicts, and a file:line key silently drops one of a colliding pair.
-//   * The retrieval wall budget fails OPEN: when it is exhausted the scan
-//     degrades to the reused portion rather than blocking. `--strict` inverts
-//     that for CI, where a partial answer is worse than a failed job.
+//   * The retrieval runs under the scan's own limits (`--scan-budget`,
+//     `--helper-timeout`), never a shorter cap of its own. When those are
+//     exhausted the scan degrades to the reused portion; `--strict` refuses
+//     the partial answer instead, for CI.
 
-/// Default wall-clock cap on the CHANGED-file retrieval, mirroring
-/// `rvl_index::Budget::hook()`. A warm scan sits on a pre-commit hook; it must
-/// never hang a commit, so it degrades to what it has once this elapses.
-const INCREMENTAL_WALL_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+/// How many unindexed files a warm pass reads before it says why it is slow:
+/// a cold index on a large repository takes as long as a full scan, once.
+const COLD_READ_NOTE_FILES: usize = 200;
 
 /// A real `rvl_index::Retriever`: shells out to the language helpers for a
 /// specific CHANGED-file list. Files are grouped by extension -> language and
@@ -4594,9 +4817,8 @@ struct HelperRetriever {
     /// path does: the merged `RepoConfig` no longer knows whose count it is.
     dependencies_uninstalled:
         std::sync::Arc<std::sync::Mutex<Vec<render::DependenciesUninstalled>>>,
-    /// The scan's limits, capped at the retrieval wall budget, so a helper
-    /// still running when that budget runs out is killed rather than left
-    /// behind by the abandoned worker thread.
+    /// The scan's limits, so a helper still running when they run out is
+    /// killed rather than left behind by the abandoned worker thread.
     limits: budget::Limits,
 }
 
@@ -5128,28 +5350,40 @@ fn incremental_scan_pass(
     // outlives it.
     let dependencies: std::sync::Arc<std::sync::Mutex<Vec<render::DependenciesUninstalled>>> =
         Default::default();
+    let bar = progress.clone();
     let mut scan = incremental_sites(&index, path, &candidates, move |changed| {
         attempted_w.store(
             langs_of_paths(changed).len(),
             std::sync::atomic::Ordering::Relaxed,
         );
-        // Budget only the potentially-slow helper retrieval.
+        // THE CHANGE IS READ WHOLE. This pass used to cap retrieval at 10 s
+        // and fall back to the reused portion. A helper loads the whole
+        // program before it filters to `--files`, so the cap measured helper
+        // start-up, not the change: a cold index was never built, and a
+        // TypeScript or Rust commit of a few files came back with no sites.
+        // Retrieval now runs under the scan's own limits, like a full scan,
+        // and the index it fills makes the next pass read only new content.
         let retriever = HelperRetriever {
             degraded: std::sync::Arc::clone(&collector),
             dependencies_uninstalled: std::sync::Arc::clone(&dependencies),
             root: root.clone(),
             name: name.clone(),
-            limits: limits.within(
-                INCREMENTAL_WALL_BUDGET,
-                budget::Cause::IncrementalBudget(INCREMENTAL_WALL_BUDGET),
-            ),
+            limits,
         };
+        if changed.len() >= COLD_READ_NOTE_FILES {
+            bar.suspend(|| {
+                eprintln!(
+                    "incremental: reading {} file(s) the packet index has not seen; \
+                     later runs reuse them",
+                    changed.len()
+                )
+            });
+        }
         let changed_owned = changed.to_vec();
         let changed_len = changed_owned.len();
-        let outcome = run_with_budget(INCREMENTAL_WALL_BUDGET, move || {
-            retriever.retrieve_full(&changed_owned)
-        });
-        let mut rr = resolve_budgeted(outcome, strict, changed_len, INCREMENTAL_WALL_BUDGET)?;
+        let cap = limits.remaining().unwrap_or(std::time::Duration::MAX);
+        let outcome = run_with_budget(cap, move || retriever.retrieve_full(&changed_owned));
+        let mut rr = resolve_budgeted(outcome, strict, changed_len, cap)?;
         // Carry the per-language degradations into the re-indexing decision.
         // Read here rather than inside `retrieve_full` because
         // this is the last point that still owns the collector handle and the
@@ -5368,13 +5602,82 @@ fn open_packet_index(
     Ok(index)
 }
 
+/// Seed the packet index from a full scan's stream, so the next
+/// `--incremental` pass reuses what this scan read instead of reading the
+/// repository again. Before this only an incremental pass or `index init`
+/// wrote the index, and a full scan followed by a warm one read everything
+/// twice.
+///
+/// Only the files of a language whose helper read the whole tree are
+/// recorded (`RetrievedStream::seedable`): a degraded or skipped language's
+/// files stay unindexed, or the next pass would reuse an emptiness nobody
+/// read. Each file is recorded the way `incremental_sites` records a
+/// retrieved one: its shard, a skipped test file as skipped, a partial parse
+/// as incomplete. Best effort: the index is a cache, so a busy or broken one
+/// is a note, never a failed scan.
+fn seed_packet_index(index_dir: &Path, root: &Path, stream: &RetrievedStream) {
+    if stream.seedable.is_empty() {
+        return;
+    }
+    let seed = || -> anyhow::Result<usize> {
+        let idx = open_packet_index(index_dir, rvl_index::DEFAULT_OPEN_TIMEOUT)?;
+        let (sites, cfg, _) = rvl_core::parse_stream(&stream.text);
+        let includes = includes_by_tu(&cfg);
+        let paths = |v: &[String]| -> std::collections::HashSet<String> {
+            v.iter().map(|f| normalize_rel(f)).collect()
+        };
+        let skipped = paths(&cfg.test_files_skipped_paths);
+        let incomplete = paths(&cfg.parse_incomplete_paths);
+        // Grouped once: `shard_of` per file would scan every site per file.
+        let mut by_file: std::collections::HashMap<&str, Vec<rvl_core::Site>> =
+            std::collections::HashMap::new();
+        for s in &sites {
+            by_file
+                .entry(s.file_path.as_str())
+                .or_default()
+                .push(s.clone());
+        }
+        let mut seeded = 0usize;
+        for f in walk_source_files(root) {
+            if !lang_of_path(&f).is_some_and(|l| stream.seedable.contains(&l)) {
+                continue;
+            }
+            let rel = repo_relative(root, &f);
+            let h = rvl_index::hash_file(&f)?;
+            if skipped.contains(&rel) {
+                idx.put_test_skipped(&f, &h)?;
+                seeded += 1;
+                continue;
+            }
+            let headers = includes.get(rel.as_str());
+            let mut shard = by_file.get(rel.as_str()).cloned().unwrap_or_default();
+            let mut deps = Vec::new();
+            for hdr in headers.into_iter().flatten() {
+                shard.extend(by_file.get(hdr).into_iter().flatten().cloned());
+                deps.push(root.join(hdr));
+            }
+            if incomplete.contains(&rel) {
+                idx.put_incomplete_with_deps(&f, &h, &shard, &deps)?;
+            } else {
+                idx.put_with_deps(&f, &h, &shard, &deps)?;
+            }
+            seeded += 1;
+        }
+        Ok(seeded)
+    };
+    match seed() {
+        Ok(0) => {}
+        Ok(n) => eprintln!("packet index: seeded {n} file(s); the next --incremental scan reuses them"),
+        Err(e) => eprintln!("note: the packet index was not seeded ({e:#}); the next --incremental scan reads the files itself"),
+    }
+}
+
 /// `index init` / `index reindex`, both packet-stream and live modes.
 ///
 /// Live mode (no --retrieved) is the background warm a post-commit hook
 /// triggers: hash-gate the sources, re-retrieve ONLY the changed files
-/// through the language helpers, store the fresh packets. Deliberately NOT
-/// under the incremental wall budget — the budget protects the commit path,
-/// and this runs behind it (with --detach, literally in the background).
+/// through the language helpers, store the fresh packets (with --detach, in
+/// the background).
 fn run_index_build(
     cfg: &Config,
     path: Option<PathBuf>,
@@ -5529,8 +5832,7 @@ fn run_index_build(
         dependencies_uninstalled: std::sync::Arc::clone(&dependencies),
         root: root.clone(),
         name,
-        // Not under the commit path's wall budget, but a hung helper must
-        // still not outlive the warm: the default limits apply.
+        // A hung helper must not outlive the warm: the default limits apply.
         limits: budget::Limits::resolve(&root, None, None),
     };
     let scan = incremental_sites(&idx, &root, &candidates, |changed| {
@@ -5806,6 +6108,24 @@ fn run_scan_incremental(
     } else {
         scan.sites
     };
+    // What the change adds, line by line, for the construction rules that
+    // block only what a change introduces. A diff git cannot give leaves
+    // those rules advisory: it narrows the gate, never widens it.
+    let added = match &resolved {
+        Ok(cs) if changed_only => match changed::added_lines(path, cs) {
+            Ok(a) => Some(a),
+            Err(e) => {
+                progress.suspend(|| {
+                    eprintln!(
+                        "note: the lines this change adds are unavailable from git ({e:#}); \
+                         rules gated on an introduced site stay advisory"
+                    )
+                });
+                None
+            }
+        },
+        _ => None,
+    };
     progress::step(&progress, "Resolving findings");
     let (findings, mut items, sites, specs, server, empty_api_corpus, judgments) =
         findings_from_sites(
@@ -5819,6 +6139,7 @@ fn run_scan_incremental(
             tiers,
             Some(path),
             true,
+            added.as_ref(),
             &progress,
         )?;
     // The content lane is cheap (one regex pass over the tree) and its rules
@@ -5954,6 +6275,7 @@ fn run_scan_incremental(
         scan.repo_cfg.retrieval.clone(),
         scan.dependencies_uninstalled.clone(),
         render::GatedOperation::from_hook(hook),
+        true,
     )
 }
 
@@ -6202,6 +6524,7 @@ fn run_report(
                 tiers,
                 Some(path),
                 false,
+                None,
                 &indicatif::ProgressBar::hidden(),
             )?;
         (findings, sites)
@@ -7974,6 +8297,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 run_scan(
                     &store,
                     &keyset,
+                    &cfg.index_dir,
                     &state_path,
                     &path,
                     retrieved.as_deref(),
@@ -10585,6 +10909,7 @@ mod tests {
             files: vec!["pkg0/f.go".to_string()],
             source: "test".to_string(),
             dirty: Vec::new(),
+            base: changed::Base::Unknown,
         });
         // A fresh index per pass, so every walked file is stale in each.
         let requested = |changed_only: bool| {
@@ -11161,6 +11486,7 @@ mod tests {
             suppressed: false,
             gate_exempt: false,
             factors: Vec::new(),
+            provenance: Default::default(),
         }
     }
 

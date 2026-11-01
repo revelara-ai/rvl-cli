@@ -223,6 +223,17 @@ type RetrievedSite struct {
 	// or whole-body read built here (bounds.go). Additive default-carrying
 	// field within the v2 packet train — not a schema bump.
 	SiteKind string `json:"site_kind,omitempty"`
+	// Guard is the condition of the innermost if statement whose branch
+	// holds the site, as written, and `!(cond)` in its else branch. Set on a
+	// construction_fields site only (construction.go): a TLS setting made
+	// under `if opts.Insecure` is the user's opt-out, not the code's default.
+	// Absent when no if in the function holds it.
+	Guard string `json:"guard,omitempty"`
+	// GuardParams are the parameters of the function holding the site that
+	// Guard reads by bare name, sorted: `if insecure` on the caller's
+	// argument is an opt-out, on a local it is not. Absent when there are
+	// none.
+	GuardParams []string `json:"guard_params,omitempty"`
 }
 
 // --- G3 background-job registration surfaces ---
@@ -1280,6 +1291,8 @@ func discoverModules(root string) []string {
 func modulePaths(moduleDirs []string) []string {
 	var paths []string
 	for _, dir := range moduleDirs {
+		// #nosec G304 -- dir is a module of the repository being scanned, and
+		// reading that repository is what this helper is for.
 		b, err := os.ReadFile(filepath.Join(dir, "go.mod"))
 		if err != nil {
 			continue

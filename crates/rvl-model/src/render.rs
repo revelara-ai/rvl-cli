@@ -18,6 +18,8 @@ use rvl_core::Snippet;
 
 /// The cap on the site snippet, a callee definition and an enclosing function.
 pub const SNIPPET_MAX_CHARS: usize = 6000;
+/// The lines either side of the site line in its snippet window.
+pub const SNIPPET_RADIUS: usize = 10;
 /// The cap on each client construction.
 pub const CONSTRUCTION_MAX_CHARS: usize = 1500;
 /// The cap on each caller.
@@ -129,6 +131,30 @@ impl From<&rvl_core::Site> for SitePacket {
     }
 }
 
+/// The site snippet of a file, in the form the model reads: the lines
+/// [`SNIPPET_RADIUS`] either side of the 1-based `line`, clamped to the file,
+/// each under its number, the site line marked: ` 40 | ...`, `> 41 | ...`, a
+/// number wider than 3 digits widening its line, `>1234 | ...`. The file is
+/// split on `\n` alone, so a CRLF line keeps its `\r`, and a final newline
+/// gives an empty last line. A line outside the file centers the window on
+/// line 1 and marks nothing.
+pub fn snippet_window(source: &str, line: usize) -> String {
+    let all: Vec<&str> = source.split('\n').collect();
+    let center = if line < 1 || line > all.len() {
+        1
+    } else {
+        line
+    };
+    let start = center.saturating_sub(SNIPPET_RADIUS).max(1);
+    let end = (center + SNIPPET_RADIUS).min(all.len());
+    let mut out = String::new();
+    for n in start..=end {
+        let marker = if n == line { '>' } else { ' ' };
+        out.push_str(&format!("{marker}{n:>3} | {}\n", all[n - 1]));
+    }
+    out.trim_end_matches('\n').to_string()
+}
+
 /// The import block of a file, in the form the model reads: each import
 /// line under its 1-based line number, `   3 | import (`, with the lines a
 /// statement continues onto (a Go `import (` block, a parenthesized Python
@@ -160,6 +186,72 @@ pub fn imports_block(file: &str, source: &str) -> String {
         }
     }
     out.join("\n")
+}
+
+/// Lines of a callee definition shown.
+pub const DEFINITION_MAX_LINES: usize = 40;
+
+/// Names that appear with parentheses on almost every line and never name a
+/// callee worth showing.
+const CALL_NOISE: [&str; 34] = [
+    "if", "for", "while", "switch", "return", "range", "catch", "max", "min", "len", "print",
+    "str", "int", "float", "list", "dict", "set", "tuple", "bool", "make", "new", "append", "fmt",
+    "log", "await", "defer", "go", "func", "function", "def", "assert", "super", "self", "this",
+];
+
+/// A pattern in Go's RE2 syntax, compiled with Go's meaning: there `\s` is
+/// `[\t\n\f\r ]` and `\w` is `[0-9A-Za-z_]`, where the regex crate's are
+/// Unicode (and its ASCII `\s` has `\v`). A `\w` inside a class becomes a
+/// nested class, which is the same union.
+fn re2(pattern: &str) -> regex::Regex {
+    let pattern = pattern
+        .replace(r"\s", r"[\t\n\f\r ]")
+        .replace(r"\w", "[0-9A-Za-z_]");
+    regex::Regex::new(&pattern).expect("a valid pattern")
+}
+
+/// The definition of the callee at a site, in the form the model reads: in the
+/// same file, the definition of a name called on the site line (1-based), and
+/// the `DEFINITION_MAX_LINES` lines from its first line, each under its
+/// number, `  12 | def fetch(url):`. The rightmost call on the line is tried
+/// first: in `out = self._call_once(prompt)` that is `_call_once`. Definitions
+/// are found by their first line: a Python `def`, a Go `func` (with or without
+/// a receiver), a JavaScript/TypeScript `function` or `const`/`let`/`var`
+/// binding, a Rust `fn`, and a Java/C#-style method header; the site line
+/// itself is not one. A name defined in another file, or a line out of the
+/// file, gives `None`.
+///
+/// The file is split on `\n` alone, so a CRLF line keeps its `\r`.
+pub fn callee_definition(source: &str, line: usize) -> Option<(String, String)> {
+    static CALL_NAME: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let call_name = CALL_NAME.get_or_init(|| re2(r"([A-Za-z_][A-Za-z0-9_]*)\s*\("));
+    let all: Vec<&str> = source.split('\n').collect();
+    if line < 1 || line > all.len() {
+        return None;
+    }
+    let mut names: Vec<&str> = Vec::new();
+    for m in call_name.captures_iter(all[line - 1]) {
+        let name = m.get(1).expect("the name group").as_str();
+        if !CALL_NOISE.contains(&name) && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    for name in names.into_iter().rev() {
+        let name_re = regex::escape(name);
+        let def = re2(&format!(
+            r"^\s*(async\s+)?(def|fn|pub\s+fn|pub\(crate\)\s+fn|function\*?|func(\s*\([^)]*\))?)\s+{name_re}\s*[(<\[]|^\s*(export\s+)?(const|let|var)\s+{name_re}\s*(:\s*[^=]+)?=|^\s*((public|private|protected|internal|static|final|async|override|virtual|abstract)\s+)*[\w<>\[\],.?]+\s+{name_re}\s*\([^;]*$"
+        ));
+        let Some(at) = (0..all.len()).find(|&at| at != line - 1 && def.is_match(all[at])) else {
+            continue;
+        };
+        let end = (at + DEFINITION_MAX_LINES).min(all.len());
+        let mut block = String::new();
+        for (n, text) in all.iter().enumerate().take(end).skip(at) {
+            block.push_str(&format!("{:>4} | {text}\n", n + 1));
+        }
+        return Some((name.to_string(), block.trim_end_matches('\n').to_string()));
+    }
+    None
 }
 
 /// How a language writes an import statement.
@@ -505,6 +597,95 @@ mod tests {
                 "Constant arguments: 1=5, timeout=3, =x".into()
             ]
         );
+    }
+
+    /// A file of `n` lines, `l1` to `ln`, with a final newline.
+    fn numbered_file(n: usize) -> String {
+        (1..=n).map(|i| format!("l{i}\n")).collect()
+    }
+
+    /// The window of lines `start..=end` of [`numbered_file`], `site` marked.
+    fn numbered_window(start: usize, end: usize, site: usize) -> String {
+        (start..=end)
+            .map(|i| {
+                let marker = if i == site { '>' } else { ' ' };
+                format!("{marker}{i:>3} | l{i}")
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_site_snippet_is_the_window_the_model_reads() {
+        let file = numbered_file(40);
+        // Mid-file: ten lines either side, the site line marked.
+        let mid = snippet_window(&file, 20);
+        assert_eq!(mid, numbered_window(10, 30, 20));
+        assert!(mid.starts_with("  10 | l10\n"));
+        assert!(mid.contains("\n> 20 | l20\n"));
+        // Line 1: the window clamps to the start of the file.
+        assert_eq!(snippet_window(&file, 1), numbered_window(1, 11, 1));
+        // The last line, and the empty line its final newline gives.
+        assert_eq!(
+            snippet_window(&file, 40),
+            numbered_window(30, 40, 40) + "\n  41 | "
+        );
+        assert_eq!(
+            snippet_window(&file, 41),
+            numbered_window(31, 40, 0) + "\n> 41 | "
+        );
+        // Past the end: centered on line 1, nothing marked.
+        assert_eq!(snippet_window(&file, 42), numbered_window(1, 11, 0));
+        assert_eq!(snippet_window(&file, 0), numbered_window(1, 11, 0));
+        // A 4-digit line widens its own line only.
+        let long = numbered_file(1005);
+        let w = snippet_window(&long, 1000);
+        assert_eq!(
+            w,
+            numbered_window(990, 1006, 1000).replace(" 1006 | l1006", " 1006 | ")
+        );
+        assert!(w.starts_with(" 990 | l990\n"));
+        assert!(w.contains("\n 999 | l999\n>1000 | l1000\n 1001 | l1001\n"));
+        // CRLF: each line keeps its \r.
+        let crlf = "a\r\nb\r\nc\r\n";
+        assert_eq!(
+            snippet_window(crlf, 2),
+            "   1 | a\r\n>  2 | b\r\n   3 | c\r\n   4 | "
+        );
+    }
+
+    #[test]
+    fn a_site_snippet_has_numbered_rows_and_a_marked_line() {
+        let mut lines: Vec<String> = (1..=556).map(|i| format!("// {i}")).collect();
+        lines.extend(
+            [
+                "\t\t},",
+                "\t}",
+                "}",
+                "",
+                "func (p *Worker) a() {}",
+                "",
+                "func (p *Worker) b() {}",
+                "",
+                "// pollPeers polls.",
+                "func (p *Worker) pollPeers() {",
+                "\tticker := time.NewTicker(p.config.PollInterval)",
+                "\tdefer ticker.Stop()",
+            ]
+            .map(String::from),
+        );
+        lines.extend((569..=600).map(|i| format!("\t\t\t// {i}")));
+        let w = snippet_window(&lines.join("\n"), 567);
+        let rows: Vec<&str> = w.lines().collect();
+        assert_eq!(rows.len(), 21);
+        assert_eq!(rows[0], " 557 | \t\t},");
+        assert_eq!(rows[9], " 566 | func (p *Worker) pollPeers() {");
+        assert_eq!(
+            rows[10],
+            ">567 | \tticker := time.NewTicker(p.config.PollInterval)"
+        );
+        assert_eq!(rows[11], " 568 | \tdefer ticker.Stop()");
+        assert_eq!(rows[20], " 577 | \t\t\t// 577");
     }
 
     #[test]

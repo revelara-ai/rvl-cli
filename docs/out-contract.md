@@ -310,7 +310,8 @@ The orchestrator uses it to:
   `findings`, class `model.<control>`. Nothing in `sites` or `undecided`
   changes because of it.
 - `exit` duplicates the process exit code so a consumer holding only the file
-  knows whether the gate fired (`0` clean, `3` blocking).
+  knows whether the gate fired (`0` clean, `3` blocking, `4` an
+  `--incremental` scan that read no code because its code went unread).
 
 ## Compatibility
 
@@ -334,6 +335,13 @@ The orchestrator uses it to:
   no factor for the control, and when the cache predates the section. A
   document from a release that does not write the field has no `factors`
   key: read that as "not reported", not as "no factors".
+- `findings[].source_kind`, `findings[].source_refs` and
+  `findings[].source_note` say what the row's judgment was authored from:
+  the kind (`pattern` | `incident` | `documentation`), the public pattern
+  UUIDs or incident short names, and a note, as the spec cache's judgment
+  gives them. Each is absent when empty, which includes every row with no
+  judgment. They are display only: `severity`, the gate and `exit` never
+  read them.
 - `findings[].subject` is what the row is about, in the shape the server's
   scan submission reads (`{"kind", "value"}`). An orchestrator that submits
   an engine row copies it to the finding unchanged, so that the identity of
