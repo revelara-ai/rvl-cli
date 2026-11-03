@@ -98,7 +98,10 @@ you ran.
 
 When the helper that ran has a shipped sibling (a bundled helper, otherwise
 the embedded copy), the scan compares their content versions and adds one
-line to `COVERAGE` if they do not agree:
+line to `COVERAGE` if they do not agree. `goindex` has no embedded copy, so
+its last reference is the `helpers/goindex` source the `rvl` binary was built
+beside: a source build with only an old `goindex` on `PATH` still gets the
+line, rather than a silent `Go 0 sites`.
 
 ```text
   retrievers: Python /home/u/.local/bin/pyindex.py (bundled)
@@ -254,11 +257,14 @@ Python attribute, a TypeScript options property),
 `provenance.client_type_resolved` is `false`.
 
 A `goindex` field site and a `pyindex` construction site also have `guard`:
-the condition of the innermost `if` whose branch holds the setting, and its
-negation in the else branch. `goindex` writes it as written
-(`t.Insecure == true`, `!(<cond>)`). `pyindex` writes it unparsed
-(`not verify`, `not (<cond>)`), and reads the test of `X if cond else Y` the
-same way. It is absent when no `if` in the function holds the setting. The
+the condition of each `if` whose branch holds the setting, and its negation
+in the else branch. `goindex` writes it as written (`t.Insecure == true`,
+`!(<cond>)`). `pyindex` writes it unparsed (`not verify`, `not (<cond>)`),
+and reads the test of `X if cond else Y` the same way. Under nested `if`s it
+is their conjunction, outermost first, each in parentheses:
+`(o.Insecure) && (ok)` for a setting under `if t, ok := rt.(*http.Transport);
+ok` inside `if o.Insecure`, `(a) and (b)` in Python. It is absent when no
+`if` in the function holds the setting. The
 walk stops at a function literal, a `def` or a `lambda`, since a closure built
 under an `if` can run anywhere. `guard_params` lists the parameters of that
 function the condition reads by bare name, sorted: `["verify"]` for
@@ -299,8 +305,11 @@ DES, 3DES, RC4 or ECB cipher name).
   local server is the common case.
 - A setting that turns verification off is judged in its context.
   `InsecureSkipVerify: true` satisfies when the same `tls.Config` sets
-  `VerifyPeerCertificate` or `VerifyConnection`: in the literal, or by an
-  assignment to the same receiver in the function. Then only Go's default
+  `VerifyPeerCertificate` or `VerifyConnection`: in the literal, or, for an
+  assignment, by an assignment to the same receiver in the function or in
+  the literal the receiver is built from there (`config := &tls.Config{...,
+  VerifyPeerCertificate: c.verifyPeerCert}`, then `config.InsecureSkipVerify
+  = true` when a pinned chain is configured). Then only Go's default
   verification is skipped, and the callback checks the peer in its place.
   When the site's `guard` tests an option, the setting is the user's opt-out:
   it still violates, with the reason `disabled behind an option` and severity
@@ -315,6 +324,16 @@ DES, 3DES, RC4 or ECB cipher name).
     opt-out, as `requests`' `verify=` is.
   - A conjunction one of whose terms is one of the above:
     `url.startswith("https://") and not verify`, `cfg.Insecure && debug`.
+
+  The option's name, the last segment of its path, must also say that it
+  opts out of verification: set, a name with `insecure`, `skip`, `disable`,
+  `noverify`, `unverified`, `unsafe` or `ignore` (`opts.Insecure`,
+  `insecure_skip_tls_verify`, `disable_ssl_validation`); unset, a name with
+  `verif`, `validat` or `check` (`!conn.SSLVerify`, `not validate_certs`),
+  case and underscores aside. An option that turns TLS on (`if m.IsHttps`,
+  `if e.RequireTLS`) when the only TLS it turns on skips verification is the
+  insecure mode itself, not an opt-out of a verified one, so the setting
+  keeps the rule's severity.
 
   A local, even one read from the environment, a call, a comparison with
   anything but a boolean, and a disjunction are not options. The settings
@@ -341,7 +360,30 @@ change`, the fix, and the `scanner.waivers` entry that accepts it. Every
 other violation of the rule, the ones already at the base and all of them
 in a full scan, is shown at its severity and does not block. A pre-push from
 a branch with no upstream and no base ref has no single base, so there no
-line is added. A `gate` value rvl does not know never blocks, and in the
+line is added.
+
+With `gate: service`, a violation blocks wherever `gate: introduced` blocks
+it, and, in a repository rvl reads as a service, at the rule's severity
+`high` wherever it is, in a full scan too. Such a violation is a row with the
+reason `in a service (...)`, which names the deployment manifest and the
+server entry point the repository was read as a service from, the fix and
+the `scanner.waivers` entry. rvl reads a repository as a service when, outside
+its examples, tests, fixtures and docs, it has both a server entry point (an
+HTTP or gRPC server or a listener in Go, Python, JavaScript or TypeScript,
+Rust, Java or Kotlin, or C#) and a deployment manifest (a Kubernetes
+Deployment, StatefulSet or DaemonSet, a Helm `Chart.yaml`, a Dockerfile with
+`EXPOSE`, or a Procfile `web` process), and no tool marker. A tool marker is a
+root README that calls the repository a penetration testing, red team,
+exploit, vulnerability or port scanning tool, an intercepting proxy, a
+reverse shell, a netcat or a diagnostic tool, or a payload directory such as
+`pocs/` or `exploits/`. A security tool disables verification on purpose, so
+a marker wins over every service signal. A violation in a directory that holds
+what a person runs (`cli/`, `tools/`, `hack/`, `scripts/`, `diagnostics/`,
+`debug/`) or in an example, test or docs directory is not in the service: a
+service's own CLI may skip verification to inspect a peer. In a tool, a
+library or a repository rvl cannot read, the gate is `introduced`.
+
+A `gate` value rvl does not know never blocks, and in the
 config lane any `gate` makes the rule advisory: no other lane implements
 one. The rules the spec producer is asked to publish, with a
 violating and an allowed case for each, are in

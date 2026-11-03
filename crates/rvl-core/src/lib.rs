@@ -7,6 +7,7 @@
 //! costs compiler-frontend work and no reliability judgement.
 
 pub mod authoring;
+pub mod civil;
 pub mod flag;
 pub mod redact;
 

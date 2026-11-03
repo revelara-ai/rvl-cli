@@ -80,7 +80,7 @@ jobs:
 
       # Installed from PyPI, not run in the Semgrep container: the container
       # runs as root and leaves files a self-hosted runner cannot clean.
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -149,6 +149,9 @@ jobs:
           persist-credentials: false
 
       - name: Install Rust toolchain
+        # rustup's documented installer, over https with TLS 1.2 or later, run only
+        # on a runner without rustup. Pinning its checksum is a follow-up.
+        # nosemgrep: gha-curl-pipe-shell
         run: |
           # As in ci.yml: the self-hosted fleet may not have rustup.
           if ! command -v rustup >/dev/null 2>&1; then

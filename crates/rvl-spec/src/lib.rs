@@ -810,7 +810,8 @@ pub struct ConfigKeySpec {
     #[serde(default)]
     pub fix: String,
     /// When a violation may block: empty, by its severity alone;
-    /// [`GATE_INTRODUCED`], only where a change introduces it. A value this
+    /// [`GATE_INTRODUCED`], only where a change introduces it;
+    /// [`GATE_SERVICE`], there and in a service repository. A value this
     /// binary does not know never blocks, so a gate added by a newer scanner
     /// degrades to advisory rather than to blocking every finding.
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -821,6 +822,13 @@ pub struct ConfigKeySpec {
 /// change-scoped scan, and only at a site the change adds. The same rule's
 /// violations that already exist stay advisory.
 pub const GATE_INTRODUCED: &str = "introduced";
+
+/// The [`ConfigKeySpec::gate`] that blocks what [`GATE_INTRODUCED`] blocks
+/// and, in a repository rvl reads as a service (a server entry point and a
+/// deployment manifest, no tool marker), every violation at severity `high`,
+/// the ones already there included. In a tool, a library or a repository it
+/// cannot tell, it is [`GATE_INTRODUCED`].
+pub const GATE_SERVICE: &str = "service";
 
 /// The `kind` of a [`ServerSpec`]: route paths that count as a health-check
 /// endpoint (RC-020).
@@ -1312,13 +1320,10 @@ impl SpecCache {
         // No confidence to compare: the overlay's entry for a control
         // replaces the baseline's.
         self.control_factors.extend(other.control_factors);
-        // An overlay frame replaces the baseline's for its control and habitat.
+        // An overlay frame replaces the baseline's for its control and frame
+        // id; a control's named frame sits beside its main frame.
         for f in other.frames {
-            match self
-                .frames
-                .iter_mut()
-                .find(|e| e.control == f.control && e.habitat == f.habitat)
-            {
+            match self.frames.iter_mut().find(|e| e.same_frame(&f)) {
                 Some(existing) => *existing = f,
                 None => self.frames.push(f),
             }
@@ -2053,6 +2058,30 @@ mod tests {
         assert_eq!(
             c.served_bound(&repo(&["net/http.Server"])),
             ServedBound::None
+        );
+    }
+
+    #[test]
+    fn merge_keys_frames_by_control_and_frame_id() {
+        let frames = |json: &str| SpecCache::load(json).unwrap();
+        let mut base = frames(
+            r#"{"apis":[],"frames":[
+            {"control":"RC-006","version":"v1","habitat":"repository","question":"Main?"}]}"#,
+        );
+        base.merge(frames(
+            r#"{"apis":[],"frames":[
+            {"control":"RC-006","frame":"runbook-currency","version":"v1","habitat":"repository","question":"Current?"},
+            {"control":"RC-006","version":"v2","habitat":"repository","question":"Main again?"}]}"#,
+        ));
+        let got: Vec<(&str, &str, &str)> = base
+            .frames()
+            .iter()
+            .map(|f| (f.control.as_str(), f.frame.as_str(), f.version.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [("RC-006", "", "v2"), ("RC-006", "runbook-currency", "v1")],
+            "the overlay's main frame replaces the main frame; the named frame sits beside it"
         );
     }
 

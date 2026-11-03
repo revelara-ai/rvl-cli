@@ -948,6 +948,18 @@ fn triage_to_findings(
         .iter()
         .map(|it| {
             let ck = &it.class;
+            let site = it
+                .example_sites
+                .first()
+                .cloned()
+                .unwrap_or_else(|| format!("{} sites", it.site_count));
+            // A class with no located site (a repo-wide emission gap) is one
+            // row at its one descriptive site.
+            let sites = if it.sites.is_empty() {
+                vec![site.clone()]
+            } else {
+                it.sites.clone()
+            };
             // The id must be unique per rendered class. ClassKey distinguishes
             // by reason too (e.g. "no bound anywhere" vs "only phase bounds"),
             // so the reason belongs in the id key or distinct classes collide.
@@ -958,11 +970,7 @@ fn triage_to_findings(
             let short = ck.client_type.rsplit('/').next().unwrap_or(&ck.client_type);
             render::Finding {
                 id: render::finding_id(&key),
-                site: it
-                    .example_sites
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| format!("{} sites", it.site_count)),
+                site,
                 // What the LIBRARY does with no explicit bound is spec
                 // knowledge, so the sentence is derived from the spec rather
                 // than asserted. No spec, or a spec that never
@@ -991,6 +999,7 @@ fn triage_to_findings(
                 fix: it.fix.clone(),
                 site_count: it.site_count,
                 example_sites: it.example_sites.clone(),
+                sites,
                 // The waiver key: the readable class key `client_type.method`.
                 // Matched against `.revelara.yaml` waivers; written by suppress.
                 class_rule: format!("{}.{}", ck.client_type, ck.method),
@@ -1027,9 +1036,10 @@ fn structure_to_findings(findings: &[rvl_structure::StructureFinding]) -> Vec<re
         .filter(|f| f.verdict == rvl_core::Verdict::Violates)
         .map(|f| {
             let class_rule = format!("repo_structure.{}", f.control);
+            let site = f.evidence.first().cloned().unwrap_or_else(|| "repo".into());
             render::Finding {
                 id: render::finding_id(&class_rule),
-                site: f.evidence.first().cloned().unwrap_or_else(|| "repo".into()),
+                site: site.clone(),
                 description: format!("{} \u{2014} {}", f.control_name, f.reason),
                 // "surface" + medium/low severity + zero incident counts is
                 // exactly the Advisory cell of render::classify. Structure
@@ -1043,6 +1053,11 @@ fn structure_to_findings(findings: &[rvl_structure::StructureFinding]) -> Vec<re
                 fix: f.fix.clone(),
                 site_count: f.evidence.len().max(1),
                 example_sites: f.evidence.clone(),
+                sites: if f.evidence.is_empty() {
+                    vec![site.clone()]
+                } else {
+                    f.evidence.clone()
+                },
                 class_rule,
                 suppressed: false,
                 gate_exempt: false,
@@ -1074,7 +1089,7 @@ fn resolve_structure_lane(retrieved: Option<&Path>, stream: &str, path: &Path) -
     let Some(facts) = facts else {
         return StructureLane::default();
     };
-    let verdicts = rvl_structure::evaluate(&facts);
+    let verdicts = rvl_structure::evaluate(&facts, &rvl_cache::today_utc());
     StructureLane {
         ladder: structure_to_findings(&verdicts),
         rows: verdicts
@@ -1124,13 +1139,14 @@ fn server_to_findings(
         .filter(|f| f.verdict == rvl_core::Verdict::Violates)
         .map(|f| {
             let class_rule = format!("server_entry.{}", f.control);
+            let site = f
+                .evidence
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "server".into());
             render::Finding {
                 id: render::finding_id(&class_rule),
-                site: f
-                    .evidence
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "server".into()),
+                site: site.clone(),
                 description: format!("{} \u{2014} {}", f.control_name, f.reason),
                 // "surface" + medium severity + zero incident counts is the
                 // Advisory cell of render::classify, same as the structure
@@ -1143,6 +1159,11 @@ fn server_to_findings(
                 fix: f.fix.clone(),
                 site_count: f.evidence.len().max(1),
                 example_sites: f.evidence.clone(),
+                sites: if f.evidence.is_empty() {
+                    vec![site.clone()]
+                } else {
+                    f.evidence.clone()
+                },
                 class_rule,
                 suppressed: false,
                 gate_exempt: false,
@@ -1173,9 +1194,15 @@ fn liveness_handler_finding(
 ) -> Option<render::Finding> {
     use rvl_propagate::probe_handler;
     let class = probe_handler::class_of(&probe_handler::join(probes, routes))?;
+    let site = class.sites.first().cloned().unwrap_or_default();
     Some(render::Finding {
         id: render::finding_id(probe_handler::CLASS_RULE),
-        site: class.sites.first().cloned().unwrap_or_default(),
+        sites: if class.sites.is_empty() {
+            vec![site.clone()]
+        } else {
+            class.sites.clone()
+        },
+        site,
         description: class.description,
         disposition: "surface".into(),
         severity: probe_handler::SEVERITY.into(),
@@ -1867,10 +1894,11 @@ fn helper_content_version(helper: &ResolvedHelper) -> Option<String> {
 /// same" or "nothing to compare against".
 ///
 /// The shipped sibling is the bundled helper when one exists, otherwise the
-/// copy embedded in this binary. A helper resolved from one of those slots is
-/// its own reference, with one exception: a BUNDLED script still has an
-/// embedded sibling, and that pair is the one that actually went stale in the
-/// field. `make install` puts pyindex.py beside rvl, a later build of rvl
+/// copy embedded in this binary, otherwise the goindex source this binary was
+/// built from ([`built_from_version`]). A helper resolved from one of the first
+/// two slots is its own reference, with one exception: a BUNDLED helper is
+/// still compared with the embedded copy or the built-from source, and that
+/// pair is the one that actually went stale in the field. `make install` puts pyindex.py beside rvl, a later build of rvl
 /// replaces only the binary, and the adjacent script outranks the newer one
 /// carried inside it.
 ///
@@ -1891,12 +1919,32 @@ fn helper_drift(lang: Lang, ran: &ResolvedHelper) -> Option<String> {
             helper_content_version(&b)?,
             format!("the bundled {}", b.path.display()),
         ),
-        _ => (
-            helper_drift::content_version(embedded_for(lang)?.contents.as_bytes()),
-            format!("the copy embedded in this {BIN}"),
-        ),
+        _ => match embedded_for(lang) {
+            Some(embedded) => (
+                helper_drift::content_version(embedded.contents.as_bytes()),
+                format!("the copy embedded in this {BIN}"),
+            ),
+            None => (
+                built_from_version(lang)?.to_string(),
+                format!(
+                    "the {} source this {BIN} was built from",
+                    lang.helper_base()
+                ),
+            ),
+        },
     };
     helper_drift::describe(helper_content_version(ran).as_deref(), &shipped, &label)
+}
+
+/// The content version of the native helper source this binary was built
+/// beside, hashed by build.rs. goindex is neither embedded nor, on a source
+/// build, bundled, so without this a goindex on PATH had no sibling and an old
+/// one scanned silently: a stale goindex reported 0 Go sites with no warning.
+fn built_from_version(lang: Lang) -> Option<&'static str> {
+    match lang {
+        Lang::Go => option_env!("RVL_GOINDEX_CONTENT_VERSION"),
+        _ => None,
+    }
 }
 
 /// Locate the retriever helper for `lang`, failing closed with actionable
@@ -3778,7 +3826,7 @@ fn findings_from_sites(
     // config that skips verification, a DES cipher, a literal password in a
     // DSN), judged by config-key specs. Violations only, keyed
     // `construction.<rule key>`. The site keeps its deadline verdict too.
-    items.extend(construction_items(&sites, &cache, added));
+    items.extend(construction_items(&sites, &cache, added, repo_root));
     Ok((
         findings,
         items,
@@ -3816,6 +3864,7 @@ fn misuse_items(
             provenance: Default::default(),
             site_count: f.occurrences,
             example_sites: f.evidence.into_iter().take(3).collect(),
+            sites: f.sites,
             gate_exempt: false,
         })
         .collect()
@@ -3844,7 +3893,8 @@ fn unsized_items(
             severity: f.severity.to_string(),
             fix: f.fix,
             site_count: f.evidence.len().max(1),
-            example_sites: f.evidence.into_iter().take(3).collect(),
+            example_sites: f.evidence.iter().take(3).cloned().collect(),
+            sites: f.evidence,
             control: f.control,
             provenance: Default::default(),
             gate_exempt: false,
@@ -3865,12 +3915,28 @@ fn unsized_items(
 /// whose row names the fix and the waiver; every other violation of the rule,
 /// and all of them when `added` is None (no change-scoped scan), is shown and
 /// exempt from the gate. An opt-out behind an option is already `medium`.
+///
+/// Under `service`, the rule blocks what `introduced` blocks, and when
+/// `repo_root` reads as a service ([`rvl_structure::repo_kind`]) every other
+/// violation at severity `high` too, as a class whose row says what the
+/// repository was read as a service from. The tree is read only when such a
+/// rule has a violation.
 fn construction_items(
     sites: &[rvl_core::Site],
     specs: &rvl_spec::SpecCache,
     added: Option<&changed::AddedLines>,
+    repo_root: Option<&std::path::Path>,
 ) -> Vec<rvl_triage::TriagedItem> {
     use rvl_config::construction::Gate;
+    let kind = std::cell::OnceCell::new();
+    let service = || {
+        kind.get_or_init(|| {
+            repo_root
+                .map(rvl_structure::repo_kind)
+                .filter(|k| k.kind == rvl_structure::RepoKind::Service)
+        })
+        .as_ref()
+    };
     let introduced = |f: &rvl_config::construction::SiteFinding| {
         let Some((file, line)) = f.site.rsplit_once(':') else {
             return false;
@@ -3887,8 +3953,19 @@ fn construction_items(
         let phrase = config_lane::rule_phrase(&f.reason);
         let (rule, exempt) = match rvl_config::construction::gate(specs, &f.key) {
             Gate::Severity => (phrase.to_string(), false),
-            Gate::Introduced if introduced(&f) => (introduced_reason(&f, phrase), false),
-            Gate::Introduced | Gate::Advisory => (phrase.to_string(), true),
+            Gate::Introduced | Gate::Service if introduced(&f) => {
+                (introduced_reason(&f, phrase), false)
+            }
+            Gate::Service
+                if f.severity == "high"
+                    && f.site
+                        .rsplit_once(':')
+                        .is_some_and(|(file, _)| rvl_structure::in_service_code(file))
+                    && service().is_some() =>
+            {
+                (service_reason(&f, phrase, service().unwrap()), false)
+            }
+            Gate::Introduced | Gate::Service | Gate::Advisory => (phrase.to_string(), true),
         };
         let class = classes.entry((f.key.clone(), rule)).or_default();
         class.0 = exempt;
@@ -3917,6 +3994,7 @@ fn construction_items(
                 provenance: Default::default(),
                 site_count: found.len(),
                 example_sites: found.iter().take(3).map(|f| f.site.clone()).collect(),
+                sites: found.iter().map(|f| f.site.clone()).collect(),
                 gate_exempt,
             }
         })
@@ -3929,6 +4007,25 @@ fn introduced_reason(f: &rvl_config::construction::SiteFinding, phrase: &str) ->
     format!(
         "introduced by this change ({phrase}); fix: {}; or waive it under scanner.waivers \
          in .revelara.yaml: {{matcher: \"{}.{}\", paths: [\"<file glob>\"], reason: \"<why>\"}}",
+        f.fix,
+        rvl_config::construction::FORMAT,
+        f.key
+    )
+}
+
+/// The reason of a violation that blocks because the repository is a
+/// service: what it is, what the repository was read as a service from, the
+/// fix and the waiver.
+fn service_reason(
+    f: &rvl_config::construction::SiteFinding,
+    phrase: &str,
+    kind: &rvl_structure::RepoKindFacts,
+) -> String {
+    format!(
+        "in a service ({phrase}; read as a service from {}); fix: {}; or waive it under \
+         scanner.waivers in .revelara.yaml: {{matcher: \"{}.{}\", paths: [\"<file glob>\"], \
+         reason: \"<why>\"}}",
+        kind.evidence.join(", "),
         f.fix,
         rvl_config::construction::FORMAT,
         f.key
@@ -3971,9 +4068,35 @@ mod construction_gate_tests {
         gate: &str,
         added: Option<&changed::AddedLines>,
     ) -> Vec<render::Finding> {
-        let specs = specs(gate);
-        triage_to_findings(&construction_items(sites, &specs, added), Some(&specs))
+        in_repo(sites, gate, added, None)
     }
+
+    fn in_repo(
+        sites: &[rvl_core::Site],
+        gate: &str,
+        added: Option<&changed::AddedLines>,
+        root: Option<&std::path::Path>,
+    ) -> Vec<render::Finding> {
+        let specs = specs(gate);
+        triage_to_findings(
+            &construction_items(sites, &specs, added, root),
+            Some(&specs),
+        )
+    }
+
+    /// A repository with the given files.
+    fn tree(files: &[(&str, &str)]) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        for (path, text) in files {
+            let p = dir.path().join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, text).unwrap();
+        }
+        dir
+    }
+
+    const SERVER: &str = "package main\n\nfunc main() { http.ListenAndServe(\":8080\", nil) }\n";
+    const DEPLOYMENT: &str = "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: api\n";
 
     fn blocking(findings: &[render::Finding]) -> Vec<&render::Finding> {
         findings
@@ -4038,6 +4161,70 @@ mod construction_gate_tests {
     }
 
     #[test]
+    fn under_the_service_gate_an_existing_unconditional_skip_blocks_in_a_service() {
+        let dir = tree(&[("cmd/api/main.go", SERVER), ("deploy/api.yaml", DEPLOYMENT)]);
+        let sites = [skip(7, BARE, ""), skip(9, BARE, "opts.Insecure")];
+        for added in [None, Some(changed::AddedLines::of("tls.go", &[1]))] {
+            let found = in_repo(&sites, "service", added.as_ref(), Some(dir.path()));
+            let blocks = blocking(&found);
+            assert_eq!(blocks.len(), 1, "{added:?}: {found:#?}");
+            assert_eq!(blocks[0].site, "tls.go:7");
+            for part in [
+                "in a service (equal to true; read as a service from \
+                 Kubernetes workload: deploy/api.yaml, server entry point: cmd/api/main.go)",
+                "fix: verify the peer",
+                &format!("matcher: \"construction.{SKIP}\""),
+            ] {
+                assert!(
+                    blocks[0].description.contains(part),
+                    "{part}: {}",
+                    blocks[0].description
+                );
+            }
+            // The opt-out behind an option stays advisory in a service too.
+            let opt: Vec<_> = found.iter().filter(|f| f.site == "tls.go:9").collect();
+            assert_eq!(opt.len(), 1, "{found:#?}");
+            assert_eq!(render::classify(opt[0]), render::Section::Advisory);
+        }
+    }
+
+    /// A service's own CLI inspects a peer on purpose: its skip is not in the
+    /// service.
+    #[test]
+    fn under_the_service_gate_an_existing_skip_in_the_services_cli_does_not_block() {
+        let dir = tree(&[("cmd/api/main.go", SERVER), ("deploy/api.yaml", DEPLOYMENT)]);
+        let mut cli = skip(7, BARE, "");
+        cli.file_path = "cli/cmd/identity.go".into();
+        let found = in_repo(&[cli], "service", None, Some(dir.path()));
+        assert!(blocking(&found).is_empty(), "{found:#?}");
+        assert_eq!(found.len(), 1, "{found:#?}");
+    }
+
+    #[test]
+    fn under_the_service_gate_a_tool_or_an_unread_repo_blocks_only_what_a_change_adds() {
+        let tool = tree(&[
+            ("README.md", "A fast intranet vulnerability scanner."),
+            ("main.go", SERVER),
+            ("deploy/api.yaml", DEPLOYMENT),
+        ]);
+        let library = tree(&[("dial.go", "package dial\n")]);
+        let sites = [skip(7, BARE, ""), skip(30, BARE, "")];
+        let added = changed::AddedLines::of("tls.go", &[7]);
+        for root in [Some(tool.path()), Some(library.path()), None] {
+            let found = in_repo(&sites, "service", None, root);
+            assert!(blocking(&found).is_empty(), "{root:?}: {found:#?}");
+            let found = in_repo(&sites, "service", Some(&added), root);
+            let blocks = blocking(&found);
+            assert_eq!(blocks.len(), 1, "{root:?}: {found:#?}");
+            assert!(
+                blocks[0].description.contains("introduced by this change"),
+                "{found:#?}"
+            );
+            assert_eq!(blocks[0].site, "tls.go:7");
+        }
+    }
+
+    #[test]
     fn a_waiver_clears_an_introduced_skip() {
         let added = changed::AddedLines::of("tls.go", &[7]);
         let mut found = ladder(&[skip(7, BARE, "")], "introduced", Some(&added));
@@ -4087,7 +4274,8 @@ fn emission_items(
             control: f.control.to_string(),
             provenance: Default::default(),
             site_count: f.evidence.len().max(1),
-            example_sites: f.evidence.into_iter().take(3).collect(),
+            example_sites: f.evidence.iter().take(3).cloned().collect(),
+            sites: f.evidence,
             gate_exempt: false,
         })
         .collect()
@@ -4444,6 +4632,51 @@ fn run_scan(
     )
 }
 
+/// Judge `waivers` against each site of each ladder row, not against the row's
+/// first site: a waiver for one file must not hide the same class in another.
+/// A row with every site waived is suppressed whole. A row with some sites
+/// waived keeps its id and only the unwaived sites, and the waived sites
+/// become a suppressed row of their own, so the footer counts them. A row
+/// with no site waived is unchanged.
+fn apply_waivers(ladder: &mut Vec<render::Finding>, waivers: &[waiver::Waiver], today: &str) {
+    let mut waived_rows = Vec::new();
+    for f in ladder.iter_mut() {
+        // Every lane lists the sites of its rows: a row with none cannot be
+        // judged, and treating it as waived or as kept would both be a guess.
+        assert!(
+            !f.sites.is_empty(),
+            "ladder row {} ({}) lists no sites",
+            f.id,
+            f.class_rule
+        );
+        let (waived, kept): (Vec<String>, Vec<String>) =
+            f.sites.iter().cloned().partition(|s| {
+                waiver::is_waived(&f.class_rule, waiver::site_path(s), waivers, today)
+            });
+        if kept.is_empty() {
+            f.suppressed = true;
+        } else if !waived.is_empty() {
+            let mut rest = narrowed(f, waived);
+            rest.id = render::finding_id(&format!("{}:waived", f.id));
+            rest.suppressed = true;
+            waived_rows.push(rest);
+            *f = narrowed(f, kept);
+        }
+    }
+    ladder.extend(waived_rows);
+}
+
+/// `f` cut down to `sites`, a non-empty subset of its own.
+fn narrowed(f: &render::Finding, sites: Vec<String>) -> render::Finding {
+    render::Finding {
+        site: sites[0].clone(),
+        site_count: sites.len(),
+        example_sites: sites.iter().take(3).cloned().collect(),
+        sites,
+        ..f.clone()
+    }
+}
+
 /// What `scan` persists for `explain`/`suppress` to resolve finding ids from.
 /// The ladder prints `explain: rvl explain <id>` as a copy-pasteable hint;
 /// without this state the hint silently re-scans the CURRENT directory with
@@ -4681,12 +4914,7 @@ fn render_scan_output(
     // the footer count, kept out of BLOCKING/ADVISORY. Missing config = no-op.
     let waivers = waiver::load_waivers(&path.join(".revelara.yaml"));
     if !waivers.is_empty() {
-        let today = rvl_cache::today_utc();
-        for f in &mut ladder_findings {
-            if waiver::is_waived(&f.class_rule, waiver::site_path(&f.site), &waivers, &today) {
-                f.suppressed = true;
-            }
-        }
+        apply_waivers(&mut ladder_findings, &waivers, &rvl_cache::today_utc());
     }
 
     stamp_factors(&mut ladder_findings, specs);
@@ -11482,6 +11710,7 @@ mod tests {
             fix: String::new(),
             site_count: 3,
             example_sites: vec!["src/a.ts:12".into()],
+            sites: vec!["src/a.ts:12".into()],
             class_rule: "kysely.SelectQueryBuilder.execute".into(),
             suppressed: false,
             gate_exempt: false,

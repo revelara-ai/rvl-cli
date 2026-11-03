@@ -22,7 +22,9 @@ FIXTURE_ROOT = os.path.join(HERE, "testdata", "fixture")
 
 def _run(*args):
     """Invoke the CLI as a subprocess; return (returncode, stdout, stderr)."""
-    proc = subprocess.run(
+    # The argv is this interpreter, the script beside this file and the test's
+    # own arguments, as a list with no shell: nothing outside the test reaches it.
+    proc = subprocess.run(  # nosemgrep: dangerous-subprocess-use-audit
         [sys.executable, PYINDEX, *args],
         capture_output=True, text=True)
     return proc.returncode, proc.stdout, proc.stderr
@@ -855,6 +857,9 @@ class TestConstructionSites(unittest.TestCase):
              "url.startswith('https://') and (not verify)", ["verify"]),
             ("health_ok", 44, none,
              "url.startswith('https://') and (not verify)", ["verify"]),
+            # The conjunction of the ifs that hold it, outermost first.
+            ("nested", 63, hostname,
+             "(options.ssl_insecure) and (ctx is not None)", ["ctx"]),
             ("send", 36, none, "not verify", ["verify"]),
             ("stream_options", 30, none, "verify is False", []),
             ("verified", 53, hostname, "not (options.ssl_verify)", []),
