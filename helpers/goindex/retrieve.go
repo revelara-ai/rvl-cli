@@ -205,6 +205,11 @@ type RetrievedSite struct {
 	// attach and none of the type elsewhere speaks for it. Additive within the
 	// v2 packet train, like SiteKind.
 	ConstructionScope string `json:"client_construction_scope,omitempty"`
+	// PoolReach: the pool this call's receiver traces to, and the entry
+	// points that reach it, each a handler or a job (poolreach.go). Absent
+	// when the receiver traces to no construction. Additive within the v2
+	// packet train.
+	PoolReach []PoolReach `json:"pool_reach,omitempty"`
 	Prov         Provenance `json:"provenance"`
 
 	// ConstArgs: constant-valued arguments at this call site (schema v2).
@@ -220,7 +225,8 @@ type RetrievedSite struct {
 	// registration or worker-loop entry; "emission_point" = a G4
 	// emission aggregate; "misuse_shape" = an error-handling
 	// shape aggregate (misuse.go); "unsized_construction" = a pool, cache
-	// or whole-body read built here (bounds.go). Additive default-carrying
+	// or whole-body read built here (bounds.go); "protective_site" = a rate
+	// limiter call (protective.go). Additive default-carrying
 	// field within the v2 packet train — not a schema bump.
 	SiteKind string `json:"site_kind,omitempty"`
 	// Guard is the condition of the innermost if statement whose branch
@@ -253,6 +259,9 @@ var jobFrameworks = []struct {
 	{"github.com/robfig/cron", map[string]bool{"AddFunc": true, "AddJob": true, "Schedule": true}, "github.com/robfig/cron.Cron"},
 	{"github.com/hibiken/asynq", map[string]bool{"HandleFunc": true, "Handle": true}, "github.com/hibiken/asynq.ServeMux"},
 	{"github.com/riverqueue/river", map[string]bool{"AddWorker": true, "AddWorkerSafely": true}, "github.com/riverqueue/river"},
+	// gocron/v2 registers s.NewJob(gocron.DurationJob(d), gocron.NewTask(f)).
+	// NewTask is the row, not NewJob: the job function is its argument.
+	{"github.com/go-co-op/gocron", map[string]bool{"NewTask": true}, "github.com/go-co-op/gocron.Scheduler"},
 	{"time", map[string]bool{"NewTicker": true, "Tick": true}, "time.Ticker"},
 }
 
@@ -868,6 +877,8 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string) (sites [
 		return ordered, depth, roots, len(frontier) > 0
 	}
 
+	pools := newPoolIndex(pkgs, reach, funcs, rel)
+
 	lastRepoConfig = RepoConfig{Kind: "repo_config", Snapshot: name, Constructions: append(lastRepoConfig.Constructions, configFacts...)}
 
 	var out []RetrievedSite
@@ -1081,6 +1092,9 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string) (sites [
 							rs.ConstructionScope = "unresolved"
 						}
 					}
+					if jobType == "" && !isReader && !pkgRecv {
+						rs.PoolReach = pools.at(info, sel.X)
+					}
 					if rs.ConstructionScope == "" && rs.ClientType != "" {
 						// Assignments first: they carry the options literal a
 						// third-party constructor was called with, which is
@@ -1146,6 +1160,18 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string) (sites [
 	// Unsized-construction inventory: pools, caches and whole-body reads,
 	// stamped site_kind: "unsized_construction".
 	out = append(out, collectUnsized(pkgs, src, root, name)...)
+	// Protective-site inventory: rate limiter calls, stamped
+	// site_kind: "protective_site", from the module's files and from the test
+	// files that can reach a limiter (protective.go). A test load that fails
+	// costs the test sites only, and says so.
+	protective := collectProtective(pkgs, src, root, name, false)
+	if tpkgs, terr := loadProtectiveTests(moduleDir, pkgs); terr != nil {
+		fmt.Fprintf(os.Stderr, "goindex: protective sites in the tests of %s not read: %v\n", moduleDir, terr)
+	} else {
+		protective = append(protective, collectProtective(tpkgs, src, root, name, true)...)
+	}
+	census.ProtectiveSites = len(protective)
+	out = append(out, protective...)
 	return out, census, true, nil
 }
 

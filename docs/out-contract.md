@@ -77,9 +77,9 @@ The orchestrator uses it to:
     },
     "retrieval": [
       { "lang": "go", "calls_resolved": 18233, "candidates": 412,
-        "unretrieved": { "io.Copy": 3 } }
+        "unretrieved": { "io.Copy": 3 }, "protective_sites": 2 }
     ],
-    "structure": { "total": 6, "violates": 1, "satisfies": 3, "abstain": 1,
+    "structure": { "total": 8, "violates": 1, "satisfies": 3, "abstain": 3,
                    "not_applicable": 1 }
   },
   "sites": [
@@ -105,7 +105,14 @@ The orchestrator uses it to:
   "config_sites_overflow": 0,
   "hook_agent": null,
   "blend": null,
-  "decision_model": null
+  "decision_model": null,
+  "protective_sites": [
+    { "file": "api/limit.go", "line": 41,
+      "site": "api/limit.go:41:golang.org/x/time/rate.Limiter:Allow",
+      "class": "golang.org/x/time/rate.Limiter", "method": "Allow",
+      "mechanism": "rate_limit", "scope": "runtime",
+      "enclosing_function": "func (s *Server) limit(w http.ResponseWriter, ...) {...}" }
+  ]
 }
 ```
 
@@ -195,6 +202,9 @@ The orchestrator uses it to:
     surface (`io.Copy` is an example), and is `{}` when there is none. The counts are whole-repo even under
     `--incremental`, but a warm pass that re-parsed no file of a language has
     no row for it: absent means not measured this run, never zero.
+    `protective_sites` counts the rows of the top-level `protective_sites`
+    list the helper retrieved, test files included; it is not part of
+    `candidates`. Additive; `0` from a helper that retrieves none.
   - `dependency_trees_uninstalled`: workspaces that declare dependencies
     with no installed tree, summed across languages. Non-zero means the
     TypeScript retriever resolved those workspaces' client types from import
@@ -227,9 +237,9 @@ The orchestrator uses it to:
     It mirrors the `structure:` line of the COVERAGE block. Null when the
     lane did not run.
 - `structure` is the repo-structure lane: one eval row per control (RC-033,
-  RC-057, RC-058, RC-034, RC-070, RC-006) in that order, with the same five
-  fields as a `sites` row and no `scope`: a row is about the repository, not
-  about a file. `site_id` is always `repo`, because the lane
+  RC-057, RC-058, RC-034, RC-070, RC-006, RC-027, RC-040) in that order, with
+  the same five fields as a `sites` row and no `scope`: a row is about the
+  repository, not about a file. `site_id` is always `repo`, because the lane
   judges the repository and not a location, so `class`
   (`repo_structure.RC-XXX`) is the key of a row. Every verdict is present,
   `satisfies`, `abstain` and `not_applicable` included, and the rows are
@@ -254,6 +264,28 @@ The orchestrator uses it to:
   settings is out of scope, and the reason says so. A repository with a
   runbook directory and no runbook files keeps the weak presence-only
   `satisfies`.
+  The `RC-027` row violates when non-test service code starts a listening
+  server (a Go `package main` that calls `ListenAndServe`, `net.Listen` or a
+  gRPC `Serve`; Python `uvicorn.run`, a gunicorn config or a Flask/FastAPI
+  `app.run`; JS/TS `app.listen` or a `createServer(...).listen` chain) and
+  the tree holds no error-tracker SDK (Sentry, Bugsnag, Rollbar,
+  Honeybadger, Airbrake) in non-test source or dependency manifests and no
+  log-shipping config (fluent-bit, fluentd, vector, promtail, an
+  OpenTelemetry collector). It satisfies, partially, when service code
+  initialises a tracker and an alert rule file is committed (a
+  `PrometheusRule`, a Prometheus rule file with an `alert:` rule, or a
+  Terraform Sentry alert). It abstains otherwise: no listener, a tracker or
+  log shipping without alert rules, or a truncated walk.
+  The `RC-040` row judges a repository with a server entry point from its
+  GitHub Actions workflows and root `.gitlab-ci.yml`. It satisfies when a
+  SAST step (`semgrep ci`, CodeQL analyze, `snyk code test`, gosec, bandit,
+  or a remote reusable workflow named for sast, codeql or semgrep) runs on a
+  `pull_request` or `merge_group` workflow and fails its job on a finding.
+  It violates when the CI files run no SAST step, when SAST runs only off the
+  pull-request path, or when every SAST step on that path continues on
+  error. It abstains otherwise: no server entry point, no CI file, or a read
+  that could hide the gating step (an unparsed workflow, an opaque call, a
+  CI system it does not read).
 - `config_sites` is the config lane, one row per setting it read, whatever
   the verdict: the sites behind the `coverage.config.by_key` counts, so a
   consumer can sample them. The rows are pre-waiver engine truth. When no
@@ -303,6 +335,17 @@ The orchestrator uses it to:
   `out_of_scope`, and `block`, the BLEND section as rendered text.
   `complete: false` means the report is the deterministic half alone.
   Nothing in `findings`, `sites` or `undecided` changes because of it.
+- `protective_sites` lists each call where an in-code protective mechanism
+  decides whether work proceeds: today a Go rate limiter's `Allow`, `Wait`
+  or `Reserve` (the table is `protective_calls` in
+  `helpers/goindex/extractor_corpus.json`). One row per call: `file`,
+  `line`, `site` (the site key, `file:line:class:method`), `class` (the
+  limiter type, `golang.org/x/time/rate.Limiter`), `method`, `mechanism`
+  (`rate_limit`), `scope` (the same path-derived scope as `undecided`) and
+  `enclosing_function` (the source of the function that holds the call,
+  where the branch that refuses the work is). These are retrieval output:
+  the scan decides nothing about them, so they are never a finding, a
+  `sites` row or part of `coverage`. Empty when there is none. Additive.
 - `decision_model` is present when the repository turns the decision-model
   lane on (`scanner.decision_model: on`), null otherwise. `model_id` and
   `weights_digest` (`sha256:<hex>` of the model file) name the model;
