@@ -269,6 +269,7 @@ pub fn inventory(root: &Path) -> RepoStructure {
         sast: acc.sast,
         production_sources: Some(acc.production_sources),
         repo_kind: repo_kind::repo_kind(root),
+        admission_policy: Some(crate::policy::observe(root)),
         walk_complete: acc.walk_complete,
     }
 }

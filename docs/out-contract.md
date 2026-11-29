@@ -242,7 +242,8 @@ The orchestrator uses it to:
     It mirrors the `structure:` line of the COVERAGE block. Null when the
     lane did not run.
 - `structure` is the repo-structure lane: one eval row per control (RC-033,
-  RC-057, RC-034, RC-070, RC-006, RC-027, RC-040) in that order, with
+  RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-049, RC-045) in that
+  order, with
   the same five fields as a `sites` row and no `scope`: a row is about the
   repository, not about a file. `site_id` is always `repo`, because the lane
   judges the repository and not a location, so `class`
@@ -305,6 +306,32 @@ The orchestrator uses it to:
   error. It abstains otherwise: no server entry point, no CI file, or a read
   that could hide the gating step (an unparsed workflow, an opaque call, a
   CI system it does not read).
+  The `RC-049` and `RC-045` rows read the record's `admission_policy`
+  facts, from a walk of their own:
+
+  | fact | values |
+  | --- | --- |
+  | `k8s.delivery-workloads` | count of `*.yaml`, `*.yml` and `*.tpl` files with a `kind: Deployment`, `StatefulSet`, `DaemonSet`, `CronJob` or `Rollout` line at column 0, on a production path: no non-production path token, no vendored segment, no `integration`, `bench`, `chaos`, `deprecated`, `pkg`, `internal`, `assets` (and the like) directory token |
+  | `k8s.admission-policy-objects` | count, in any path, of Kyverno, Gatekeeper, Sigstore, Kubewarden and built-in admission policy objects |
+  | `k8s.admission-policy-reads-image` | `true` when one of them names an image, a registry or allowed repos, or sits in a Helm template; else `false` |
+  | `repo.rego-files` | count of `*.rego` files in any path |
+  | `repo.policy-engine-named` | `true` when a file of the repository's own (no vendored or build tree, no lock file) names an admission policy engine exactly; else `false` |
+  | `repo.registry-allowlist-vocabulary` | `true` when such a file holds registry allow-list or image policy wording; else `false` |
+  | `k8s.repo-shape` | `own-cluster` (a workload under `prod`, `production`, `staging`, `clusters`, `environments`, `overlays`, `live`, `infra`, `apps` or `gitops`), `workloads-only`, `none` |
+  | `k8s.admission-policy-class` | `no-policy`, `policy-objects`, `rego-files`, `engine-named`, `no-delivery-workloads`, `sample-repository`, `walk-incomplete` |
+  | `k8s.registry-policy-class` | `no-policy`, `no-registry-policy`, `registry-vocabulary`, `policy-reads-image`, `rego-files`, `no-delivery-workloads`, `sample-repository`, `walk-incomplete` |
+
+  The `RC-049` row violates on `no-policy`: workloads on a production path
+  and no admission policy object, Rego file or engine name anywhere. Pod
+  Security Admission labels and CI policy linters do not hold it back. It is
+  not applicable with no workloads and abstains otherwise: policies whose
+  enforcement mode it does not judge, a named engine, Rego, a sample
+  repository (its root directory name) or a truncated walk.
+  The `RC-045` row violates on `no-policy` or `no-registry-policy` when
+  `k8s.repo-shape` is `own-cluster`. A repository that ships only a chart or
+  workload manifests (`workloads-only`) abstains as undecided, with the
+  reason it would violate. It abstains on Rego, on a policy that reads the
+  image field and on registry allow-list wording.
 - `config_sites` is the config lane, one row per setting it read, whatever
   the verdict: the sites behind the `coverage.config.by_key` counts, so a
   consumer can sample them. The rows are pre-waiver engine truth. When no

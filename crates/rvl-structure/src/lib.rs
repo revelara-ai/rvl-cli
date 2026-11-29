@@ -32,11 +32,13 @@ use std::path::Path;
 mod error_reporting;
 mod inventory;
 mod makefile;
+mod policy;
 mod repo_kind;
 mod runbooks;
 mod sast;
 
 pub use inventory::inventory;
+pub use policy::{PolicyClass, PolicyFacts, RepoShape};
 pub use repo_kind::{in_service_code, repo_kind, RepoKind, RepoKindFacts};
 pub use sast::{OnFailure, PrPath, SastFacts, SastStep};
 
@@ -257,6 +259,10 @@ pub struct RepoStructure {
     /// without it reads as [`RepoKind::Unknown`]: RC-027 and RC-040 abstain.
     #[serde(default)]
     pub repo_kind: RepoKindFacts,
+    /// Admission policy facts (RC-049, RC-045). A record without them was
+    /// not read: both rules abstain.
+    #[serde(default)]
+    pub admission_policy: Option<PolicyFacts>,
     /// True when the walk exhausted the tree (no unreadable directories).
     /// Only a complete walk licenses reasoning from absence — mirrors
     /// `Provenance::complete` on call-site packets.
@@ -283,6 +289,7 @@ impl Default for RepoStructure {
             sast: SastFacts::default(),
             production_sources: None,
             repo_kind: RepoKindFacts::default(),
+            admission_policy: None,
             walk_complete: false,
         }
     }
@@ -359,7 +366,7 @@ pub struct StructureFinding {
 /// Map structure facts to per-control verdicts, `today` the scan date as
 /// YYYY-MM-DD (it dates only RC-006's advisory staleness note). Deterministic,
 /// no model calls. Always returns one finding per control, in stable order:
-/// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040.
+/// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-049, RC-045.
 ///
 /// Abstention philosophy, matching the call-site scanner: an absence is a
 /// decidable negative only when the walk was complete AND absence is
@@ -376,6 +383,8 @@ pub fn evaluate(facts: &RepoStructure, today: &str) -> Vec<StructureFinding> {
         eval_runbooks(facts, today),
         error_reporting::evaluate(facts),
         sast::evaluate(facts),
+        policy::policy_as_code(facts),
+        policy::approved_registries(facts),
     ]
 }
 

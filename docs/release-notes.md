@@ -9,6 +9,19 @@ To read the installed version, run `rvl --version` or `rvl version`.
 
 ## After 1.6.0 (not released yet)
 
+### Admission policy and approved registries are structure rows
+
+- New: the `structure` lane has two more rows, `repo_structure.RC-049`
+  (policy-as-code) and `repo_structure.RC-045` (approved registry
+  enforcement), after `RC-040`: nine rows in all.
+- New: the `repo_structure` record carries `admission_policy`, with the
+  facts `k8s.delivery-workloads`, `k8s.admission-policy-objects`,
+  `k8s.admission-policy-reads-image`, `repo.rego-files`,
+  `repo.policy-engine-named`, `repo.registry-allowlist-vocabulary`,
+  `k8s.repo-shape`, `k8s.admission-policy-class` and
+  `k8s.registry-policy-class`; [the out contract](out-contract.md) lists
+  their values. A record without them abstains on both rows.
+
 ### A deploy job with no check after the deploy is a fact
 
 - New: the config key `job.post-deploy-check`, in `github-actions` and

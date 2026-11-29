@@ -10193,6 +10193,8 @@ mod tests {
                 "repo_structure.RC-006",
                 "repo_structure.RC-027",
                 "repo_structure.RC-040",
+                "repo_structure.RC-049",
+                "repo_structure.RC-045",
             ]
         );
         let snapshot = snapshot_name(dir.path());
