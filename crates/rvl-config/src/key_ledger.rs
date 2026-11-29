@@ -632,9 +632,10 @@ mod tests {
         assert_eq!(q.emitted, EMITTED_KEYS.len());
         assert_eq!(q.keys.len(), q.emitted);
         assert_eq!(q.specced, 2);
-        // Three terraform raw-identity keys, ten guard predicates, and the
-        // liveness probe path.
-        assert_eq!(q.vocabulary_only, 14);
+        // No count of vocabulary-only keys is pinned here, so a new one edits
+        // no line of this test; every_vocabulary_only_marker_gives_a_reason
+        // checks each row.
+        assert!(q.vocabulary_only >= 1);
         assert_eq!(q.specced + q.mint_queue + q.vocabulary_only, q.emitted);
         let row = q.keys.iter().find(|r| r.key == "module.version-pin");
         assert!(
