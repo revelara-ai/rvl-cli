@@ -3,7 +3,7 @@
 //! Contents are read locally to detect markers; no source text is stored.
 
 use crate::sast::{self, SastFacts};
-use crate::{error_reporting, repo_kind, runbooks};
+use crate::{error_reporting, repo_kind, runbooks, synthetic};
 use crate::{
     CiScanFacts, EcosystemFacts, ManifestFacts, RepoStructure, RunbookFacts, ScannerClass,
     ScannerFacts,
@@ -160,6 +160,7 @@ struct Acc {
     ci_scans: CiScanFacts,
     scanners: BTreeSet<ScannerFacts>,
     error_reporting: error_reporting::Acc,
+    synthetic: synthetic::Acc,
     /// The workflow files that parsed, by repo-relative path, for RC-040's
     /// walk across reusable-workflow calls.
     workflows: Vec<(String, Value)>,
@@ -240,6 +241,8 @@ pub fn inventory(root: &Path) -> RepoStructure {
         }
     }
 
+    let (endpoint, mentions) = acc.synthetic.finish();
+    let scheduled_probes = synthetic::scheduled_probes(&acc.workflows);
     RepoStructure {
         kind: crate::RECORD_KIND.to_string(),
         snapshot_id: String::new(),
@@ -269,6 +272,12 @@ pub fn inventory(root: &Path) -> RepoStructure {
         sast: acc.sast,
         production_sources: Some(acc.production_sources),
         repo_kind: repo_kind::repo_kind(root),
+        endpoint,
+        synthetic: crate::SyntheticFacts {
+            mentions,
+            scheduled_probes,
+        },
+        sample_repository: acc.repo_token.map(str::to_string),
         walk_complete: acc.walk_complete,
     }
 }
@@ -483,6 +492,7 @@ fn classify_file(root: &Path, path: &Path, name: &str, acc: &mut Acc) {
     }
 
     error_reporting::observe(path, &rp, name, &ext, &mut acc.error_reporting);
+    synthetic::observe(path, &rp, name, &ext, &mut acc.synthetic);
 
     // --- CI scanners (Q21/Q22): GitHub Actions workflows only ---
     if is_gha_workflow {

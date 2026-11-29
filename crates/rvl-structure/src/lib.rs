@@ -17,6 +17,10 @@
 //! [`sast`] reads the SAST steps of the repository's CI, each with whether it
 //! runs on the pull-request path and fails its job, for RC-040.
 //!
+//! [`synthetic`] reads the public hosts the repository serves (an ingress
+//! host, a Terraform DNS record) and whether any config names a synthetic or
+//! uptime check, for RC-002.
+//!
 //! [`repo_kind`] reads, from the same tree, whether the repository is a
 //! service, a tool or a library, for the rules that block only in a service:
 //! RC-027 and RC-040 violate only in a repository read as a service.
@@ -35,10 +39,12 @@ mod makefile;
 mod repo_kind;
 mod runbooks;
 mod sast;
+mod synthetic;
 
 pub use inventory::inventory;
 pub use repo_kind::{in_service_code, repo_kind, RepoKind, RepoKindFacts};
 pub use sast::{OnFailure, PrPath, SastFacts, SastStep};
+pub use synthetic::{EndpointFacts, PublicHost, SyntheticFacts};
 
 /// The `kind` tag this record carries in the packet stream.
 pub const RECORD_KIND: &str = "repo_structure";
@@ -257,6 +263,16 @@ pub struct RepoStructure {
     /// without it reads as [`RepoKind::Unknown`]: RC-027 and RC-040 abstain.
     #[serde(default)]
     pub repo_kind: RepoKindFacts,
+    /// The public hosts the repository serves (RC-002).
+    #[serde(default)]
+    pub endpoint: EndpointFacts,
+    /// The synthetic or uptime checks the repository names (RC-002).
+    #[serde(default)]
+    pub synthetic: SyntheticFacts,
+    /// The token of the scanned root's name that marks the whole repository
+    /// sample material (`rvl_config::non_production::root_token`), if any.
+    #[serde(default)]
+    pub sample_repository: Option<String>,
     /// True when the walk exhausted the tree (no unreadable directories).
     /// Only a complete walk licenses reasoning from absence — mirrors
     /// `Provenance::complete` on call-site packets.
@@ -283,6 +299,9 @@ impl Default for RepoStructure {
             sast: SastFacts::default(),
             production_sources: None,
             repo_kind: RepoKindFacts::default(),
+            endpoint: EndpointFacts::default(),
+            synthetic: SyntheticFacts::default(),
+            sample_repository: None,
             walk_complete: false,
         }
     }
@@ -359,7 +378,7 @@ pub struct StructureFinding {
 /// Map structure facts to per-control verdicts, `today` the scan date as
 /// YYYY-MM-DD (it dates only RC-006's advisory staleness note). Deterministic,
 /// no model calls. Always returns one finding per control, in stable order:
-/// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040.
+/// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-002.
 ///
 /// Abstention philosophy, matching the call-site scanner: an absence is a
 /// decidable negative only when the walk was complete AND absence is
@@ -376,6 +395,7 @@ pub fn evaluate(facts: &RepoStructure, today: &str) -> Vec<StructureFinding> {
         eval_runbooks(facts, today),
         error_reporting::evaluate(facts),
         sast::evaluate(facts),
+        synthetic::evaluate(facts),
     ]
 }
 

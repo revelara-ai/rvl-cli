@@ -242,7 +242,7 @@ The orchestrator uses it to:
     It mirrors the `structure:` line of the COVERAGE block. Null when the
     lane did not run.
 - `structure` is the repo-structure lane: one eval row per control (RC-033,
-  RC-057, RC-034, RC-070, RC-006, RC-027, RC-040) in that order, with
+  RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-002) in that order, with
   the same five fields as a `sites` row and no `scope`: a row is about the
   repository, not about a file. `site_id` is always `repo`, because the lane
   judges the repository and not a location, so `class`
@@ -305,6 +305,41 @@ The orchestrator uses it to:
   error. It abstains otherwise: no server entry point, no CI file, or a read
   that could hide the gating step (an unparsed workflow, an opaque call, a
   CI system it does not read).
+  The `RC-002` row asks whether a public host the repository serves has a
+  synthetic or uptime check. The record carries its facts:
+  `endpoint.ingress_hosts` and `endpoint.terraform` (lists of `{path,
+  host}`, the host lower-cased), `synthetic.mentions` and
+  `synthetic.scheduled_probes` (lists of repo-relative paths), each sorted
+  and at most 5 long, and `sample_repository` (the token of the root's
+  name that marks sample material, or null). `endpoint.ingress_hosts` holds
+  the hosts of `Ingress` (`spec.rules[].host`), `HTTPRoute`
+  (`spec.hostnames`), `VirtualService` (`spec.hosts`) and Traefik
+  `IngressRoute` (the `Host(...)` of `spec.routes[].match`) objects, read
+  from YAML files with no `{{` in production paths. `endpoint.terraform`
+  holds the quoted hosts in `name`, `domain_name` or `zone` of an
+  `aws_route53_record`, `cloudflare_record`, `cloudflare_dns_record`,
+  `google_dns_record_set`, `azurerm_dns_a_record`,
+  `azurerm_dns_cname_record`, `digitalocean_record`,
+  `aws_api_gateway_domain_name`, `aws_apigatewayv2_domain_name` or
+  `google_cloud_run_domain_mapping` resource, in `.tf` files in production
+  paths outside any `modules/` directory; a host in a variable, a local or
+  an interpolation is not read. A host counts when it has two labels or
+  more and an alphabetic top-level label, starts with no `*`, and has no
+  documentation, private or local-cluster label (`example`, `test`,
+  `local`, `internal`, `svc`, `cluster`, `lab`, `nip`, a `your-` label and
+  the like) or placeholder text (`chart-example`, `changeme`, `sample`).
+  `synthetic.mentions` holds the YAML, Terraform, tfvars, JSON, jsonnet,
+  TOML, HCL and `.tpl` files, lock files left out, that name a blackbox
+  probe, `probe_success`, a `kind: Probe`, an uptime check, Uptime Kuma,
+  UptimeRobot, Upptime, Gatus, StatusCake, Pingdom, Checkly, synthetics,
+  a Route 53 health check, healthchecks.io, Better Uptime or Better Stack,
+  Cronitor, Cloudprober, Statping, `http_check`, `url_check` or
+  `monitoring_uptime`, in any path. `synthetic.scheduled_probes` holds the
+  GitHub Actions workflows with a `schedule` trigger whose steps run `curl`
+  or `wget`. The row violates when an endpoint fact is not empty, both
+  synthetic facts are empty, `sample_repository` is null and the walk was
+  complete. It abstains otherwise, and never satisfies: a named check may
+  not cover the host.
 - `config_sites` is the config lane, one row per setting it read, whatever
   the verdict: the sites behind the `coverage.config.by_key` counts, so a
   consumer can sample them. The rows are pre-waiver engine truth. When no

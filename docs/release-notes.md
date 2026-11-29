@@ -9,6 +9,17 @@ To read the installed version, run `rvl --version` or `rvl version`.
 
 ## After 1.6.0 (not released yet)
 
+### A public host with no uptime check is a repo-structure row
+
+- New: the repo-structure lane's `RC-002` row, after `RC-040`. It violates
+  when the repository serves a literal public host (an ingress-like object
+  or a Terraform DNS record or domain resource in a production path) and no
+  config file names a synthetic or uptime check and no scheduled workflow
+  runs `curl` or `wget`. It abstains otherwise. The lane judges eight
+  controls.
+- New: the record fields `endpoint`, `synthetic` and `sample_repository`.
+  [The out contract](out-contract.md) lists their values.
+
 ### A deploy job with no check after the deploy is a fact
 
 - New: the config key `job.post-deploy-check`, in `github-actions` and
