@@ -69,6 +69,46 @@ fn rc033_go_repo_with_tests_satisfies_with_ratio() {
     );
 }
 
+/// A secondary language without tests beside a tested main language is noted,
+/// not flagged; the largest language, or every language, without tests is.
+#[test]
+fn rc033_flags_the_largest_language_or_a_repository_with_no_tests() {
+    let js = |root: &Path, n: usize| {
+        for i in 0..n {
+            write(root, &format!("web/m{i}.js"), "export const x = 1;\n");
+        }
+    };
+    let go_test = "package svc\nimport \"testing\"\nfunc TestF(t *testing.T) {}\n";
+    // Go with tests (6 sources), 5 js files without.
+    let dir = tempfile::tempdir().unwrap();
+    go_repo_without_tests(dir.path());
+    write(dir.path(), "internal/svc/f0_test.go", go_test);
+    js(dir.path(), 5);
+    let f = finding(&eval_dir(dir.path()), "RC-033").clone();
+    assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+    assert!(
+        f.reason
+            .ends_with("no test files in a secondary language: js (5 source files)"),
+        "{f:?}"
+    );
+    // js the largest language, without tests.
+    let dir = tempfile::tempdir().unwrap();
+    go_repo_without_tests(dir.path());
+    write(dir.path(), "internal/svc/f0_test.go", go_test);
+    js(dir.path(), 8);
+    let f = finding(&eval_dir(dir.path()), "RC-033").clone();
+    assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+    assert_eq!(f.reason, "no test files: js (8 source files)");
+    // Two languages, neither with tests.
+    let dir = tempfile::tempdir().unwrap();
+    go_repo_without_tests(dir.path());
+    js(dir.path(), 5);
+    let f = finding(&eval_dir(dir.path()), "RC-033").clone();
+    assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+    assert!(f.reason.contains("go (6 source files)"), "{f:?}");
+    assert!(f.reason.contains("js (5 source files)"), "{f:?}");
+}
+
 #[test]
 fn rc033_too_few_sources_abstains_rather_than_accusing() {
     let dir = tempfile::tempdir().unwrap();
@@ -288,63 +328,6 @@ fn rc057_absence_claim_names_the_search_that_backs_it() {
         f.reason.contains("build scripts"),
         "a negative may claim only what was actually searched: {}",
         f.reason
-    );
-}
-
-// --- RC-058: integration/e2e test presence (live catalog: Integration and Smoke Tests) ---
-
-#[test]
-fn rc058_integration_dir_satisfies() {
-    let dir = tempfile::tempdir().unwrap();
-    go_repo_without_tests(dir.path());
-    write(
-        dir.path(),
-        "tests/integration/api_test.go",
-        "package integration\nfunc TestAPI(t *testing.T) {}\n",
-    );
-    let fs = eval_dir(dir.path());
-    assert_eq!(finding(&fs, "RC-058").verdict, Verdict::Satisfies);
-}
-
-#[test]
-fn rc058_e2e_config_satisfies() {
-    let dir = tempfile::tempdir().unwrap();
-    for i in 0..6 {
-        write(dir.path(), &format!("src/m{i}.ts"), "export const x = 1;\n");
-    }
-    write(dir.path(), "playwright.config.ts", "export default {};\n");
-    assert_eq!(
-        finding(&eval_dir(dir.path()), "RC-058").verdict,
-        Verdict::Satisfies
-    );
-}
-
-#[test]
-fn rc058_unit_tests_only_abstains() {
-    let dir = tempfile::tempdir().unwrap();
-    go_repo_without_tests(dir.path());
-    write(
-        dir.path(),
-        "internal/svc/f0_test.go",
-        "package svc\nfunc TestF(t *testing.T) {}\n",
-    );
-    let f = &eval_dir(dir.path())[..];
-    let f = finding(f, "RC-058");
-    assert_eq!(
-        f.verdict,
-        Verdict::Abstain,
-        "integration tests may not follow a detectable convention: {}",
-        f.reason
-    );
-}
-
-#[test]
-fn rc058_no_tests_at_all_violates() {
-    let dir = tempfile::tempdir().unwrap();
-    go_repo_without_tests(dir.path());
-    assert_eq!(
-        finding(&eval_dir(dir.path()), "RC-058").verdict,
-        Verdict::Violates
     );
 }
 
@@ -1002,6 +985,17 @@ fn ci_scans_a_record_without_the_fact_still_parses_and_decides_nothing() {
     assert_eq!(parsed.scanner_seen(ScannerClass::Sast), None);
 }
 
+// A record written before the RC-058 row was removed carries
+// `deploy_sites`; it still parses, and no RC-058 row comes of it.
+#[test]
+fn a_record_with_deploy_sites_still_parses_and_yields_no_rc058_row() {
+    let old = r#"{"kind":"repo_structure","snapshot_id":"s","ecosystems":[],"deploy_sites":[{"file":".gitlab-ci.yml","deploys":"kubectl apply"}],"walk_complete":true}"#;
+    let parsed = parse_record(old).expect("an older record still parses");
+    assert!(evaluate(&parsed, TODAY)
+        .iter()
+        .all(|f| f.control != "RC-058"));
+}
+
 #[test]
 fn ci_scans_round_trip_through_a_packet_stream() {
     let dir = tempfile::tempdir().unwrap();
@@ -1038,7 +1032,7 @@ fn evaluate_emits_one_finding_per_control_every_time() {
     let controls: Vec<&str> = fs.iter().map(|f| f.control).collect();
     assert_eq!(
         controls,
-        vec!["RC-033", "RC-057", "RC-058", "RC-034", "RC-070", "RC-006", "RC-027", "RC-040"],
+        vec!["RC-033", "RC-057", "RC-034", "RC-070", "RC-006", "RC-027", "RC-040", "RC-052"],
         "abstain/satisfies outcomes are part of the record, never dropped"
     );
 }
@@ -1159,6 +1153,7 @@ fn rc027_a_tracker_or_log_shipping_without_alert_rules_abstains() {
 fn rc027_truncated_walk_never_violates() {
     let mut facts = RepoStructure::default();
     facts.error_reporting.listeners = vec!["main.go".into()];
+    facts.repo_kind.kind = rvl_structure::RepoKind::Service;
     let f = finding(&evaluate(&facts, TODAY), "RC-027").clone();
     assert_eq!(f.verdict, Verdict::Abstain, "reason: {}", f.reason);
     facts.walk_complete = true;
@@ -1170,10 +1165,14 @@ fn rc027_truncated_walk_never_violates() {
 
 const SERVER_MAIN: &str = "package main\n\nfunc main() { http.ListenAndServe(\":8080\", nil) }\n";
 
+/// A deployment manifest: with a server entry point, a service.
+const DOCKERFILE: &str = "FROM scratch\nEXPOSE 8080\nCMD [\"/api\"]\n";
+
 /// A Go service with the given workflows, judged for RC-040.
 fn rc040(workflows: &[(&str, &str)]) -> StructureFinding {
     let dir = tempfile::tempdir().unwrap();
     write(dir.path(), "cmd/api/main.go", SERVER_MAIN);
+    write(dir.path(), "Dockerfile", DOCKERFILE);
     for (path, text) in workflows {
         write(dir.path(), path, text);
     }
@@ -1384,6 +1383,127 @@ fn rc040_reads_a_scanner_run_by_its_install_path() {
     assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
 }
 
+/// golangci-lint runs gosec when its config enables it: a SAST step.
+#[test]
+fn rc040_golangci_lint_with_gosec_enabled_is_a_sast_step() {
+    let action =
+        "      - uses: golangci/golangci-lint-action@v8\n        with:\n          version: v2.1\n";
+    let run = "      - run: golangci-lint run ./...\n";
+    for config in [
+        (
+            ".golangci.yml",
+            "linters:\n  enable:\n    - govet\n    - gosec\n",
+        ),
+        (
+            ".golangci.yaml",
+            "version: \"2\"\nlinters:\n  default: all\n  disable: [wsl]\n",
+        ),
+        (".golangci.yml", "linters:\n  enable-all: true\n"),
+        (".golangci.json", r#"{"linters": {"enable": ["gosec"]}}"#),
+    ] {
+        for steps in [action, run] {
+            let f = rc040(&[
+                config,
+                (".github/workflows/lint.yml", &wf("[pull_request]", steps)),
+            ]);
+            assert_eq!(f.verdict, Verdict::Satisfies, "{config:?} {steps}: {f:?}");
+            assert!(
+                f.reason
+                    .contains("golangci-lint (gosec) (.github/workflows/lint.yml)"),
+                "{f:?}"
+            );
+        }
+    }
+    let lint = (".github/workflows/lint.yml", wf("[pull_request]", action));
+    // gosec not enabled, or disabled from all: golangci-lint is no SAST step.
+    for config in [
+        "linters:\n  enable:\n    - govet\n",
+        "linters:\n  enable-all: true\n  disable:\n    - gosec\n",
+    ] {
+        let f = rc040(&[(".golangci.yml", config), (lint.0, &lint.1)]);
+        assert_eq!(f.verdict, Verdict::Violates, "{config}: {f:?}");
+    }
+    let f = rc040(&[(lint.0, &lint.1)]);
+    assert_eq!(f.verdict, Verdict::Violates, "no config: {f:?}");
+    // A config whose run lets issues pass, or a flag that does.
+    let f = rc040(&[
+        (
+            ".golangci.yml",
+            "run:\n  issues-exit-code: 0\nlinters:\n  enable: [gosec]\n",
+        ),
+        (lint.0, &lint.1),
+    ]);
+    assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+    assert!(f.reason.contains("continues on error"), "{f:?}");
+    let f = rc040(&[
+        (".golangci.yml", "linters:\n  enable: [gosec]\n"),
+        (
+            ".github/workflows/lint.yml",
+            &wf(
+                "[pull_request]",
+                "      - run: golangci-lint run --issues-exit-code=0\n",
+            ),
+        ),
+    ]);
+    assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+    // A GitLab merge request job.
+    let f = rc040(&[
+        (".golangci.yml", "linters:\n  enable: [gosec]\n"),
+        (
+            ".gitlab-ci.yml",
+            "lint:\n  script: golangci-lint run\n  only: [merge_requests]\n",
+        ),
+    ]);
+    assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+}
+
+/// RC-040 violates only in a repository read as a service.
+#[test]
+fn rc040_violates_only_in_a_deployed_service() {
+    let ci = (".github/workflows/ci.yml", WF_BUILD_ONLY);
+    // A server entry point and a Dockerfile that exposes a port: a service.
+    let f = rc040(&[ci]);
+    assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+    // A server entry point and no deployment manifest.
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "cmd/api/main.go", SERVER_MAIN);
+    write(dir.path(), ci.0, ci.1);
+    let f = finding(&eval_dir(dir.path()), "RC-040").clone();
+    assert_eq!(f.verdict, Verdict::Abstain, "{f:?}");
+    assert!(
+        f.reason.starts_with("no deployment manifest found"),
+        "{f:?}"
+    );
+    assert!(f.reason.contains("none runs a SAST step"), "{f:?}");
+    // A CLI main only.
+    let dir = tempfile::tempdir().unwrap();
+    write(
+        dir.path(),
+        "main.go",
+        "package main\n\nfunc main() { flag.Parse() }\n",
+    );
+    write(dir.path(), "Dockerfile", DOCKERFILE);
+    write(dir.path(), ci.0, ci.1);
+    let f = finding(&eval_dir(dir.path()), "RC-040").clone();
+    assert_eq!(f.verdict, Verdict::Abstain, "{f:?}");
+    // A tool by its own account, with a server and a Dockerfile.
+    let dir = tempfile::tempdir().unwrap();
+    write(dir.path(), "cmd/api/main.go", SERVER_MAIN);
+    write(dir.path(), "Dockerfile", DOCKERFILE);
+    write(
+        dir.path(),
+        "README.md",
+        "An HTTP load generator and diagnostic tool.\n",
+    );
+    write(dir.path(), ci.0, ci.1);
+    let f = finding(&eval_dir(dir.path()), "RC-040").clone();
+    assert_eq!(f.verdict, Verdict::Abstain, "{f:?}");
+    assert!(
+        f.reason.starts_with("the repository reads as a tool"),
+        "{f:?}"
+    );
+}
+
 #[test]
 fn rc040_abstains_without_a_server_entry_point_or_ci() {
     // A library: no server entry point outside tests and examples.
@@ -1459,4 +1579,247 @@ fn rc040_facts_round_trip_and_an_older_record_abstains() {
     let old = r#"{"kind":"repo_structure","snapshot_id":"s","ecosystems":[],"walk_complete":true}"#;
     let f = finding(&evaluate(&parse_record(old).unwrap(), TODAY), "RC-040").clone();
     assert_eq!(f.verdict, Verdict::Abstain);
+}
+
+// --- RC-033 and RC-057: a repository with no production source of its own ---
+
+/// Each shape holds source of the recognized ecosystems, none of it the
+/// repository's own production code: the test rules abstain, never violate.
+#[test]
+fn rc033_rc057_abstain_without_production_source() {
+    type Shape = fn(&Path);
+    let shapes: [(&str, Shape); 6] = [
+        ("a book whose Go code is chapter examples", |root| {
+            write(root, "book.md", "# The book\n");
+            for i in 0..6 {
+                write(
+                    root,
+                    &format!("examples/ch{i}/main.go"),
+                    "package main\nfunc main() {}\n",
+                );
+            }
+        }),
+        ("a Kubernetes training repository", |root| {
+            write(
+                root,
+                "labs/01/deployment.yaml",
+                "apiVersion: apps/v1\nkind: Deployment\n",
+            );
+            write(root, "install.sh", "#!/bin/sh\nkubectl apply -f labs/\n");
+            write(root, "demo/app/main.py", "print('hi')\n");
+            for i in 0..6 {
+                write(root, &format!("labs/0{i}/check.py"), "print('ok')\n");
+            }
+        }),
+        ("an IaC template collection", |root| {
+            write(
+                root,
+                "templates/vpc.yaml",
+                "AWSTemplateFormatVersion: '2010-09-09'\n",
+            );
+            write(root, "modules/net/main.tf", "resource \"x\" \"y\" {}\n");
+            write(root, "arm/azuredeploy.json", "{}\n");
+            write(root, "scripts/render.py", "print('render')\n");
+            for i in 0..6 {
+                write(root, &format!("samples/s{i}/app.py"), "print('s')\n");
+            }
+        }),
+        (
+            "generated code beside a little hand-written source",
+            |root| {
+                write(root, "api/doc.go", "package api\n");
+                for i in 0..6 {
+                    write(root, &format!("api/v{i}.pb.go"), "package api\n");
+                    write(
+                        root,
+                        &format!("api/client{i}.go"),
+                        "// Code generated by a tool. DO NOT EDIT.\npackage api\n",
+                    );
+                }
+            },
+        ),
+        ("a vendored third-party tree", |root| {
+            write(root, "main.go", "package main\nfunc main() {}\n");
+            for i in 0..6 {
+                write(root, &format!("third_party/lib/f{i}.go"), "package lib\n");
+                write(
+                    root,
+                    &format!("vendor/gopl.io/ch{i}/main.go"),
+                    "package main\n",
+                );
+            }
+        }),
+        ("a GitOps config repository with shell validators", |root| {
+            write(
+                root,
+                "clusters/prod/kustomization.yaml",
+                "resources: [apps]\n",
+            );
+            write(
+                root,
+                "clusters/prod/apps/release.yaml",
+                "kind: HelmRelease\n",
+            );
+            write(
+                root,
+                "hack/validate.sh",
+                "#!/bin/sh\nkubeconform clusters/\n",
+            );
+            write(root, "docs/guide.md", "# Guide\n");
+            for i in 0..6 {
+                write(root, &format!("hack/check{i}.py"), "print('ok')\n");
+            }
+        }),
+    ];
+    for (shape, build) in shapes {
+        let dir = tempfile::tempdir().unwrap();
+        build(dir.path());
+        let fs = eval_dir(dir.path());
+        for control in ["RC-033", "RC-057"] {
+            let f = finding(&fs, control);
+            assert_eq!(f.verdict, Verdict::Abstain, "{shape} {control}: {f:?}");
+            assert!(
+                f.reason.contains("no production source of its own"),
+                "{shape} {control}: {f:?}"
+            );
+        }
+    }
+}
+
+/// A repository whose root names it sample material has no production
+/// source, wherever its code sits.
+#[test]
+fn rc033_rc057_abstain_in_a_samples_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("cloud-emulator-samples");
+    go_repo_without_tests(&root);
+    let fs = eval_dir(&root);
+    for control in ["RC-033", "RC-057"] {
+        assert_eq!(finding(&fs, control).verdict, Verdict::Abstain, "{control}");
+    }
+}
+
+/// Both sides of the floor: one production file under it abstains, at it
+/// violates, the examples beside it counted on neither side.
+#[test]
+fn rc033_rc057_production_source_floor() {
+    use rvl_structure::MIN_PRODUCTION_SOURCES;
+    for (n, want) in [
+        (MIN_PRODUCTION_SOURCES - 1, Verdict::Abstain),
+        (MIN_PRODUCTION_SOURCES, Verdict::Violates),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "go.mod", "module example.com/svc\n\ngo 1.22\n");
+        for i in 0..n {
+            write(
+                dir.path(),
+                &format!("internal/svc/f{i}.go"),
+                "package svc\n",
+            );
+        }
+        for i in 0..6 {
+            write(
+                dir.path(),
+                &format!("examples/e{i}/main.go"),
+                "package main\n",
+            );
+        }
+        let facts = inventory(dir.path());
+        assert_eq!(facts.production_sources, Some(n));
+        let fs = evaluate(&facts, TODAY);
+        for control in ["RC-033", "RC-057"] {
+            let f = finding(&fs, control);
+            assert_eq!(f.verdict, want, "{n} {control}: {f:?}");
+        }
+    }
+}
+
+/// A record from before the count judges as it did.
+#[test]
+fn rc033_rc057_an_uncounted_record_judges_as_before() {
+    let dir = tempfile::tempdir().unwrap();
+    go_repo_without_tests(dir.path());
+    let mut facts = inventory(dir.path());
+    facts.production_sources = None;
+    let fs = evaluate(&facts, TODAY);
+    assert_eq!(finding(&fs, "RC-033").verdict, Verdict::Violates);
+    assert_eq!(finding(&fs, "RC-057").verdict, Verdict::Violates);
+}
+
+// --- RC-040: golangci-lint run through a Makefile target ---
+
+const GOLANGCI_V2: &str =
+    "version: \"2\"\nlinters:\n  enable:\n    - errcheck\n    - gosec\n    - govet\n";
+
+const MAKEFILE_LINT: &str = "GOLANGCI_LINT ?= $(LOCALBIN)/golangci-lint\n\n\
+.PHONY: lint verify\n\
+lint: lint-custom #HELP Run golangci linter.\n\
+\t$(GOLANGCI_LINT) run --build-tags $(GO_BUILD_TAGS) $(GOLANGCI_LINT_ARGS)\n\n\
+lint-custom:\n\
+\tgo run ./hack/lint ./...\n\n\
+verify: tidy lint\n\n\
+tidy:\n\
+\tgo mod tidy\n";
+
+/// A pull-request step that runs `make lint`, or a target that depends on
+/// it, runs golangci-lint, and gosec with it when the config enables it.
+#[test]
+fn rc040_a_make_target_that_runs_golangci_lint_is_a_sast_step() {
+    for target in ["lint", "verify"] {
+        let ci = wf("[pull_request]", &format!("      - run: make {target}\n"));
+        let f = rc040(&[
+            (".golangci.yaml", GOLANGCI_V2),
+            ("Makefile", MAKEFILE_LINT),
+            (".github/workflows/ci.yml", &ci),
+        ]);
+        assert_eq!(f.verdict, Verdict::Satisfies, "{target}: {f:?}");
+        assert!(f.reason.contains("golangci-lint (gosec)"), "{f:?}");
+    }
+    // The config's gosec check stays: without gosec, `make lint` is no SAST.
+    let ci = wf("[pull_request]", "      - run: make lint\n");
+    let f = rc040(&[
+        (
+            ".golangci.yaml",
+            "version: \"2\"\nlinters:\n  enable: [govet]\n",
+        ),
+        ("Makefile", MAKEFILE_LINT),
+        (".github/workflows/ci.yml", &ci),
+    ]);
+    assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+}
+
+/// A Makefile whose lint target does not run golangci-lint runs no SAST.
+#[test]
+fn rc040_a_make_lint_target_without_golangci_lint_still_violates() {
+    let ci = wf("[pull_request]", "      - run: make lint\n");
+    let f = rc040(&[
+        (".golangci.yaml", GOLANGCI_V2),
+        ("Makefile", "lint:\n\tgo vet ./...\n\tgofmt -l .\n"),
+        (".github/workflows/ci.yml", &ci),
+    ]);
+    assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+    assert!(f.reason.contains("none runs a SAST step"), "{f:?}");
+}
+
+/// A pull-request step that satisfies the rule wins over CodeQL run only on
+/// push and schedule.
+#[test]
+fn rc040_a_pull_request_make_lint_wins_over_codeql_off_the_pull_request_path() {
+    let f = rc040(&[
+        (".golangci.yaml", GOLANGCI_V2),
+        ("Makefile", MAKEFILE_LINT),
+        (
+            ".github/workflows/lint.yml",
+            &wf("[pull_request]", "      - run: make lint\n"),
+        ),
+        (
+            ".github/workflows/codeql.yml",
+            &wf(
+                "\n  push:\n    branches: [main]\n  schedule:\n    - cron: '0 0 * * 0'",
+                CODEQL,
+            ),
+        ),
+    ]);
+    assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+    assert_eq!(f.evidence, vec![".github/workflows/lint.yml"]);
 }

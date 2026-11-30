@@ -47,12 +47,42 @@
 //!     `resource.google_container_node_pool.node_locations-count` (the
 //!     length of a literal list). The last two have no default an absent
 //!     attribute can take: the provider block or the parent cluster supplies
-//!     it, so they are Unresolvable. No other resource attribute is read. A
+//!     it, so they are Unresolvable. The log retention facts (RC-028), in
+//!     days: `resource.aws_cloudwatch_log_group.retention_in_days` (`never`
+//!     for an absent attribute or a literal `0`: the group never expires),
+//!     `resource.azurerm_log_analytics_workspace.retention_in_days` and
+//!     `resource.google_logging_<scope>_bucket_config.retention_days` for the
+//!     project, folder, organization and billing-account forms (an absent
+//!     attribute or a `0` takes the service's default, which the body does
+//!     not name: Unresolvable); undecided under an eval fixture tree
+//!     ([`crate::log_retention`]). No other resource attribute is read. A
 //!     `dynamic` block on the path is Unresolvable.
+//!   * the LEAST-PRIVILEGE facts (RC-044), one per resource of the kinds
+//!     that carry one: `resource.google_service_account_key.declared` and
+//!     `resource.aws_iam_access_key.declared` (a static key exists;
+//!     `count`/`for_each` can make it `false` or Unresolvable),
+//!     beside each the CREDENTIAL HYGIENE fact (RC-072)
+//!     `resource.<type>.static-credential` (`declared` | `none`, the same
+//!     existence; undecided under a retired, library or asset directory),
+//!     `resource.google_iam.role-class` (`primitive` | `viewer` | `custom` |
+//!     `predefined`), `resource.aws_iam.statement-wildcard` (`none` |
+//!     `resource` | `action` | `action-and-resource`, read from a
+//!     `jsonencode({...})`, heredoc or string policy, or a
+//!     `data "aws_iam_policy_document"`), and
+//!     `resource.google_container_node_pool.node-identity`
+//!     (`default-account` | `cloud-platform-scope` | `dedicated`, for a node
+//!     pool or a cluster's inline `node_config`). A value that needs
+//!     evaluation is Unresolvable, never a guess.
 //!   * `terraform.module-kind` (`root` | `reusable` | `indeterminate`) and,
 //!     for roots only, `terraform.root-backend` — the same fact as
 //!     `terraform.backend`, emitted where a missing backend is a finding and
 //!     nowhere else (see [`emit_module_kinds`]).
+//!
+//! What a spec must not judge is carried as [`crate::UNDECIDED_PREFIX`] and
+//! why (see [`gate_undeployed`]): every fact of a file that is not deployed
+//! to production ([`crate::non_production`]); a resource attribute a
+//! reusable module takes from a variable or leaves unset; and the backup
+//! and availability facts of a Cloud SQL read replica.
 //!
 //! Variable references resolve ONE hop and only to literals: a value that is
 //! exactly `var.x` consults the module directory's `variable "x"` default,
@@ -95,7 +125,7 @@ impl ConfigRetriever for Terraform {
     /// no special following: their directory is a group here like any other.
     fn retrieve_all(
         &self,
-        _root: &std::path::Path,
+        root: &std::path::Path,
         files: &[(String, String)],
         snapshot_id: &str,
     ) -> Retrieved {
@@ -111,8 +141,38 @@ impl ConfigRetriever for Terraform {
             group.sort_by(|a, b| a.0.cmp(&b.0));
             modules.extend(retrieve_dir(dir, &group, snapshot_id, &mut out));
         }
-        emit_module_kinds(&modules, snapshot_id, &mut out);
+        let reusable = emit_module_kinds(&modules, snapshot_id, &mut out);
+        gate_undeployed(root, &reusable, &mut out);
         out
+    }
+}
+
+/// Undecide what a spec must not judge here (see [`crate::non_production`]).
+///
+///   * Every packet of a file that is not deployed to production, but
+///     `terraform.module-kind`: that says what a module IS, not a setting.
+///   * In a reusable module, a resource attribute the module takes from a
+///     variable or leaves unset: the caller sets it, so the module's
+///     default is no fact about any deployment. A literal the module
+///     authors stays a fact, and so does `lifecycle.prevent_destroy`,
+///     which no caller can set.
+fn gate_undeployed(root: &std::path::Path, reusable: &[&str], out: &mut Retrieved) {
+    let repo = crate::non_production::root_token(root);
+    for p in &mut out.packets {
+        if p.key != "terraform.module-kind" {
+            if let Some(why) = crate::non_production::reason(repo, &p.file_path) {
+                crate::non_production::undecide(p, &why);
+            }
+        }
+        let caller_sets = p.resolution == Resolution::PlatformDefault
+            || p.provenance.first().is_some_and(|s| s.role == "reference");
+        if caller_sets
+            && p.unit.starts_with("resource:")
+            && p.key != "resource.lifecycle.prevent_destroy"
+            && reusable.contains(&dir_of(&p.file_path))
+        {
+            crate::non_production::undecide(p, "reusable module: the caller sets this");
+        }
     }
 }
 
@@ -152,8 +212,9 @@ enum Tok {
     Num(String),
     Punct(char),
     Newline,
-    /// A heredoc body: always expression-grade, content dropped.
-    Heredoc,
+    /// A heredoc's body. Only a policy document is ever read from one
+    /// ([`policy_wildcard_fact`]); everywhere else it is expression-grade.
+    Heredoc(String),
 }
 
 fn tokenize(src: &str) -> Vec<Tok> {
@@ -191,8 +252,9 @@ fn tokenize(src: &str) -> Vec<Tok> {
                 i = ni;
             }
             '<' if i + 1 < b.len() && b[i + 1] == b'<' => {
-                i = scan_heredoc(src, b, i + 2);
-                toks.push(Tok::Heredoc);
+                let (ni, body) = scan_heredoc(src, b, i + 2);
+                toks.push(Tok::Heredoc(body));
+                i = ni;
             }
             '0'..='9' => {
                 let start = i;
@@ -276,9 +338,9 @@ fn scan_string(b: &[u8], mut i: usize) -> (Tok, usize) {
 }
 
 /// Scan a heredoc starting at the tag (after `<<`); returns the index after
-/// the terminating tag line. Content is dropped: a heredoc is never a
-/// literal this lane inventories.
-fn scan_heredoc(src: &str, b: &[u8], mut i: usize) -> usize {
+/// the terminating tag line and the body between the two. The body is never
+/// a literal this lane inventories, only a document it may read.
+fn scan_heredoc(src: &str, b: &[u8], mut i: usize) -> (usize, String) {
     if i < b.len() && b[i] == b'-' {
         i += 1;
     }
@@ -288,12 +350,14 @@ fn scan_heredoc(src: &str, b: &[u8], mut i: usize) -> usize {
     }
     let tag = &src[tag_start..i];
     if tag.is_empty() {
-        return i;
+        return (i, String::new());
     }
     // consume to end of the opening line, then whole lines until the tag
     while i < b.len() && b[i] != b'\n' {
         i += 1;
     }
+    let body_start = (i + 1).min(b.len());
+    let mut body_end = b.len();
     while i < b.len() {
         i += 1; // past the newline
         let line_start = i;
@@ -301,10 +365,11 @@ fn scan_heredoc(src: &str, b: &[u8], mut i: usize) -> usize {
             i += 1;
         }
         if src[line_start..i].trim() == tag {
+            body_end = line_start;
             break;
         }
     }
-    i
+    (i, src[body_start..body_end.max(body_start)].to_string())
 }
 
 // --- bounded HCL subset: grammar ---
@@ -320,9 +385,24 @@ enum Value {
     Object(Vec<(String, Value)>),
     /// A list literal `[a, b, ...]` whose items are all literal scalars.
     List(Vec<String>),
+    /// `jsonencode(...)` of a literal structure: read as a document.
+    Json(Doc),
+    /// A heredoc's body.
+    Heredoc(String),
     /// Anything needing evaluation: templates, functions, other references,
     /// lists, heredocs, operators. Never resolved, never guessed.
     Expr,
+}
+
+/// A JSON-shaped document: the argument of `jsonencode(...)`, or a policy
+/// string or heredoc. A part that needs evaluation is [`Doc::Unknown`], so
+/// the rest of the document stays readable.
+#[derive(Debug, Clone, PartialEq)]
+enum Doc {
+    Str(String),
+    List(Vec<Doc>),
+    Map(Vec<(String, Doc)>),
+    Unknown,
 }
 
 #[derive(Debug, Clone)]
@@ -463,6 +543,30 @@ impl Parser {
                     Value::Expr
                 }
             }
+            Some(Tok::Heredoc(_)) => {
+                let Some(Tok::Heredoc(body)) = self.bump() else {
+                    unreachable!()
+                };
+                Value::Heredoc(body)
+            }
+            Some(Tok::Ident(w))
+                if w == "jsonencode"
+                    && matches!(self.toks.get(self.i + 1), Some(Tok::Punct('('))) =>
+            {
+                self.i += 2;
+                let doc = self.parse_doc();
+                while matches!(self.peek(), Some(Tok::Newline)) {
+                    self.bump();
+                }
+                if matches!(self.peek(), Some(Tok::Punct(')'))) {
+                    self.bump();
+                    Value::Json(doc)
+                } else {
+                    // More than one argument: skip to the call's `)`.
+                    self.consume_list();
+                    Value::Expr
+                }
+            }
             Some(Tok::Punct('{')) => {
                 self.bump();
                 return self.parse_object();
@@ -558,6 +662,103 @@ impl Parser {
         }
     }
 
+    /// One document value inside `jsonencode(...)`. Anything but a plain
+    /// string, an object or a list is consumed as an expression and read as
+    /// [`Doc::Unknown`]; every path consumes at least one token or stops at a
+    /// closer its caller owns.
+    fn parse_doc(&mut self) -> Doc {
+        while matches!(self.peek(), Some(Tok::Newline)) {
+            self.bump();
+        }
+        let doc = match self.peek() {
+            Some(Tok::Str {
+                template: false, ..
+            }) => {
+                let Some(Tok::Str { value, .. }) = self.bump() else {
+                    unreachable!()
+                };
+                Doc::Str(value)
+            }
+            Some(Tok::Punct('{')) => {
+                self.bump();
+                self.parse_doc_map()
+            }
+            Some(Tok::Punct('[')) => {
+                self.bump();
+                self.parse_doc_list()
+            }
+            _ => {
+                self.consume_doc_expr();
+                return Doc::Unknown;
+            }
+        };
+        let ends = matches!(
+            self.peek(),
+            None | Some(Tok::Newline)
+                | Some(Tok::Punct('}'))
+                | Some(Tok::Punct(','))
+                | Some(Tok::Punct(']'))
+                | Some(Tok::Punct(')'))
+        );
+        if !ends {
+            self.consume_doc_expr();
+            return Doc::Unknown;
+        }
+        doc
+    }
+
+    /// A document object after its `{`: `key = value` or `key: value`.
+    fn parse_doc_map(&mut self) -> Doc {
+        let mut fields = Vec::new();
+        loop {
+            self.skip_separators();
+            match self.peek() {
+                Some(Tok::Punct('}')) => {
+                    self.bump();
+                    return Doc::Map(fields);
+                }
+                Some(Tok::Ident(_))
+                | Some(Tok::Str {
+                    template: false, ..
+                }) => {
+                    let key = match self.bump() {
+                        Some(Tok::Ident(k)) | Some(Tok::Str { value: k, .. }) => k,
+                        _ => unreachable!(),
+                    };
+                    if !matches!(self.peek(), Some(Tok::Punct('=')) | Some(Tok::Punct(':'))) {
+                        self.skip_balanced_brace();
+                        return Doc::Unknown;
+                    }
+                    self.bump();
+                    let v = self.parse_doc();
+                    fields.push((key, v));
+                }
+                None => return Doc::Unknown,
+                _ => {
+                    self.skip_balanced_brace();
+                    return Doc::Unknown;
+                }
+            }
+        }
+    }
+
+    /// A document list after its `[`.
+    fn parse_doc_list(&mut self) -> Doc {
+        let mut items = Vec::new();
+        loop {
+            self.skip_separators();
+            match self.peek() {
+                Some(Tok::Punct(']')) => {
+                    self.bump();
+                    return Doc::List(items);
+                }
+                // Malformed: leave the closer to the caller that owns it.
+                None | Some(Tok::Punct('}')) | Some(Tok::Punct(')')) => return Doc::Unknown,
+                _ => items.push(self.parse_doc()),
+            }
+        }
+    }
+
     /// Skip to just past the `]` closing the CURRENT list (depth already
     /// inside it).
     fn consume_list(&mut self) {
@@ -589,6 +790,26 @@ impl Parser {
                 Tok::Punct(')') | Tok::Punct(']') | Tok::Punct('}') => {
                     depth = depth.saturating_sub(1)
                 }
+                _ => {}
+            }
+            self.bump();
+        }
+    }
+
+    /// [`Self::consume_expr`] inside `jsonencode(...)`: an unmatched `)` is
+    /// the call's own and ends the expression too.
+    fn consume_doc_expr(&mut self) {
+        let mut depth = 0usize;
+        while let Some(t) = self.peek() {
+            match t {
+                Tok::Newline if depth == 0 => return,
+                Tok::Punct('}') | Tok::Punct(',') | Tok::Punct(']') | Tok::Punct(')')
+                    if depth == 0 =>
+                {
+                    return
+                }
+                Tok::Punct('(') | Tok::Punct('[') | Tok::Punct('{') => depth += 1,
+                Tok::Punct(')') | Tok::Punct(']') | Tok::Punct('}') => depth -= 1,
                 _ => {}
             }
             self.bump();
@@ -791,6 +1012,14 @@ fn get_blocks<'a>(body: &'a [Item], kind: &str) -> impl Iterator<Item = &'a Bloc
     })
 }
 
+/// Whether the body sets `name` as an attribute or a block (a literal or a
+/// `dynamic` one): `restore_to_point_in_time` is a block, the rest attributes.
+fn has_attr_or_block(body: &[Item], name: &str) -> bool {
+    get_attr(body, name).is_some()
+        || get_blocks(body, name).next().is_some()
+        || get_blocks(body, "dynamic").any(|d| d.labels.first().is_some_and(|l| l == name))
+}
+
 /// One provider's constraint fact and where it came from.
 struct ProviderFact {
     file: String,
@@ -811,9 +1040,10 @@ struct ResourceAttr {
     attr: &'static str,
     absent: Absent,
     shape: Shape,
-    /// An attribute whose presence means this fact does not describe the
-    /// resource, so no packet is emitted.
-    unless_attr: Option<&'static str>,
+    /// Attributes whose presence means the documented default does not hold:
+    /// when `attr` is absent and any of these is set, no packet is emitted.
+    /// An authored `attr` is still emitted.
+    unless_attrs: &'static [&'static str],
 }
 
 /// What an absent attribute means.
@@ -835,12 +1065,18 @@ enum Shape {
     /// How many items a literal list holds; a non-empty list only, since an
     /// empty one means "not set" to the provider.
     ListCount,
+    /// A retention in days, as written, but a literal `0`: that is `never`
+    /// where `zero` says so, else the service's default (Unresolvable).
+    RetentionDays { zero: Option<&'static str> },
 }
 
 const RESOURCE_ATTRS: &[ResourceAttr] = &[
     // RC-030 / RC-054: 0 disables automated backups, and with them
-    // point-in-time recovery. A read replica is excluded: its source carries
-    // the backup posture, and the documented 0 would flag every replica.
+    // point-in-time recovery. The provider sends an absent attribute as 0 on
+    // a plain create only. A read replica (of an instance or a cluster) takes
+    // its backup posture from the source, and on a restore from a snapshot or
+    // a point in time the provider sends no retention, so the service
+    // decides: there the documented 0 does not hold.
     ResourceAttr {
         resource_type: "aws_db_instance",
         packet_key: "resource.aws_db_instance.backup_retention_period",
@@ -848,7 +1084,12 @@ const RESOURCE_ATTRS: &[ResourceAttr] = &[
         attr: "backup_retention_period",
         absent: Absent::Default("0"),
         shape: Shape::AsWritten,
-        unless_attr: Some("replicate_source_db"),
+        unless_attrs: &[
+            "replicate_source_db",
+            "replicate_source_db_cluster",
+            "snapshot_identifier",
+            "restore_to_point_in_time",
+        ],
     },
     ResourceAttr {
         resource_type: "aws_rds_cluster",
@@ -857,7 +1098,7 @@ const RESOURCE_ATTRS: &[ResourceAttr] = &[
         attr: "backup_retention_period",
         absent: Absent::Default("1"),
         shape: Shape::AsWritten,
-        unless_attr: None,
+        unless_attrs: &[],
     },
     ResourceAttr {
         resource_type: "google_sql_database_instance",
@@ -866,7 +1107,7 @@ const RESOURCE_ATTRS: &[ResourceAttr] = &[
         attr: "enabled",
         absent: Absent::Default("false"),
         shape: Shape::AsWritten,
-        unless_attr: None,
+        unless_attrs: &[],
     },
     ResourceAttr {
         resource_type: "google_sql_database_instance",
@@ -875,7 +1116,7 @@ const RESOURCE_ATTRS: &[ResourceAttr] = &[
         attr: "point_in_time_recovery_enabled",
         absent: Absent::Default("false"),
         shape: Shape::AsWritten,
-        unless_attr: None,
+        unless_attrs: &[],
     },
     // RC-017: a single-AZ instance has no standby in another zone.
     ResourceAttr {
@@ -885,7 +1126,7 @@ const RESOURCE_ATTRS: &[ResourceAttr] = &[
         attr: "multi_az",
         absent: Absent::Default("false"),
         shape: Shape::AsWritten,
-        unless_attr: None,
+        unless_attrs: &[],
     },
     // RC-017: ZONAL has no failover replica in a second zone.
     ResourceAttr {
@@ -895,7 +1136,7 @@ const RESOURCE_ATTRS: &[ResourceAttr] = &[
         attr: "availability_type",
         absent: Absent::Default("ZONAL"),
         shape: Shape::AsWritten,
-        unless_attr: None,
+        unless_attrs: &[],
     },
     // RC-017: a zone location is a zonal cluster (one control-plane zone); a
     // region location is a regional one. An absent location falls back to
@@ -907,7 +1148,7 @@ const RESOURCE_ATTRS: &[ResourceAttr] = &[
         attr: "location",
         absent: Absent::Elsewhere("provider-setting"),
         shape: Shape::Location,
-        unless_attr: None,
+        unless_attrs: &[],
     },
     // RC-017: how many zones the pool's nodes spread over. An absent list
     // inherits the cluster's zones, which the pool body does not name.
@@ -918,8 +1159,78 @@ const RESOURCE_ATTRS: &[ResourceAttr] = &[
         attr: "node_locations",
         absent: Absent::Elsewhere("inherited"),
         shape: Shape::ListCount,
-        unless_attr: None,
+        unless_attrs: &[],
     },
+    // RC-028: how long a log store keeps what it is sent. A CloudWatch log
+    // group with no retention, or `0`, never expires.
+    ResourceAttr {
+        resource_type: "aws_cloudwatch_log_group",
+        packet_key: "resource.aws_cloudwatch_log_group.retention_in_days",
+        blocks: &[],
+        attr: "retention_in_days",
+        absent: Absent::Default("never"),
+        shape: Shape::RetentionDays {
+            zero: Some("never"),
+        },
+        unless_attrs: &[],
+    },
+    // RC-028: an absent workspace retention takes the service's default.
+    ResourceAttr {
+        resource_type: "azurerm_log_analytics_workspace",
+        packet_key: "resource.azurerm_log_analytics_workspace.retention_in_days",
+        blocks: &[],
+        attr: "retention_in_days",
+        absent: Absent::Elsewhere("service-default"),
+        shape: Shape::RetentionDays { zero: None },
+        unless_attrs: &[],
+    },
+    // RC-028: a log bucket created with no retention, or `0`, takes the
+    // service's default.
+    ResourceAttr {
+        resource_type: "google_logging_project_bucket_config",
+        packet_key: "resource.google_logging_project_bucket_config.retention_days",
+        blocks: &[],
+        attr: "retention_days",
+        absent: Absent::Elsewhere("service-default"),
+        shape: Shape::RetentionDays { zero: None },
+        unless_attrs: &[],
+    },
+    ResourceAttr {
+        resource_type: "google_logging_folder_bucket_config",
+        packet_key: "resource.google_logging_folder_bucket_config.retention_days",
+        blocks: &[],
+        attr: "retention_days",
+        absent: Absent::Elsewhere("service-default"),
+        shape: Shape::RetentionDays { zero: None },
+        unless_attrs: &[],
+    },
+    ResourceAttr {
+        resource_type: "google_logging_organization_bucket_config",
+        packet_key: "resource.google_logging_organization_bucket_config.retention_days",
+        blocks: &[],
+        attr: "retention_days",
+        absent: Absent::Elsewhere("service-default"),
+        shape: Shape::RetentionDays { zero: None },
+        unless_attrs: &[],
+    },
+    ResourceAttr {
+        resource_type: "google_logging_billing_account_bucket_config",
+        packet_key: "resource.google_logging_billing_account_bucket_config.retention_days",
+        blocks: &[],
+        attr: "retention_days",
+        absent: Absent::Elsewhere("service-default"),
+        shape: Shape::RetentionDays { zero: None },
+        unless_attrs: &[],
+    },
+];
+
+/// The Cloud SQL facts a read replica (`master_instance_name` set) carries
+/// undecided: its primary holds the backups, and the replica's own
+/// availability type is not the instance's failover posture.
+const REPLICA_UNDECIDED: &[&str] = &[
+    "resource.google_sql_database_instance.backup_configuration.enabled",
+    "resource.google_sql_database_instance.backup_configuration.point_in_time_recovery_enabled",
+    "resource.google_sql_database_instance.settings.availability_type",
 ];
 
 /// The shape of a GCP location name: `region` (`us-central1`) or `zone`
@@ -1006,6 +1317,16 @@ fn resolve_row(
                 (_, _, chain) => unresolvable(chain, "not-a-list"),
             },
         },
+        Shape::RetentionDays { zero } => match resolve_value(rel, key_path, v, vars) {
+            (Some(days), res, mut chain) if days.trim() == "0" => match zero {
+                Some(z) => (Some(z.to_string()), res, chain),
+                None => {
+                    chain.push(ProvenanceStep::new("", row.attr, "service-default"));
+                    (None, Resolution::Unresolvable, chain)
+                }
+            },
+            resolved => resolved,
+        },
     }
 }
 
@@ -1033,6 +1354,481 @@ fn lookup_attr<'a>(body: &'a [Item], blocks: &[&str], attr: &str) -> AttrLookup<
     match get_attr(body, attr) {
         Some(v) => AttrLookup::Found(v),
         None => AttrLookup::Absent,
+    }
+}
+
+// --- the least-privilege facts (RC-044) ---
+
+/// One packet's (value, resolution, provenance chain).
+type Fact = (Option<String>, Resolution, Vec<ProvenanceStep>);
+
+fn unresolved(mut chain: Vec<ProvenanceStep>, rel: &str, key_path: &str, role: &str) -> Fact {
+    chain.push(ProvenanceStep::new(rel, key_path, role));
+    (None, Resolution::Unresolvable, chain)
+}
+
+/// The IAM grants whose `role` is classed by [`role_class`].
+const GOOGLE_IAM_GRANTS: &[&str] = &[
+    "google_project_iam_member",
+    "google_project_iam_binding",
+    "google_folder_iam_member",
+    "google_folder_iam_binding",
+    "google_organization_iam_member",
+    "google_organization_iam_binding",
+];
+
+/// The AWS resources whose `policy` is an IAM policy document.
+const AWS_IAM_POLICIES: &[&str] = &[
+    "aws_iam_policy",
+    "aws_iam_role_policy",
+    "aws_iam_user_policy",
+    "aws_iam_group_policy",
+];
+
+/// The least-privilege fact one resource carries, if its type has one:
+/// (packet key, fact).
+fn least_privilege_fact(
+    ty: &str,
+    name: &str,
+    body: &[Item],
+    rel: &str,
+    vars: &VarTable,
+) -> Option<(&'static str, Fact)> {
+    let base = format!("resource.{ty}.{name}");
+    let key = match ty {
+        "google_service_account_key" => "resource.google_service_account_key.declared",
+        "aws_iam_access_key" => "resource.aws_iam_access_key.declared",
+        ty if GOOGLE_IAM_GRANTS.contains(&ty) => "resource.google_iam.role-class",
+        ty if AWS_IAM_POLICIES.contains(&ty) => "resource.aws_iam.statement-wildcard",
+        "google_container_node_pool" => "resource.google_container_node_pool.node-identity",
+        // A cluster's nodes are described here only by an inline node_config;
+        // without one they are a separate node pool's.
+        "google_container_cluster"
+            if get_blocks(body, "node_config").next().is_some()
+                || get_blocks(body, "dynamic")
+                    .any(|d| d.labels.first().is_some_and(|l| l == "node_config")) =>
+        {
+            "resource.google_container_node_pool.node-identity"
+        }
+        _ => return None,
+    };
+    let fact = match key {
+        "resource.google_iam.role-class" => role_class_fact(body, rel, &base, vars),
+        "resource.aws_iam.statement-wildcard" => policy_wildcard_fact(
+            get_attr(body, "policy"),
+            rel,
+            &format!("{base}.policy"),
+            vars,
+        ),
+        "resource.google_container_node_pool.node-identity" => {
+            node_identity_fact(body, rel, &base, vars)
+        }
+        _ => declared_fact(body, rel, &base, vars),
+    };
+    Some((key, fact))
+}
+
+/// The credential hygiene fact (RC-072) a static key resource carries
+/// beside its least-privilege `declared` fact (RC-044): the same existence,
+/// valued `declared` | `none`, under its own key so each control has a spec:
+/// (key, value). The caller undecides it under the
+/// [`crate::non_production::STATIC_CREDENTIAL_DIR_TOKENS`] directories,
+/// where RC-044's fact stays.
+fn static_credential(
+    declared_key: &str,
+    declared: Option<&str>,
+) -> Option<(&'static str, Option<String>)> {
+    let key = match declared_key {
+        "resource.google_service_account_key.declared" => {
+            "resource.google_service_account_key.static-credential"
+        }
+        "resource.aws_iam_access_key.declared" => "resource.aws_iam_access_key.static-credential",
+        _ => return None,
+    };
+    let value = declared.map(|v| if v == "true" { "declared" } else { "none" }.to_string());
+    Some((key, value))
+}
+
+/// Whether the resource exists: `true` unless `count` or `for_each` can make
+/// it zero instances. A literal zero (or an empty literal collection) is
+/// `false`; one that needs evaluation (`var.create ? 1 : 0`) abstains.
+fn declared_fact(body: &[Item], rel: &str, base: &str, vars: &VarTable) -> Fact {
+    if let Some(v) = get_attr(body, "count") {
+        let key_path = format!("{base}.count");
+        return match resolve_value(rel, &key_path, v, vars) {
+            (Some(n), res, chain) => match n.parse::<u64>() {
+                Ok(n) => (Some((n > 0).to_string()), res, chain),
+                Err(_) => unresolved(chain, rel, &key_path, "not-a-count"),
+            },
+            unknown => unknown,
+        };
+    }
+    if let Some(v) = get_attr(body, "for_each") {
+        let key_path = format!("{base}.for_each");
+        let explicit = vec![ProvenanceStep::new(rel, &key_path, "explicit")];
+        return match v {
+            Value::List(items) => (
+                Some((!items.is_empty()).to_string()),
+                Resolution::AsAuthored,
+                explicit,
+            ),
+            Value::Object(attrs) => (
+                Some((!attrs.is_empty()).to_string()),
+                Resolution::AsAuthored,
+                explicit,
+            ),
+            _ => unresolved(Vec::new(), rel, &key_path, "expression"),
+        };
+    }
+    (
+        Some("true".to_string()),
+        Resolution::AsAuthored,
+        vec![ProvenanceStep::new(rel, base, "explicit")],
+    )
+}
+
+/// The class of a GCP IAM role name: the basic roles owner and editor are
+/// `primitive`, viewer is `viewer`, a project or organization role is
+/// `custom`, any other `roles/...` is `predefined`. Anything else is `None`.
+fn role_class(role: &str) -> Option<&'static str> {
+    match role {
+        "roles/owner" | "roles/editor" => Some("primitive"),
+        "roles/viewer" => Some("viewer"),
+        r if r.starts_with("projects/") || r.starts_with("organizations/") => Some("custom"),
+        r if r.len() > "roles/".len() && r.starts_with("roles/") => Some("predefined"),
+        _ => None,
+    }
+}
+
+fn role_class_fact(body: &[Item], rel: &str, base: &str, vars: &VarTable) -> Fact {
+    let key_path = format!("{base}.role");
+    let Some(v) = get_attr(body, "role") else {
+        return unresolved(Vec::new(), rel, &key_path, "absent");
+    };
+    match resolve_value(rel, &key_path, v, vars) {
+        (Some(role), res, chain) => match role_class(&role) {
+            Some(class) => (Some(class.to_string()), res, chain),
+            None => unresolved(chain, rel, &key_path, "unrecognized"),
+        },
+        unknown => unknown,
+    }
+}
+
+/// The scope that grants a node every API its service account may call.
+const CLOUD_PLATFORM_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
+
+/// Who the nodes act as. `default-account`: no `service_account` (the
+/// Compute Engine default account), or that account named outright.
+/// `cloud-platform-scope`: a custom account holding the all-APIs scope.
+/// `dedicated`: a custom account with narrower scopes; an absent
+/// `oauth_scopes` is the provider's default set, which excludes
+/// cloud-platform.
+fn node_identity_fact(body: &[Item], rel: &str, base: &str, vars: &VarTable) -> Fact {
+    let account_path = format!("{base}.node_config.service_account");
+    let (account, res, mut chain) = match lookup_attr(body, &["node_config"], "service_account") {
+        AttrLookup::Dynamic => {
+            return unresolved(
+                Vec::new(),
+                rel,
+                &format!("{base}.node_config"),
+                "expression",
+            )
+        }
+        AttrLookup::Absent => {
+            return (
+                Some("default-account".to_string()),
+                Resolution::PlatformDefault,
+                vec![
+                    ProvenanceStep::new(rel, &account_path, "absent"),
+                    ProvenanceStep::new("", "service_account", "platform-default"),
+                ],
+            )
+        }
+        AttrLookup::Found(v) => match resolve_value(rel, &account_path, v, vars) {
+            (Some(a), res, chain) => (a, res, chain),
+            unknown => return unknown,
+        },
+    };
+    if account.is_empty()
+        || account == "default"
+        || account.ends_with("-compute@developer.gserviceaccount.com")
+    {
+        return (Some("default-account".to_string()), res, chain);
+    }
+    let scopes_path = format!("{base}.node_config.oauth_scopes");
+    let identity = match lookup_attr(body, &["node_config"], "oauth_scopes") {
+        AttrLookup::Absent => {
+            chain.push(ProvenanceStep::new(rel, &scopes_path, "absent"));
+            "dedicated"
+        }
+        AttrLookup::Found(Value::List(scopes)) => {
+            chain.push(ProvenanceStep::new(rel, &scopes_path, "explicit"));
+            if scopes
+                .iter()
+                .any(|s| s == CLOUD_PLATFORM_SCOPE || s == "cloud-platform")
+            {
+                "cloud-platform-scope"
+            } else {
+                "dedicated"
+            }
+        }
+        // A scope list never resolves through a variable: one-hop resolution
+        // carries scalar literals only.
+        _ => return unresolved(chain, rel, &scopes_path, "expression"),
+    };
+    (Some(identity.to_string()), res, chain)
+}
+
+/// How wide a policy's Allow statements reach, narrowest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Wildcard {
+    None,
+    Resource,
+    Action,
+    ActionAndResource,
+}
+
+impl Wildcard {
+    fn as_str(self) -> &'static str {
+        match self {
+            Wildcard::None => "none",
+            Wildcard::Resource => "resource",
+            Wildcard::Action => "action",
+            Wildcard::ActionAndResource => "action-and-resource",
+        }
+    }
+
+    /// One statement: every action on every resource; else any action
+    /// wildcard (`*` or a whole service, `s3:*`), whatever the resource;
+    /// else every resource.
+    fn of(actions: &[String], resources: &[String]) -> Wildcard {
+        let all_actions = actions.iter().any(|a| a == "*" || a == "*:*");
+        let all_resources = resources.iter().any(|r| r == "*");
+        if all_actions && all_resources {
+            Wildcard::ActionAndResource
+        } else if all_actions || actions.iter().any(|a| a.ends_with(":*")) {
+            Wildcard::Action
+        } else if all_resources {
+            Wildcard::Resource
+        } else {
+            Wildcard::None
+        }
+    }
+}
+
+/// A statement's actions or resources as read: the literal strings, and
+/// whether some part needs evaluation (and so might be `*`).
+#[derive(Default)]
+struct Part {
+    known: Vec<String>,
+    unknown: bool,
+}
+
+impl Part {
+    fn unread() -> Part {
+        Part {
+            known: Vec::new(),
+            unknown: true,
+        }
+    }
+
+    /// The widest the part could evaluate to.
+    fn widest(&self) -> Vec<String> {
+        let mut all = self.known.clone();
+        if self.unknown {
+            all.push("*".to_string());
+        }
+        all
+    }
+}
+
+/// One policy statement as read; `allow` is `None` when the effect needs
+/// evaluation.
+struct Statement {
+    allow: Option<bool>,
+    actions: Part,
+    resources: Part,
+}
+
+impl Statement {
+    fn unread() -> Statement {
+        Statement {
+            allow: None,
+            actions: Part::unread(),
+            resources: Part::unread(),
+        }
+    }
+}
+
+/// The widest wildcard among the Allow statements, when the parts that need
+/// evaluation cannot change it: the class of what is read must equal the
+/// class if every unknown part were `*`. `s3:*` on a referenced bucket is
+/// `action` either way; `s3:GetObject` on one is open.
+fn widest_wildcard(statements: &[Statement]) -> Option<Wildcard> {
+    let (mut least, mut most) = (Wildcard::None, Wildcard::None);
+    for s in statements {
+        if s.allow == Some(false) {
+            continue;
+        }
+        most = most.max(Wildcard::of(&s.actions.widest(), &s.resources.widest()));
+        if s.allow == Some(true) {
+            least = least.max(Wildcard::of(&s.actions.known, &s.resources.known));
+        }
+    }
+    (least == most).then_some(least)
+}
+
+/// A JSON policy string as a [`Doc`]; a string with a template in it is a
+/// part that needs evaluation.
+fn json_doc(src: &str) -> Option<Doc> {
+    fn conv(v: &serde_json::Value) -> Doc {
+        match v {
+            serde_json::Value::String(s) if !s.contains("${") && !s.contains("%{") => {
+                Doc::Str(s.clone())
+            }
+            serde_json::Value::Array(items) => Doc::List(items.iter().map(conv).collect()),
+            serde_json::Value::Object(m) => {
+                Doc::Map(m.iter().map(|(k, v)| (k.clone(), conv(v))).collect())
+            }
+            _ => Doc::Unknown,
+        }
+    }
+    serde_json::from_str(src).ok().map(|v| conv(&v))
+}
+
+/// The statements of a JSON policy document. `Statement` may be one object
+/// or a list; `Action` and `Resource` one string or a list. A statement
+/// without them (`NotAction`, `NotResource`) is unread, never assumed narrow.
+fn json_statements(doc: &Doc) -> Option<Vec<Statement>> {
+    fn field<'a>(m: &'a [(String, Doc)], key: &str) -> Option<&'a Doc> {
+        m.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+    }
+    fn part(d: Option<&Doc>) -> Part {
+        match d {
+            Some(Doc::Str(s)) => Part {
+                known: vec![s.clone()],
+                unknown: false,
+            },
+            Some(Doc::List(items)) => Part {
+                known: items
+                    .iter()
+                    .filter_map(|i| match i {
+                        Doc::Str(s) => Some(s.clone()),
+                        _ => None,
+                    })
+                    .collect(),
+                unknown: items.iter().any(|i| !matches!(i, Doc::Str(_))),
+            },
+            _ => Part::unread(),
+        }
+    }
+    let Doc::Map(top) = doc else { return None };
+    let statements = match field(top, "Statement")? {
+        Doc::List(items) => items.iter().collect(),
+        one @ Doc::Map(_) => vec![one],
+        _ => return None,
+    };
+    Some(
+        statements
+            .into_iter()
+            .map(|s| {
+                let Doc::Map(s) = s else {
+                    return Statement::unread();
+                };
+                Statement {
+                    allow: match field(s, "Effect") {
+                        Some(Doc::Str(e)) => Some(e == "Allow"),
+                        _ => None,
+                    },
+                    actions: part(field(s, "Action")),
+                    resources: part(field(s, "Resource")),
+                }
+            })
+            .collect(),
+    )
+}
+
+/// `resource.aws_iam.statement-wildcard` of a resource's `policy`: a
+/// `jsonencode({...})` structure, a heredoc, or a string (literal or one
+/// variable hop) holding JSON. `file()`, `templatefile()` and other
+/// references abstain.
+fn policy_wildcard_fact(v: Option<&Value>, rel: &str, key_path: &str, vars: &VarTable) -> Fact {
+    let Some(v) = v else {
+        return unresolved(Vec::new(), rel, key_path, "absent");
+    };
+    let explicit = || vec![ProvenanceStep::new(rel, key_path, "explicit")];
+    let (doc, res, chain) = match v {
+        Value::Json(doc) => (Some(doc.clone()), Resolution::AsAuthored, explicit()),
+        Value::Heredoc(body) => (json_doc(body), Resolution::AsAuthored, explicit()),
+        other => match resolve_value(rel, key_path, other, vars) {
+            (Some(s), res, chain) => (json_doc(&s), res, chain),
+            unknown => return unknown,
+        },
+    };
+    match doc
+        .as_ref()
+        .and_then(json_statements)
+        .and_then(|s| widest_wildcard(&s))
+    {
+        Some(w) => (Some(w.as_str().to_string()), res, chain),
+        None => unresolved(chain, rel, key_path, "unreadable"),
+    }
+}
+
+/// `resource.aws_iam.statement-wildcard` of a `data "aws_iam_policy_document"`
+/// block. `effect` defaults to Allow; a statement with no `resources` and no
+/// `not_resources` (a trust policy's) names no resource. A `dynamic`
+/// statement, or a document merged from others, leaves the answer open.
+fn policy_document_fact(body: &[Item], rel: &str, base: &str, vars: &VarTable) -> Fact {
+    let key_path = format!("{base}.statement");
+    let mut statements: Vec<Statement> = get_blocks(body, "statement")
+        .map(|s| Statement {
+            allow: match get_attr(&s.body, "effect") {
+                None => Some(true),
+                Some(v) => resolve_value(rel, &key_path, v, vars)
+                    .0
+                    .map(|e| e == "Allow"),
+            },
+            actions: match get_attr(&s.body, "actions") {
+                Some(Value::List(items)) => Part {
+                    known: items.clone(),
+                    unknown: false,
+                },
+                _ => Part::unread(),
+            },
+            resources: match (
+                get_attr(&s.body, "resources"),
+                get_attr(&s.body, "not_resources"),
+            ) {
+                (Some(Value::List(items)), _) => Part {
+                    known: items.clone(),
+                    unknown: false,
+                },
+                (None, None) => Part::default(),
+                _ => Part::unread(),
+            },
+        })
+        .collect();
+    let merged = [
+        "source_policy_documents",
+        "override_policy_documents",
+        "source_json",
+        "override_json",
+    ]
+    .iter()
+    .any(|a| get_attr(body, a).is_some());
+    if merged
+        || get_blocks(body, "dynamic").any(|d| d.labels.first().is_some_and(|l| l == "statement"))
+    {
+        statements.push(Statement::unread());
+    }
+    match widest_wildcard(&statements) {
+        Some(w) => (
+            Some(w.as_str().to_string()),
+            Resolution::AsAuthored,
+            vec![ProvenanceStep::new(rel, &key_path, "explicit")],
+        ),
+        None => unresolved(Vec::new(), rel, &key_path, "unreadable"),
     }
 }
 
@@ -1065,7 +1861,14 @@ struct ModuleFacts {
 ///     shared module declares no provider configuration.
 ///   * neither → `indeterminate`, and NO root-backend packet: abstaining
 ///     beats flagging a published module for lacking a backend.
-fn emit_module_kinds(modules: &[ModuleFacts], snapshot_id: &str, out: &mut Retrieved) {
+///
+/// Returns the directories of the reusable modules.
+fn emit_module_kinds<'a>(
+    modules: &'a [ModuleFacts],
+    snapshot_id: &str,
+    out: &mut Retrieved,
+) -> Vec<&'a str> {
+    let mut reusable = Vec::new();
     // Target directory → the first call that names it from ANOTHER directory.
     let mut callers: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
     for m in modules {
@@ -1105,7 +1908,11 @@ fn emit_module_kinds(modules: &[ModuleFacts], snapshot_id: &str, out: &mut Retri
                 ..m.backend.clone()
             });
         }
+        if kind == "reusable" {
+            reusable.push(m.dir.as_str());
+        }
     }
+    reusable
 }
 
 /// Retrieve one module directory: `group` is path-sorted (rel, contents).
@@ -1533,10 +2340,15 @@ fn retrieve_dir(
             }
 
             // The resource-attribute lane: only the rows of RESOURCE_ATTRS.
+            let replica = ty == "google_sql_database_instance"
+                && get_attr(&b.body, "master_instance_name").is_some();
             for row in RESOURCE_ATTRS.iter().filter(|r| r.resource_type == ty) {
-                if row
-                    .unless_attr
-                    .is_some_and(|a| get_attr(&b.body, a).is_some())
+                let found = lookup_attr(&b.body, row.blocks, row.attr);
+                if matches!(found, AttrLookup::Absent)
+                    && row
+                        .unless_attrs
+                        .iter()
+                        .any(|a| has_attr_or_block(&b.body, a))
                 {
                     continue;
                 }
@@ -1545,11 +2357,58 @@ fn retrieve_dir(
                     .chain(std::iter::once(row.attr.to_string()))
                     .collect::<Vec<_>>()
                     .join(".");
-                let found = lookup_attr(&b.body, row.blocks, row.attr);
                 let (value, resolution, prov) = resolve_row(row, rel, &key_path, found, &vars);
-                out.packets
-                    .push(packet(rel, &unit, row.packet_key, value, resolution, prov));
+                let mut p = packet(rel, &unit, row.packet_key, value, resolution, prov);
+                if replica && REPLICA_UNDECIDED.contains(&row.packet_key) {
+                    crate::non_production::undecide(&mut p, "read replica");
+                }
+                if matches!(row.shape, Shape::RetentionDays { .. }) {
+                    if let Some(t) = crate::log_retention::eval_dir_token(rel) {
+                        crate::non_production::undecide(&mut p, &format!("eval fixture: {t}"));
+                    }
+                }
+                out.packets.push(p);
             }
+
+            if let Some((key, (value, resolution, prov))) =
+                least_privilege_fact(ty, name, &b.body, rel, &vars)
+            {
+                if let Some((cred_key, cred_value)) = static_credential(key, value.as_deref()) {
+                    let mut p = packet(rel, &unit, cred_key, cred_value, resolution, prov.clone());
+                    if let Some(t) = crate::non_production::static_credential_dir_token(rel) {
+                        crate::non_production::undecide(
+                            &mut p,
+                            &format!("not a deployed credential: {t}"),
+                        );
+                    }
+                    out.packets.push(p);
+                }
+                out.packets
+                    .push(packet(rel, &unit, key, value, resolution, prov));
+            }
+        }
+    }
+
+    // The policy-document data source is where most IAM policies are
+    // written; its JSON is what an aws_iam_* `policy` then references.
+    for (rel, items) in &parsed_tf {
+        for b in get_blocks(items, "data") {
+            let (Some(ty), Some(name)) = (b.labels.first(), b.labels.get(1)) else {
+                continue;
+            };
+            if ty != "aws_iam_policy_document" {
+                continue;
+            }
+            let (value, resolution, prov) =
+                policy_document_fact(&b.body, rel, &format!("data.{ty}.{name}"), &vars);
+            out.packets.push(packet(
+                rel,
+                &format!("data:{ty}.{name}"),
+                "resource.aws_iam.statement-wildcard",
+                value,
+                resolution,
+                prov,
+            ));
         }
     }
 
@@ -1899,6 +2758,162 @@ module "local" {
     }
 
     #[test]
+    fn a_cluster_replica_or_a_restore_emits_no_default_backup_retention() {
+        // The provider sends an absent retention as 0 only on a plain create:
+        // a cluster replica takes no retention, and a restore from a snapshot
+        // or a point in time leaves it to the service.
+        let key = "resource.aws_db_instance.backup_retention_period";
+        for marker in [
+            "replicate_source_db = aws_db_instance.main.identifier\n",
+            "replicate_source_db_cluster = aws_rds_cluster.main.arn\n",
+            "snapshot_identifier = \"final-snap\"\n",
+            "restore_to_point_in_time {\n    use_latest_restorable_time = true\n  }\n",
+        ] {
+            let got = one(&[(
+                "db.tf",
+                &format!("resource \"aws_db_instance\" \"db\" {{\n  {marker}}}\n"),
+            )]);
+            assert!(
+                !got.packets.iter().any(|p| p.key == key),
+                "{marker}: {:#?}",
+                got.packets
+            );
+            // An authored value is still a fact on every path.
+            let got = one(&[(
+                "db.tf",
+                &format!(
+                    "resource \"aws_db_instance\" \"db\" {{\n  {marker}  backup_retention_period = 0\n}}\n"
+                ),
+            )]);
+            let p = find(&got, "resource:aws_db_instance.db", key);
+            assert_eq!(p.resolved_value.as_deref(), Some("0"), "{marker}");
+            assert_ne!(p.resolution, Resolution::PlatformDefault, "{marker}");
+        }
+        // A plain instance still gets the documented 0.
+        let got = one(&[("db.tf", "resource \"aws_db_instance\" \"db\" {}\n")]);
+        let p = find(&got, "resource:aws_db_instance.db", key);
+        assert_eq!(p.resolved_value.as_deref(), Some("0"));
+        assert_eq!(p.resolution, Resolution::PlatformDefault);
+        assert_eq!(p.provenance.last().unwrap().role, "platform-default");
+    }
+
+    #[test]
+    fn a_module_under_a_non_production_path_carries_its_facts_undecided() {
+        let got = one(&[(
+            "course/infra/labs/gcp/02-wordpress/main.tf",
+            "provider \"google\" {}\nresource \"google_sql_database_instance\" \"db\" {\n  settings {\n    tier = \"db-f1-micro\"\n  }\n}\n",
+        )]);
+        let enabled = find(
+            &got,
+            "resource:google_sql_database_instance.db",
+            "resource.google_sql_database_instance.backup_configuration.enabled",
+        );
+        assert_eq!(
+            enabled.resolved_value.as_deref(),
+            Some("undecided: non-production path: course")
+        );
+        for p in got
+            .packets
+            .iter()
+            .filter(|p| p.key != "terraform.module-kind")
+        {
+            let v = p.resolved_value.as_deref().unwrap_or("undecided: ");
+            assert!(v.starts_with("undecided: "), "{}: {v}", p.key);
+        }
+        // What the module IS stays a fact.
+        assert_eq!(
+            module_kind(&got, "course/infra/labs/gcp/02-wordpress/main.tf"),
+            "root"
+        );
+        let got = one(&[(
+            "infra/production/db.tf",
+            "resource \"aws_db_instance\" \"db\" {}\n",
+        )]);
+        let p = find(
+            &got,
+            "resource:aws_db_instance.db",
+            "resource.aws_db_instance.backup_retention_period",
+        );
+        assert_eq!(p.resolved_value.as_deref(), Some("0"));
+    }
+
+    #[test]
+    fn a_cloud_sql_read_replica_carries_backup_and_availability_undecided() {
+        let got = one(&[(
+            "db.tf",
+            "resource \"google_sql_database_instance\" \"replica\" {\n  master_instance_name = google_sql_database_instance.main.name\n  settings {\n    tier = \"db-custom-2-7680\"\n  }\n}\n",
+        )]);
+        for key in [
+            "resource.google_sql_database_instance.backup_configuration.enabled",
+            "resource.google_sql_database_instance.backup_configuration.point_in_time_recovery_enabled",
+            "resource.google_sql_database_instance.settings.availability_type",
+        ] {
+            let p = find(&got, "resource:google_sql_database_instance.replica", key);
+            assert_eq!(p.resolved_value.as_deref(), Some("undecided: read replica"), "{key}");
+        }
+        // The primary is still judged.
+        let got = one(&[(
+            "db.tf",
+            "resource \"google_sql_database_instance\" \"main\" {\n  settings {\n    tier = \"db-custom-2-7680\"\n  }\n}\n",
+        )]);
+        let p = find(
+            &got,
+            "resource:google_sql_database_instance.main",
+            "resource.google_sql_database_instance.settings.availability_type",
+        );
+        assert_eq!(p.resolved_value.as_deref(), Some("ZONAL"));
+    }
+
+    #[test]
+    fn a_reusable_module_leaves_to_its_caller_what_it_does_not_author() {
+        const REUSABLE: &str = "undecided: reusable module: the caller sets this";
+        let got = one(&[
+            (
+                "envs/prod/main.tf",
+                "provider \"aws\" {}\nmodule \"db\" {\n  source = \"../../modules/postgresql\"\n}\n",
+            ),
+            (
+                "modules/postgresql/main.tf",
+                "variable \"multi_az\" {\n  default = false\n}\nresource \"aws_db_instance\" \"db\" {\n  multi_az = var.multi_az\n  backup_retention_period = 7\n}\n",
+            ),
+        ]);
+        assert_eq!(module_kind(&got, "modules/postgresql/main.tf"), "reusable");
+        let value = |key: &str| {
+            find(&got, "resource:aws_db_instance.db", key)
+                .resolved_value
+                .clone()
+                .unwrap_or_default()
+        };
+        // From a variable: the caller sets it.
+        assert_eq!(value("resource.aws_db_instance.multi_az"), REUSABLE);
+        // A literal the module authors stays a fact.
+        assert_eq!(
+            value("resource.aws_db_instance.backup_retention_period"),
+            "7"
+        );
+        // No caller can set a lifecycle, so its default stays a fact.
+        assert_eq!(value("resource.lifecycle.prevent_destroy"), "false");
+
+        // Unset, in a module the caller configures.
+        let got = one(&[
+            (
+                "main.tf",
+                "provider \"google\" {}\nmodule \"sql\" {\n  source = \"./modules/cloudsql-instance\"\n}\n",
+            ),
+            (
+                "modules/cloudsql-instance/main.tf",
+                "resource \"google_sql_database_instance\" \"db\" {\n  settings {\n    tier = \"db-f1-micro\"\n  }\n}\n",
+            ),
+        ]);
+        let p = find(
+            &got,
+            "resource:google_sql_database_instance.db",
+            "resource.google_sql_database_instance.backup_configuration.enabled",
+        );
+        assert_eq!(p.resolved_value.as_deref(), Some(REUSABLE));
+    }
+
+    #[test]
     fn cloud_sql_backup_facts_read_through_nested_blocks() {
         let enabled = "resource.google_sql_database_instance.backup_configuration.enabled";
         let pitr = "resource.google_sql_database_instance.backup_configuration.point_in_time_recovery_enabled";
@@ -2190,6 +3205,357 @@ module "local" {
         );
     }
 
+    // --- least privilege (RC-044) ---
+
+    /// The least-privilege fixture module, read as one directory.
+    fn least_privilege() -> Retrieved {
+        let got = one(&[
+            (
+                "keys.tf",
+                include_str!("../testdata/terraform/least_privilege/keys.tf"),
+            ),
+            (
+                "iam.tf",
+                include_str!("../testdata/terraform/least_privilege/iam.tf"),
+            ),
+            (
+                "policies.tf",
+                include_str!("../testdata/terraform/least_privilege/policies.tf"),
+            ),
+            (
+                "nodes.tf",
+                include_str!("../testdata/terraform/least_privilege/nodes.tf"),
+            ),
+            (
+                "variables.tf",
+                include_str!("../testdata/terraform/least_privilege/variables.tf"),
+            ),
+        ]);
+        assert_eq!(got.unparseable, 0, "the fixture module must parse");
+        got
+    }
+
+    #[test]
+    fn a_google_service_account_key_is_declared_unless_count_says_otherwise() {
+        let got = least_privilege();
+        let key = "resource.google_service_account_key.declared";
+        let at = |name: &str| {
+            fact(
+                &got,
+                &format!("resource:google_service_account_key.{name}"),
+                key,
+            )
+        };
+        assert_eq!(
+            at("ci"),
+            (some("true"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("none"),
+            (some("false"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("maybe"),
+            (None, Resolution::Unresolvable, "expression".into()),
+            "a conditional count may be zero"
+        );
+    }
+
+    #[test]
+    fn an_aws_access_key_is_declared_unless_for_each_says_otherwise() {
+        let got = least_privilege();
+        let key = "resource.aws_iam_access_key.declared";
+        let at = |name: &str| fact(&got, &format!("resource:aws_iam_access_key.{name}"), key);
+        assert_eq!(
+            at("deploy"),
+            (some("true"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("none"),
+            (some("false"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("per_user"),
+            (None, Resolution::Unresolvable, "expression".into())
+        );
+    }
+
+    // RC-072 reads the same existence under its own key, so the RC-044
+    // spec on `declared` and the RC-072 spec on `static-credential` each
+    // decide one control.
+    #[test]
+    fn a_static_key_resource_carries_a_static_credential_fact_beside_declared() {
+        let got = least_privilege();
+        for (unit, want) in [
+            ("google_service_account_key.ci", some("declared")),
+            ("google_service_account_key.none", some("none")),
+            ("google_service_account_key.maybe", None),
+            ("aws_iam_access_key.deploy", some("declared")),
+            ("aws_iam_access_key.none", some("none")),
+            ("aws_iam_access_key.per_user", None),
+        ] {
+            let ty = unit.split('.').next().unwrap();
+            let key = format!("resource.{ty}.static-credential");
+            let p = find(&got, &format!("resource:{unit}"), &key);
+            assert_eq!(p.resolved_value, want, "{unit}");
+            assert!(
+                got.packets
+                    .iter()
+                    .any(|d| d.unit == p.unit && d.key == format!("resource.{ty}.declared")),
+                "{unit} keeps its RC-044 fact"
+            );
+        }
+    }
+
+    #[test]
+    fn a_static_credential_under_a_retired_or_library_tree_is_undecided() {
+        let tf = "resource \"aws_iam_access_key\" \"ci\" {\n  user = \"ci\"\n}\n";
+        let got = one(&[("infra/iam/keys.tf", tf), ("infra/deprecated/keys.tf", tf)]);
+        let at = |file: &str, key: &str| {
+            got.packets
+                .iter()
+                .find(|p| p.file_path == file && p.key == key)
+                .and_then(|p| p.resolved_value.clone())
+        };
+        let cred = "resource.aws_iam_access_key.static-credential";
+        assert_eq!(at("infra/iam/keys.tf", cred), some("declared"));
+        assert_eq!(
+            at("infra/deprecated/keys.tf", cred),
+            some("undecided: not a deployed credential: deprecated")
+        );
+        assert_eq!(
+            at(
+                "infra/deprecated/keys.tf",
+                "resource.aws_iam_access_key.declared"
+            ),
+            some("true"),
+            "the RC-044 fact is unchanged"
+        );
+    }
+
+    #[test]
+    fn a_gcp_role_grant_is_classed_or_unresolved() {
+        let got = least_privilege();
+        let key = "resource.google_iam.role-class";
+        let at = |unit: &str| fact(&got, &format!("resource:{unit}"), key);
+        assert_eq!(
+            at("google_project_iam_member.owner"),
+            (some("primitive"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("google_folder_iam_binding.editor"),
+            (some("primitive"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("google_organization_iam_member.viewer"),
+            (some("viewer"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("google_project_iam_member.custom"),
+            (some("custom"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("google_project_iam_binding.predefined"),
+            (some("predefined"), Resolution::AsAuthored, "default".into()),
+            "one variable hop to a literal default"
+        );
+        assert_eq!(
+            at("google_project_iam_member.from_each"),
+            (None, Resolution::Unresolvable, "expression".into())
+        );
+        for (role, want) in [
+            ("roles/storage.admin", Some("predefined")),
+            ("organizations/1/roles/x", Some("custom")),
+            ("roles/", None),
+            ("owner", None),
+        ] {
+            assert_eq!(role_class(role), want, "{role}");
+        }
+    }
+
+    #[test]
+    fn an_aws_policy_wildcard_is_read_from_jsonencode_heredoc_and_documents() {
+        let got = least_privilege();
+        let key = "resource.aws_iam.statement-wildcard";
+        let at = |unit: &str| fact(&got, unit, key);
+        assert_eq!(
+            at("resource:aws_iam_policy.admin"),
+            (
+                some("action-and-resource"),
+                Resolution::AsAuthored,
+                "explicit".into()
+            )
+        );
+        assert_eq!(
+            at("resource:aws_iam_role_policy.s3_all"),
+            (some("action"), Resolution::AsAuthored, "explicit".into()),
+            "a whole-service action is `action` whatever the referenced resource is"
+        );
+        assert_eq!(
+            at("resource:aws_iam_user_policy.describe"),
+            (some("resource"), Resolution::AsAuthored, "explicit".into()),
+            "a heredoc is read, and a Deny statement grants nothing"
+        );
+        assert_eq!(
+            at("resource:aws_iam_group_policy.scoped"),
+            (some("none"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("resource:aws_iam_policy.from_file"),
+            (None, Resolution::Unresolvable, "expression".into())
+        );
+        assert_eq!(
+            at("resource:aws_iam_policy.from_doc"),
+            (None, Resolution::Unresolvable, "expression".into()),
+            "the referenced document carries its own packet"
+        );
+        assert_eq!(
+            at("resource:aws_iam_role_policy.templated"),
+            (None, Resolution::Unresolvable, "unreadable".into()),
+            "variable actions on every resource could be anything"
+        );
+        assert_eq!(
+            at("data:aws_iam_policy_document.wide"),
+            (
+                some("action-and-resource"),
+                Resolution::AsAuthored,
+                "explicit".into()
+            ),
+            "effect defaults to Allow"
+        );
+        assert_eq!(
+            at("data:aws_iam_policy_document.scoped"),
+            (some("none"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("data:aws_iam_policy_document.assume"),
+            (some("none"), Resolution::AsAuthored, "explicit".into()),
+            "a statement with no resources names none"
+        );
+        assert_eq!(
+            at("data:aws_iam_policy_document.dynamic"),
+            (None, Resolution::Unresolvable, "unreadable".into())
+        );
+    }
+
+    #[test]
+    fn a_policy_string_with_unknown_parts_decides_only_when_they_cannot_matter() {
+        let wild = |json: &str| {
+            json_doc(json)
+                .as_ref()
+                .and_then(json_statements)
+                .and_then(|s| widest_wildcard(&s))
+        };
+        let st = |body: &str| format!(r#"{{"Statement": [{body}]}}"#);
+        assert_eq!(
+            wild(&st(
+                r#"{"Effect": "Allow", "Action": "*", "Resource": "${var.arn}"}"#
+            )),
+            None,
+            "the template might be `*`"
+        );
+        assert_eq!(
+            wild(&st(
+                r#"{"Effect": "Allow", "Action": "*", "Resource": "*"}, {"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}"#
+            )),
+            Some(Wildcard::ActionAndResource),
+            "an unread statement cannot outrank the widest class"
+        );
+        assert_eq!(
+            wild(&st(
+                r#"{"Effect": "Allow", "NotAction": "iam:*", "Resource": "*"}"#
+            )),
+            None,
+            "NotAction is never assumed narrow"
+        );
+        assert_eq!(
+            wild(r#"{"Statement": {"Effect": "Allow", "Action": "*:*", "Resource": "*"}}"#),
+            Some(Wildcard::ActionAndResource),
+            "Statement may be one object"
+        );
+        assert_eq!(wild("not json"), None);
+    }
+
+    #[test]
+    fn gke_node_identity_is_default_scoped_dedicated_or_unresolved() {
+        let got = least_privilege();
+        let key = "resource.google_container_node_pool.node-identity";
+        let at = |unit: &str| fact(&got, &format!("resource:{unit}"), key);
+        assert_eq!(
+            at("google_container_node_pool.bare"),
+            (
+                some("default-account"),
+                Resolution::PlatformDefault,
+                "platform-default".into()
+            ),
+            "no service_account is the Compute Engine default account"
+        );
+        assert_eq!(
+            at("google_container_node_pool.compute_default"),
+            (
+                some("default-account"),
+                Resolution::AsAuthored,
+                "explicit".into()
+            )
+        );
+        assert_eq!(
+            at("google_container_node_pool.broad_scope"),
+            (
+                some("cloud-platform-scope"),
+                Resolution::AsAuthored,
+                "explicit".into()
+            )
+        );
+        assert_eq!(
+            at("google_container_node_pool.dedicated"),
+            (some("dedicated"), Resolution::AsAuthored, "explicit".into())
+        );
+        assert_eq!(
+            at("google_container_node_pool.from_ref"),
+            (None, Resolution::Unresolvable, "expression".into()),
+            "a referenced account might be the default one"
+        );
+        assert_eq!(
+            at("google_container_cluster.inline"),
+            (
+                some("default-account"),
+                Resolution::PlatformDefault,
+                "platform-default".into()
+            )
+        );
+        assert!(
+            !got.packets
+                .iter()
+                .any(|p| p.key == key && p.unit == "resource:google_container_cluster.pools_only"),
+            "a cluster without an inline node_config describes no nodes"
+        );
+    }
+
+    #[test]
+    fn jsonencode_and_heredocs_do_not_derail_the_attributes_after_them() {
+        let got = one(&[(
+            "main.tf",
+            "resource \"aws_iam_policy\" \"p\" {\n  policy = jsonencode(merge(local.a, {\n    x = [1, 2]\n  }))\n  lifecycle {\n    prevent_destroy = true\n  }\n}\n\
+             resource \"aws_iam_policy\" \"q\" {\n  policy = <<EOF\n{\"Statement\": []}\nEOF\n  lifecycle {\n    prevent_destroy = true\n  }\n}\n",
+        )]);
+        assert_eq!(got.unparseable, 0);
+        for unit in ["resource:aws_iam_policy.p", "resource:aws_iam_policy.q"] {
+            assert_eq!(
+                find(&got, unit, "resource.lifecycle.prevent_destroy").resolved_value,
+                some("true"),
+                "{unit}"
+            );
+        }
+        assert_eq!(
+            fact(
+                &got,
+                "resource:aws_iam_policy.q",
+                "resource.aws_iam.statement-wildcard"
+            ),
+            (some("none"), Resolution::AsAuthored, "explicit".into())
+        );
+    }
+
     // --- root vs reusable modules (RC-016) ---
 
     fn module_kind(got: &Retrieved, file: &str) -> String {
@@ -2462,7 +3828,7 @@ module "local" {
                 "envs/prod/versions.tf",
                 "terraform {\n  required_version = \">= 1.5\"\n}\n",
             ),
-            ("envs/dev/main.tf", "resource \"a\" \"b\" {}\n"),
+            ("envs/second/main.tf", "resource \"a\" \"b\" {}\n"),
         ]);
         // prod merges the two terraform blocks: backend from one file,
         // required_version from the other.
@@ -2480,12 +3846,12 @@ module "local" {
             })
             .expect("prod required_version packet");
         assert_eq!(prod_rv.resolved_value.as_deref(), Some(">= 1.5"));
-        // dev is its own module with its own defaults.
+        // second is its own module with its own defaults.
         let dev_backend = got
             .packets
             .iter()
-            .find(|p| p.file_path == "envs/dev/main.tf" && p.key == "terraform.backend")
-            .expect("dev backend packet");
+            .find(|p| p.file_path == "envs/second/main.tf" && p.key == "terraform.backend")
+            .expect("second backend packet");
         assert_eq!(dev_backend.resolved_value.as_deref(), Some("local"));
     }
 
@@ -2567,5 +3933,148 @@ resource "aws_instance" "web" {
         assert_eq!(classify_source("github.com/acme/net"), "git");
         assert_eq!(classify_source("s3::https://bucket/x.zip"), "other");
         assert_eq!(classify_source("https://example.com/x.zip"), "other");
+    }
+
+    /// The verdict one unconditional expectation gives a packet.
+    fn judge(p: &ConfigPacket, expect: rvl_spec::ConfigExpect) -> rvl_core::Verdict {
+        let specs = rvl_spec::SpecCache::from_file(rvl_spec::SpecFile {
+            config_keys: vec![rvl_spec::ConfigKeySpec {
+                format: "terraform".into(),
+                key: p.key.clone(),
+                expect,
+                confidence: 0.9,
+                rationale: String::new(),
+                control: String::new(),
+                severity: String::new(),
+                fix: String::new(),
+                gate: String::new(),
+            }],
+            ..Default::default()
+        });
+        crate::eval::evaluate(p, &[], &specs).verdict
+    }
+
+    const LOG_GROUPS: &str = "\
+variable \"days\" {\n  default = 14\n}\n\
+variable \"open\" {}\n\
+resource \"aws_cloudwatch_log_group\" \"short\" {\n  retention_in_days = 7\n}\n\
+resource \"aws_cloudwatch_log_group\" \"long\" {\n  retention_in_days = 90\n}\n\
+resource \"aws_cloudwatch_log_group\" \"unset\" {\n  name = \"app\"\n}\n\
+resource \"aws_cloudwatch_log_group\" \"zero\" {\n  retention_in_days = 0\n}\n\
+resource \"aws_cloudwatch_log_group\" \"by_default\" {\n  retention_in_days = var.days\n}\n\
+resource \"aws_cloudwatch_log_group\" \"by_caller\" {\n  retention_in_days = var.open\n}\n\
+resource \"aws_cloudwatch_log_group\" \"computed\" {\n  retention_in_days = local.days * 2\n}\n\
+terraform {\n  backend \"s3\" {}\n}\n";
+
+    // RC-028: `at_least 30` alone decides a log group. A literal under 30
+    // (directly or as a variable's literal default) violates; a group that
+    // never expires or whose retention needs evaluation is no finding.
+    #[test]
+    fn a_log_group_retention_is_days_or_never_and_at_least_30_decides_it() {
+        use rvl_core::Verdict::{Abstain, Satisfies, Violates};
+        let got = one(&[("logs/main.tf", LOG_GROUPS)]);
+        let key = "resource.aws_cloudwatch_log_group.retention_in_days";
+        for (name, value, verdict) in [
+            ("short", some("7"), Violates),
+            ("long", some("90"), Satisfies),
+            ("unset", some("never"), Abstain),
+            ("zero", some("never"), Abstain),
+            ("by_default", some("14"), Violates),
+            ("by_caller", None, Abstain),
+            ("computed", None, Abstain),
+        ] {
+            let p = find(
+                &got,
+                &format!("resource:aws_cloudwatch_log_group.{name}"),
+                key,
+            );
+            assert_eq!(p.resolved_value, value, "{name}");
+            let expect = rvl_spec::ConfigExpect::AtLeast { value: 30.0 };
+            assert_eq!(judge(p, expect), verdict, "{name}");
+        }
+        let unset = find(&got, "resource:aws_cloudwatch_log_group.unset", key);
+        assert_eq!(unset.resolution, Resolution::PlatformDefault);
+    }
+
+    #[test]
+    fn workspace_and_log_bucket_retention_is_read_and_a_default_is_unresolvable() {
+        let tf = "\
+resource \"azurerm_log_analytics_workspace\" \"short\" {\n  retention_in_days = 7\n}\n\
+resource \"azurerm_log_analytics_workspace\" \"unset\" {\n  sku = \"PerGB2018\"\n}\n\
+resource \"google_logging_project_bucket_config\" \"short\" {\n  retention_days = 14\n}\n\
+resource \"google_logging_folder_bucket_config\" \"long\" {\n  retention_days = 400\n}\n\
+resource \"google_logging_organization_bucket_config\" \"zero\" {\n  retention_days = 0\n}\n\
+resource \"google_logging_billing_account_bucket_config\" \"unset\" {\n  bucket_id = \"b\"\n}\n\
+terraform {\n  backend \"gcs\" {}\n}\n";
+        let got = one(&[("logs/main.tf", tf)]);
+        for (unit, key, value) in [
+            (
+                "azurerm_log_analytics_workspace.short",
+                "retention_in_days",
+                some("7"),
+            ),
+            (
+                "azurerm_log_analytics_workspace.unset",
+                "retention_in_days",
+                None,
+            ),
+            (
+                "google_logging_project_bucket_config.short",
+                "retention_days",
+                some("14"),
+            ),
+            (
+                "google_logging_folder_bucket_config.long",
+                "retention_days",
+                some("400"),
+            ),
+            (
+                "google_logging_organization_bucket_config.zero",
+                "retention_days",
+                None,
+            ),
+            (
+                "google_logging_billing_account_bucket_config.unset",
+                "retention_days",
+                None,
+            ),
+        ] {
+            let ty = unit.split('.').next().unwrap();
+            let p = find(
+                &got,
+                &format!("resource:{unit}"),
+                &format!("resource.{ty}.{key}"),
+            );
+            assert_eq!(p.resolved_value, value, "{unit}");
+            if value.is_none() {
+                assert_eq!(p.resolution, Resolution::Unresolvable, "{unit}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_log_group_under_an_eval_or_test_tree_is_undecided() {
+        let tf = "resource \"aws_cloudwatch_log_group\" \"app\" {\n  retention_in_days = 7\n}\n";
+        let got = one(&[
+            ("infra/logs/main.tf", tf),
+            ("evals/task-1/evidence/main.tf", tf),
+            ("benchmarks/logs/main.tf", tf),
+        ]);
+        let key = "resource.aws_cloudwatch_log_group.retention_in_days";
+        let at = |file: &str| {
+            got.packets
+                .iter()
+                .find(|p| p.file_path == file && p.key == key)
+                .and_then(|p| p.resolved_value.clone())
+        };
+        assert_eq!(at("infra/logs/main.tf"), some("7"));
+        assert_eq!(
+            at("evals/task-1/evidence/main.tf"),
+            some("undecided: eval fixture: evals")
+        );
+        assert_eq!(
+            at("benchmarks/logs/main.tf"),
+            some("undecided: non-production path: benchmarks")
+        );
     }
 }

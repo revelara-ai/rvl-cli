@@ -25,10 +25,28 @@
 //!     the image reference itself), `container.image-pull-policy`
 //!     (documented conditional default: Always for latest/untagged,
 //!     IfNotPresent otherwise)
-//!   * neither `workload.replicas` nor the liveness/readiness probes are
-//!     emitted for a manifest under a test or fixture directory (see
-//!     [`TEST_DIR_SEGMENTS`]), nor the two probes for a Job or CronJob
-//!     container: the specs abstain on what is not deployed or not serving
+//!   * nothing is emitted for a manifest that is not deployed to
+//!     production (see [`crate::non_production`] and [`super::dispatch`]):
+//!     the specs abstain on what is not deployed
+//!   * a bare manifest that is a kustomize patch fragment
+//!     ([`crate::non_production::patch_fragment`]) carries every key it does
+//!     not author as [`crate::UNDECIDED_PREFIX`] and why: the base it
+//!     patches carries that key, so its absence here is no fact
+//!   * neither the two probes nor the two requests are emitted for a Job or
+//!     CronJob container, which runs to completion and serves nothing;
+//!     its limits stay, for the specs that judge them
+//!   * a container with exactly one of the liveness and readiness probes
+//!     carries the other as [`crate::UNDECIDED_PREFIX`] and why, so the
+//!     specs abstain on it; so does `workload.replicas` for a one-replica
+//!     Deployment or StatefulSet whose containers take a leader-election
+//!     flag (see [`leader_election_arg`]): a singleton by design
+//!   * every key of a workload whose name is an unexpanded placeholder
+//!     ([`crate::non_production::placeholder_name`]) or that is scaled to
+//!     `replicas: 0` is carried as [`crate::UNDECIDED_PREFIX`] and why: a
+//!     template a script fills in, or a parked copy that runs nothing
+//!   * `workload.replicas` is not emitted for a workload a
+//!     HorizontalPodAutoscaler of the same RENDERED SET targets: the
+//!     autoscaler's `hpa.min-replicas` is the replica floor
 //!   * `pdb.min-available` / `pdb.max-unavailable` (authored only: the API
 //!     requires exactly one, so the pair's absence is invalid config, not a
 //!     decidable default)
@@ -203,6 +221,31 @@ impl Emitter<'_> {
         }
     }
 
+    /// A key the specs must not judge here: resolved like
+    /// [`Emitter::setting`], valued [`crate::UNDECIDED_PREFIX`] and `why`, so
+    /// the verification lane abstains with that reason.
+    fn undecided(
+        &mut self,
+        unit: &str,
+        key: &str,
+        doc: &Value,
+        path: &str,
+        platform_key: &str,
+        why: &str,
+    ) {
+        let value = format!("{}{why}", crate::UNDECIDED_PREFIX);
+        match lookup(doc, path) {
+            Some(_) => {
+                let (resolution, provenance) = self.oracle.present(path, path);
+                self.push(unit, key, value, resolution, provenance);
+            }
+            None => {
+                let provenance = self.oracle.absent(path, platform_key);
+                self.push(unit, key, value, Resolution::PlatformDefault, provenance);
+            }
+        }
+    }
+
     /// Present-or-default in one move.
     fn setting(
         &mut self,
@@ -258,6 +301,13 @@ enum Selects {
     Unknown,
 }
 
+/// What one HorizontalPodAutoscaler of a rendered set scales.
+struct HpaTarget {
+    kind: String,
+    name: String,
+    namespace: Option<String>,
+}
+
 /// PDB coverage of one workload within its rendered set.
 enum Coverage<'a> {
     Covered(&'a Pdb),
@@ -276,6 +326,7 @@ enum Coverage<'a> {
 /// then gets no coverage packet at all, which is how this family abstains.
 pub(super) struct RenderedSet {
     pdbs: Vec<Pdb>,
+    hpas: Vec<HpaTarget>,
     complete: bool,
 }
 
@@ -283,6 +334,7 @@ impl RenderedSet {
     pub(super) fn new() -> Self {
         Self {
             pdbs: Vec::new(),
+            hpas: Vec::new(),
             complete: true,
         }
     }
@@ -292,11 +344,28 @@ impl RenderedSet {
         self.complete = false;
     }
 
-    /// Record `doc` when it is a PodDisruptionBudget; every other kind is
-    /// not part of the coverage question.
+    /// Record `doc` when it is a PodDisruptionBudget or a
+    /// HorizontalPodAutoscaler; every other kind answers no question of
+    /// another document.
     pub(super) fn add(&mut self, file: &str, doc: &Value) {
-        if dig(doc, &["kind"]).and_then(Value::as_str) != Some("PodDisruptionBudget") {
-            return;
+        match dig(doc, &["kind"]).and_then(Value::as_str) {
+            Some("PodDisruptionBudget") => {}
+            Some("HorizontalPodAutoscaler") => {
+                let target = |field: &str| {
+                    dig(doc, &["spec", "scaleTargetRef", field])
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                };
+                if let (Some(kind), Some(name)) = (target("kind"), target("name")) {
+                    self.hpas.push(HpaTarget {
+                        kind,
+                        name,
+                        namespace: namespace_of(doc),
+                    });
+                }
+                return;
+            }
+            _ => return,
         }
         let Some(name) = dig(doc, &["metadata", "name"]).and_then(Value::as_str) else {
             return;
@@ -311,6 +380,19 @@ impl RenderedSet {
                 .filter(|v| !v.is_null())
                 .cloned(),
         });
+    }
+
+    /// Whether an autoscaler of the set scales the `kind` named `name`. A
+    /// namespace only one side states is taken to match: both are applied
+    /// together, with one `-n`.
+    fn autoscaled(&self, kind: &str, name: &str, namespace: Option<&str>) -> bool {
+        self.hpas.iter().any(|h| {
+            h.kind == kind
+                && h.name == name
+                && (h.namespace.is_none()
+                    || namespace.is_none()
+                    || h.namespace.as_deref() == namespace)
+        })
     }
 
     fn coverage(&self, namespace: Option<&str>, labels: Option<&Mapping>) -> Coverage<'_> {
@@ -640,7 +722,8 @@ fn replicated(kind: &str) -> bool {
 }
 
 /// The rendered set of a bare manifest file: its own documents plus the
-/// PodDisruptionBudgets of the other YAML files of its directory. Without a
+/// PodDisruptionBudgets and autoscalers of the other YAML files of its
+/// directory. Without a
 /// `root` the directory cannot be listed and the set is incomplete.
 fn directory_set(root: Option<&Path>, rel_path: &str, own: &[Value], failed: bool) -> RenderedSet {
     let mut set = RenderedSet::new();
@@ -687,7 +770,7 @@ fn directory_set(root: Option<&Path>, rel_path: &str, own: &[Value], failed: boo
             set.mark_incomplete();
             continue;
         };
-        if !text.contains("PodDisruptionBudget") {
+        if !text.contains("PodDisruptionBudget") && !text.contains("HorizontalPodAutoscaler") {
             continue;
         }
         // A templated budget has a selector no committed input renders here.
@@ -719,35 +802,59 @@ pub(super) fn workload_shape(kind: &str) -> Option<(&'static str, &'static [&'st
     }
 }
 
-/// Directory segments that mark a manifest as test material: the retrievers'
-/// test-path convention (`tests/`, `e2e/`, `fixtures/`, `testdata/`, ...)
-/// plus the fake-data trees Kubernetes repos keep beside their tests. Exact
-/// segments, never substrings: `contest/` and `latest/` deploy.
-const TEST_DIR_SEGMENTS: &[&str] = &[
-    "test",
-    "tests",
-    "__tests__",
-    "__mocks__",
-    "testing",
-    "e2e",
-    "fixtures",
-    "testdata",
-    "fake",
-    "fakedata",
-];
+/// The first `args` or `command` entry of a pod's containers that turns on
+/// leader election (`--leader-elect`, `--leader-elect=true`,
+/// `--enable-leader-election`), if any. A controller that elects a leader
+/// runs one active copy by design (frame cell C5), so one replica is not the
+/// single point of failure the replica floor looks for. An entry that sets
+/// the flag to `false` turns election off and does not count; nothing is
+/// guessed from names.
+fn leader_election_arg<'a>(doc: &'a Value, pod_prefix: &str) -> Option<&'a str> {
+    let containers = lookup(doc, &format!("{pod_prefix}.containers"))?.as_sequence()?;
+    containers
+        .iter()
+        .filter_map(Value::as_mapping)
+        .flat_map(|c| ["args", "command"].into_iter().filter_map(|f| get(c, f)))
+        .filter_map(Value::as_sequence)
+        .flatten()
+        .filter_map(Value::as_str)
+        .find(|arg| {
+            let arg = arg.to_ascii_lowercase();
+            (arg.contains("leader-elect") || arg.contains("leader-election"))
+                && !arg.trim_end().ends_with("=false")
+        })
+}
 
-/// Whether a repo-relative path lies under a test or fixture directory.
-fn test_material(rel_path: &str) -> bool {
-    let mut dirs = rel_path.split('/');
-    dirs.next_back();
-    dirs.any(|seg| TEST_DIR_SEGMENTS.contains(&seg))
+/// The reason a workload's facts are not judged at all: its name is a
+/// placeholder a script substitutes, or it is scaled to zero and runs
+/// nothing. `None` for every other document.
+fn idle_workload(doc: &Value) -> Option<&'static str> {
+    let kind = dig(doc, &["kind"]).and_then(Value::as_str)?;
+    workload_shape(kind)?;
+    let name = dig(doc, &["metadata", "name"]).and_then(Value::as_str)?;
+    if crate::non_production::placeholder_name(name) {
+        return Some(crate::non_production::PLACEHOLDER_REASON);
+    }
+    let zero = lookup(doc, "spec.replicas").is_some_and(|v| render_value(v) == "0");
+    (replicated(kind) && zero).then_some("replicas: 0, the workload runs nothing")
 }
 
 /// Extract packets from one parsed document into the emitter. Documents of
 /// kinds outside the inventory emit nothing (valid Kubernetes, no facts the
 /// G6 control set asks about). `set` is the rendered set `doc` belongs to,
-/// which answers the one fact a document cannot answer about itself.
+/// which answers the facts a document cannot answer about itself. The
+/// packets of an idle workload ([`idle_workload`]) are carried undecided.
 pub(super) fn packets_from_doc(doc: &Value, set: &RenderedSet, em: &mut Emitter) {
+    let start = em.out.len();
+    emit_doc(doc, set, em);
+    if let Some(why) = idle_workload(doc) {
+        for p in &mut em.out[start..] {
+            crate::non_production::undecide(p, why);
+        }
+    }
+}
+
+fn emit_doc(doc: &Value, set: &RenderedSet, em: &mut Emitter) {
     let Some(root) = doc.as_mapping() else { return };
     let Some(kind) = get(root, "kind").and_then(Value::as_str) else {
         return;
@@ -797,22 +904,44 @@ pub(super) fn packets_from_doc(doc: &Value, set: &RenderedSet, em: &mut Emitter)
     };
     let unit = format!("{kind_lower}:{name}");
     // The replica floor (RC-017) and the probe rules (RC-020) are judged of
-    // deployed, long-running workloads only. A test fixture is not deployed,
-    // and a Job or CronJob runs to completion with no traffic for a probe to
-    // gate; neither emits those keys, so the spec abstains rather than
-    // flagging (or crediting) them.
-    let fixture = test_material(em.file_anchor);
+    // long-running workloads only: a Job or CronJob runs to completion with
+    // no traffic for a probe to gate, so it emits neither probe, and the
+    // spec abstains rather than flagging (or crediting) it. The capacity
+    // rule (RC-024) asks for resource requests of the same long-running
+    // workloads, so the two request keys follow the same gate. A manifest
+    // that is not deployed at all emits nothing (see [`super::dispatch`]).
     let run_to_completion = matches!(kind, "Job" | "CronJob");
 
-    if matches!(kind, "Deployment" | "StatefulSet") && !fixture {
-        em.setting(
-            &unit,
-            "workload.replicas",
-            doc,
-            "spec.replicas",
-            "replicas",
-            "1",
-        );
+    let mut prefix = String::from("spec");
+    for seg in pod_path {
+        prefix.push('.');
+        prefix.push_str(seg);
+    }
+
+    // An autoscaler that targets the workload sets its replica count; its
+    // `hpa.min-replicas` is the floor RC-017 judges, so the authored count
+    // is no fact about it.
+    let autoscaled = set.autoscaled(kind, name, namespace_of(doc).as_deref());
+    if matches!(kind, "Deployment" | "StatefulSet") && !autoscaled {
+        let one = lookup(doc, "spec.replicas").is_none_or(|v| render_value(v) == "1");
+        match leader_election_arg(doc, &prefix).filter(|_| one) {
+            Some(arg) => em.undecided(
+                &unit,
+                "workload.replicas",
+                doc,
+                "spec.replicas",
+                "replicas",
+                &format!("leader election found ({arg}): one replica is a singleton by design"),
+            ),
+            None => em.setting(
+                &unit,
+                "workload.replicas",
+                doc,
+                "spec.replicas",
+                "replicas",
+                "1",
+            ),
+        }
     }
 
     if replicated(kind) {
@@ -880,11 +1009,6 @@ pub(super) fn packets_from_doc(doc: &Value, set: &RenderedSet, em: &mut Emitter)
 
     // Pod-level and container-level facts hang off the pod template; a
     // workload without one is invalid config and emits nothing further.
-    let mut prefix = String::from("spec");
-    for seg in pod_path {
-        prefix.push('.');
-        prefix.push_str(seg);
-    }
     let Some(pod) = lookup(doc, &prefix) else {
         return;
     };
@@ -981,6 +1105,11 @@ pub(super) fn packets_from_doc(doc: &Value, set: &RenderedSet, em: &mut Emitter)
             ("container.resources.limits.cpu", "limits", "cpu"),
             ("container.resources.limits.memory", "limits", "memory"),
         ] {
+            // The limits are read of every container, a Job's too: the
+            // memory limit is another control's key.
+            if section == "requests" && run_to_completion {
+                continue;
+            }
             em.setting(
                 &cunit,
                 key,
@@ -997,10 +1126,34 @@ pub(super) fn packets_from_doc(doc: &Value, set: &RenderedSet, em: &mut Emitter)
             ("readinessProbe", "container.readiness-probe", true),
             ("startupProbe", "container.startup-probe", false),
         ] {
-            if serving && (fixture || run_to_completion) {
+            if serving && run_to_completion {
                 continue;
             }
-            em.setting(&cunit, key, doc, &format!("{cpath}.{field}"), field, "none");
+            let path = format!("{cpath}.{field}");
+            // RC-020 flags a serving container with neither probe. One
+            // probe of the two is a judgment call the frame mostly settles
+            // the other way (a tcpSocket liveness probe on a daemon that
+            // serves no HTTP, readiness gated by a sibling container), so
+            // the missing one is carried undecided, naming the present one.
+            let other = match field {
+                "livenessProbe" => Some("readinessProbe"),
+                "readinessProbe" => Some("livenessProbe"),
+                _ => None,
+            };
+            match other.filter(|o| get(cm, field).is_none() && get(cm, o).is_some()) {
+                Some(present) => em.undecided(
+                    &cunit,
+                    key,
+                    doc,
+                    &path,
+                    field,
+                    &format!(
+                        "the container has a {present} and no {field}; \
+                         one probe of the two is not judged a missing probe"
+                    ),
+                ),
+                None => em.setting(&cunit, key, doc, &path, field, "none"),
+            }
         }
 
         // The path the kubelet requests, for the join to the handler that
@@ -1132,6 +1285,9 @@ pub(super) fn retrieve_plain(
     for doc in &docs {
         packets_from_doc(doc, &set, &mut em);
     }
+    if crate::non_production::patch_fragment(root, rel_path) {
+        crate::non_production::undecide_fragment_absences(&mut em.out);
+    }
     out.packets = em.out;
     out
 }
@@ -1251,33 +1407,6 @@ spec:
     }
 
     #[test]
-    fn a_manifest_under_a_test_or_fixture_path_abstains_on_replicas_and_probes() {
-        for path in [
-            "controller/proxy-injector/fake/data/deployment.yaml",
-            "scripts/fakedata/applications/hello-world/deployments.yaml",
-            "test/e2e/deploy.yaml",
-            "pkg/testdata/deploy.yaml",
-            "tests/fixtures/deploy.yaml",
-        ] {
-            let got = retrieve_plain(None, path, BARE_DEPLOY, "snap");
-            for key in [
-                "workload.replicas",
-                "container.liveness-probe",
-                "container.readiness-probe",
-            ] {
-                assert!(!has_key(&got, key), "{path}: {key} was emitted");
-            }
-            // Only those rules abstain; the rest of the manifest is read.
-            assert!(has_key(&got, "container.resources.limits.cpu"), "{path}");
-        }
-        // A segment, not a substring: these deploy.
-        for path in ["deploy/latest/web.yaml", "contest/web.yaml", "fake.yaml"] {
-            let got = retrieve_plain(None, path, BARE_DEPLOY, "snap");
-            assert!(has_key(&got, "workload.replicas"), "{path}");
-        }
-    }
-
-    #[test]
     fn job_and_cronjob_containers_abstain_on_liveness_and_readiness() {
         let job = "\
 apiVersion: batch/v1
@@ -1313,9 +1442,193 @@ spec:
             let got = packets(yaml);
             assert!(!has_key(&got, "container.liveness-probe"), "{cunit}");
             assert!(!has_key(&got, "container.readiness-probe"), "{cunit}");
+            assert!(
+                !has_key(&got, "container.resources.requests.cpu"),
+                "{cunit}"
+            );
+            assert!(
+                !has_key(&got, "container.resources.requests.memory"),
+                "{cunit}"
+            );
             // The pod template is still read for everything else.
             find(&got, cunit, "container.resources.limits.cpu");
         }
+    }
+
+    /// The value of `unit`'s `key` packet.
+    fn value_of<'a>(got: &'a Retrieved, unit: &str, key: &str) -> &'a str {
+        find(got, unit, key).resolved_value.as_deref().unwrap_or("")
+    }
+
+    #[test]
+    fn a_patch_fragment_carries_what_it_does_not_author_undecided() {
+        const FRAGMENT: &str = "undecided: patch fragment: the base carries this key";
+        // A kubebuilder patch that only adds a port: no replicas, no probes.
+        let patch = BARE_DEPLOY.replace(
+            "          image: web:v1\n",
+            "          image: web:v1\n          ports:\n            - containerPort: 9443\n",
+        );
+        for path in [
+            "config/default/manager_webhook_patch.yaml",
+            "kubernetes/apps/web/patches/web.yaml",
+            "components/web/base/deploy.yaml",
+        ] {
+            let got = retrieve_plain(None, path, &patch, "snap");
+            assert_eq!(
+                value_of(&got, "deployment:web", "workload.replicas"),
+                FRAGMENT
+            );
+            for key in ["container.liveness-probe", "container.readiness-probe"] {
+                assert_eq!(
+                    value_of(&got, "container:deployment/web/app", key),
+                    FRAGMENT,
+                    "{path}: {key}"
+                );
+            }
+            // What the patch authors stays a fact.
+            assert_eq!(
+                value_of(&got, "container:deployment/web/app", "container.image.pin"),
+                "tag"
+            );
+        }
+        // A patch that sets replicas authors that key.
+        let scaled = BARE_DEPLOY.replace("spec:\n  template:", "spec:\n  replicas: 1\n  template:");
+        let got = retrieve_plain(None, "config/default/replicas_patch.yaml", &scaled, "snap");
+        assert_eq!(value_of(&got, "deployment:web", "workload.replicas"), "1");
+
+        // A kustomization in the same directory lists the patch by path.
+        let dir = tempfile::tempdir().unwrap();
+        let overlay = dir.path().join("overlay");
+        std::fs::create_dir_all(&overlay).unwrap();
+        std::fs::write(
+            overlay.join("kustomization.yaml"),
+            "resources: [../base]\npatchesJson6902:\n- path: ./web.yaml\n  target: {kind: Deployment, name: web}\n",
+        )
+        .unwrap();
+        let got = retrieve_plain(Some(dir.path()), "overlay/web.yaml", &patch, "snap");
+        assert_eq!(
+            value_of(&got, "deployment:web", "workload.replicas"),
+            FRAGMENT
+        );
+
+        // The base, a whole workload, still carries the default the specs flag.
+        let got = retrieve_plain(Some(dir.path()), "base/web.yaml", BARE_DEPLOY, "snap");
+        assert_eq!(value_of(&got, "deployment:web", "workload.replicas"), "1");
+        assert_eq!(
+            value_of(
+                &got,
+                "container:deployment/web/app",
+                "container.liveness-probe"
+            ),
+            "none"
+        );
+    }
+
+    fn with_probes(probes: &str) -> Retrieved {
+        let yaml = BARE_DEPLOY.replace(
+            "          image: web:v1\n",
+            &format!("          image: web:v1\n{probes}"),
+        );
+        retrieve_plain(None, "deploy/web.yaml", &yaml, "snap")
+    }
+
+    const LIVENESS: &str =
+        "          livenessProbe:\n            tcpSocket:\n              port: 6379\n";
+    const READINESS: &str =
+        "          readinessProbe:\n            httpGet:\n              path: /readyz\n              port: 8080\n";
+
+    #[test]
+    fn one_probe_of_two_leaves_the_missing_one_undecided() {
+        const UNIT: &str = "container:deployment/web/app";
+        for (probes, missing, present) in [
+            (LIVENESS, "container.readiness-probe", "livenessProbe"),
+            (READINESS, "container.liveness-probe", "readinessProbe"),
+        ] {
+            let got = with_probes(probes);
+            let p = find(&got, UNIT, missing);
+            let value = p.resolved_value.as_deref().unwrap();
+            let why = value
+                .strip_prefix(crate::UNDECIDED_PREFIX)
+                .unwrap_or_else(|| panic!("{missing} not undecided: {value}"));
+            assert!(why.contains(present), "{why}");
+            assert_eq!(p.resolution, Resolution::PlatformDefault);
+            assert_eq!(p.provenance[0].role, "absent");
+            // The present probe is carried as authored.
+            let other = if missing.contains("readiness") {
+                "container.liveness-probe"
+            } else {
+                "container.readiness-probe"
+            };
+            assert_eq!(find(&got, UNIT, other).resolution, Resolution::AsAuthored);
+        }
+        // Neither probe: both still decidably absent.
+        let got = with_probes("");
+        for key in ["container.liveness-probe", "container.readiness-probe"] {
+            let p = find(&got, UNIT, key);
+            assert_eq!(p.resolved_value.as_deref(), Some("none"), "{key}");
+            assert_eq!(p.resolution, Resolution::PlatformDefault);
+        }
+        // Both probes: both as authored.
+        let got = with_probes(&format!("{LIVENESS}{READINESS}"));
+        for key in ["container.liveness-probe", "container.readiness-probe"] {
+            let p = find(&got, UNIT, key);
+            assert_eq!(p.resolution, Resolution::AsAuthored, "{key}");
+            assert!(!p
+                .resolved_value
+                .as_deref()
+                .unwrap()
+                .starts_with("undecided"));
+        }
+    }
+
+    fn controller(replicas: &str, args: &str) -> Retrieved {
+        let yaml = BARE_DEPLOY
+            .replace(
+                "spec:\n  template:",
+                &format!("spec:\n{replicas}  template:"),
+            )
+            .replace(
+                "          image: web:v1\n",
+                &format!("          image: web:v1\n{args}"),
+            );
+        retrieve_plain(None, "config/manager/manager.yaml", &yaml, "snap")
+    }
+
+    #[test]
+    fn a_one_replica_leader_elected_controller_leaves_replicas_undecided() {
+        for (replicas, args) in [
+            ("", "          args:\n            - --leader-elect\n"),
+            (
+                "  replicas: 1\n",
+                "          args: [--health-probe-bind-address=:8081, --leader-elect=true]\n",
+            ),
+            (
+                "  replicas: 1\n",
+                "          command: [/manager, --enable-leader-election]\n",
+            ),
+        ] {
+            let got = controller(replicas, args);
+            let p = find(&got, "deployment:web", "workload.replicas");
+            let value = p.resolved_value.as_deref().unwrap();
+            let why = value
+                .strip_prefix(crate::UNDECIDED_PREFIX)
+                .unwrap_or_else(|| panic!("{args}: not undecided: {value}"));
+            assert!(why.contains("leader election found"), "{why}");
+        }
+        // Without the flag, or with it turned off, one replica is judged.
+        for args in ["", "          args: [--leader-elect=false]\n"] {
+            let got = controller("  replicas: 1\n", args);
+            let p = find(&got, "deployment:web", "workload.replicas");
+            assert_eq!(p.resolved_value.as_deref(), Some("1"), "{args}");
+        }
+        // Two replicas with the flag: unchanged, as authored.
+        let got = controller(
+            "  replicas: 2\n",
+            "          args:\n            - --leader-elect\n",
+        );
+        let p = find(&got, "deployment:web", "workload.replicas");
+        assert_eq!(p.resolved_value.as_deref(), Some("2"));
+        assert_eq!(p.resolution, Resolution::AsAuthored);
     }
 
     #[test]
@@ -1362,13 +1675,13 @@ spec:
             "structured probes render compactly: {:?}",
             live.resolved_value
         );
-        let ready = find(
+        let startup = find(
             &got,
             "container:deployment/web/app",
-            "container.readiness-probe",
+            "container.startup-probe",
         );
-        assert_eq!(ready.resolved_value.as_deref(), Some("none"));
-        assert_eq!(ready.resolution, Resolution::PlatformDefault);
+        assert_eq!(startup.resolved_value.as_deref(), Some("none"));
+        assert_eq!(startup.resolution, Resolution::PlatformDefault);
     }
 
     #[test]
@@ -2229,5 +2542,138 @@ spec:
         let p = find(&got, "statefulset:web", "workload.pdb-coverage");
         assert_eq!(p.resolved_value.as_deref(), Some("none"));
         find(&got, "statefulset:web", "pod.anti-affinity");
+    }
+
+    // --- idle workloads and autoscaled replica counts ---
+
+    fn workload(name: &str, replicas: &str) -> String {
+        format!(
+            "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: {name}\nspec:\n  replicas: {replicas}\n  template:\n    spec:\n      containers:\n        - name: app\n          image: app:v1\n"
+        )
+    }
+
+    /// The RC-017, RC-020 and RC-024 rows of one Deployment and its `app`
+    /// container.
+    fn judged_rows<'a>(got: &'a Retrieved, name: &str) -> Vec<&'a ConfigPacket> {
+        let cunit = format!("container:deployment/{name}/app");
+        let wunit = format!("deployment:{name}");
+        got.packets
+            .iter()
+            .filter(|p| {
+                (p.unit == wunit && p.key == "workload.replicas")
+                    || (p.unit == cunit
+                        && [
+                            "container.liveness-probe",
+                            "container.readiness-probe",
+                            "container.resources.requests.cpu",
+                            "container.resources.requests.memory",
+                        ]
+                        .contains(&p.key.as_str()))
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_workload_named_by_an_unexpanded_placeholder_abstains() {
+        for (path, name) in [
+            ("k8s/deployment.yaml", "board-deployment-PR_NUMBER"),
+            ("deploy/datastore/db/template.yaml", "db-$NAME"),
+            ("k8s/api.yaml", "api-${SUFFIX}"),
+        ] {
+            let got = retrieve_plain(None, path, &workload(name, "1"), "snap");
+            let rows = judged_rows(&got, name);
+            assert_eq!(rows.len(), 5, "{name}: {:?}", got.packets);
+            for p in rows {
+                assert_eq!(
+                    p.resolved_value.as_deref(),
+                    Some("undecided: unexpanded placeholder in the resource name"),
+                    "{name}: {}",
+                    p.key
+                );
+            }
+        }
+        // The same file with a name the API accepts is judged.
+        let got = retrieve_plain(
+            None,
+            "k8s/deployment.yaml",
+            &workload("board-deployment", "1"),
+            "snap",
+        );
+        assert_eq!(
+            value_of(&got, "deployment:board-deployment", "workload.replicas"),
+            "1"
+        );
+        assert_eq!(
+            value_of(
+                &got,
+                "container:deployment/board-deployment/app",
+                "container.resources.requests.cpu"
+            ),
+            "none"
+        );
+    }
+
+    #[test]
+    fn a_workload_scaled_to_zero_abstains() {
+        let path = "infra/k8s/db/deployment.yaml";
+        let got = retrieve_plain(None, path, &workload("db", "0"), "snap");
+        let rows = judged_rows(&got, "db");
+        assert_eq!(rows.len(), 5, "{:?}", got.packets);
+        for p in rows {
+            assert_eq!(
+                p.resolved_value.as_deref(),
+                Some("undecided: replicas: 0, the workload runs nothing"),
+                "{}",
+                p.key
+            );
+        }
+        let got = retrieve_plain(None, path, &workload("db", "1"), "snap");
+        assert_eq!(value_of(&got, "deployment:db", "workload.replicas"), "1");
+        assert_eq!(
+            value_of(
+                &got,
+                "container:deployment/db/app",
+                "container.liveness-probe"
+            ),
+            "none"
+        );
+    }
+
+    fn hpa(target: &str, min: &str) -> String {
+        format!(
+            "apiVersion: autoscaling/v2\nkind: HorizontalPodAutoscaler\nmetadata:\n  name: {target}\nspec:\n  scaleTargetRef:\n    apiVersion: apps/v1\n    kind: Deployment\n    name: {target}\n  minReplicas: {min}\n  maxReplicas: 5\n"
+        )
+    }
+
+    #[test]
+    fn an_autoscaler_of_the_set_decides_the_replica_floor() {
+        let yaml = format!("{}---\n{}", workload("dispatch", "1"), hpa("dispatch", "2"));
+        let got = in_dir(&[("deploy.yaml", &yaml)]);
+        assert!(
+            !has_key(&got, "workload.replicas"),
+            "the autoscaler sets the count: {:?}",
+            got.packets
+        );
+        assert_eq!(value_of(&got, "hpa:dispatch", "hpa.min-replicas"), "2");
+
+        // An autoscaler in a sibling file of the directory is in the set.
+        let got = in_dir(&[
+            ("deploy.yaml", &workload("dispatch", "1")),
+            ("hpa.yaml", &hpa("dispatch", "2")),
+        ]);
+        assert!(!has_key(&got, "workload.replicas"), "{:?}", got.packets);
+
+        // An autoscaler with a floor of one is still a row RC-017 judges.
+        let yaml = format!("{}---\n{}", workload("dispatch", "1"), hpa("dispatch", "1"));
+        let got = in_dir(&[("deploy.yaml", &yaml)]);
+        assert_eq!(value_of(&got, "hpa:dispatch", "hpa.min-replicas"), "1");
+
+        // An autoscaler of another workload leaves the count a fact.
+        let yaml = format!("{}---\n{}", workload("dispatch", "1"), hpa("worker", "2"));
+        let got = in_dir(&[("deploy.yaml", &yaml)]);
+        assert_eq!(
+            value_of(&got, "deployment:dispatch", "workload.replicas"),
+            "1"
+        );
     }
 }

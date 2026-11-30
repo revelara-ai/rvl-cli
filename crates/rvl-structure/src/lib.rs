@@ -18,7 +18,8 @@
 //! runs on the pull-request path and fails its job, for RC-040.
 //!
 //! [`repo_kind`] reads, from the same tree, whether the repository is a
-//! service, a tool or a library, for the rules that block only in a service.
+//! service, a tool or a library, for the rules that block only in a service:
+//! RC-027 and RC-040 violate only in a repository read as a service.
 //!
 //! Privacy: facts are shape-only — file names, counts, and presence booleans.
 //! Content is read locally to detect markers (a `#[cfg(test)]` attribute, a
@@ -29,11 +30,14 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod error_reporting;
+mod golden_signals;
 mod inventory;
+mod makefile;
 mod repo_kind;
 mod runbooks;
 mod sast;
 
+pub use golden_signals::GoldenSignalsFacts;
 pub use inventory::inventory;
 pub use repo_kind::{in_service_code, repo_kind, RepoKind, RepoKindFacts};
 pub use sast::{OnFailure, PrPath, SastFacts, SastStep};
@@ -44,6 +48,17 @@ pub const RECORD_KIND: &str = "repo_structure";
 /// An ecosystem with fewer source files than this is too small for "no test
 /// files" to be a decidable negative; the evaluator abstains instead.
 pub const MIN_SOURCES_FOR_TEST_VERDICT: u32 = 5;
+
+/// A repository with fewer production source files of its own than this has
+/// no production source to test: RC-033 and RC-057 abstain rather than
+/// violate. Counted across the ecosystems the inventory recognizes, after it
+/// leaves out test files, vendored trees, the trees
+/// `rvl_config::non_production` classes as not deployed, and generated
+/// files; IaC, config, template, documentation and shell files are no
+/// ecosystem's source. The same floor as [`MIN_SOURCES_FOR_TEST_VERDICT`]:
+/// what is too small for one ecosystem's test verdict is too small for the
+/// repository's.
+pub const MIN_PRODUCTION_SOURCES: u32 = MIN_SOURCES_FOR_TEST_VERDICT;
 
 fn default_kind() -> String {
     RECORD_KIND.to_string()
@@ -225,6 +240,9 @@ pub struct RepoStructure {
     /// Error-reporting presence facts (RC-027).
     #[serde(default)]
     pub error_reporting: ErrorReportingFacts,
+    /// Golden-signal monitoring facts (RC-052).
+    #[serde(default)]
+    pub golden_signals: GoldenSignalsFacts,
     /// Repo-relative paths of non-test source files that start a listening
     /// server, outside test, example, tool and vendored directories: at most
     /// [`repo_kind::MAX_EVIDENCE`], since one is enough.
@@ -234,6 +252,16 @@ pub struct RepoStructure {
     /// `.gitlab-ci.yml`.
     #[serde(default)]
     pub sast: SastFacts,
+    /// Non-test source files of the recognized ecosystems that are the
+    /// repository's own production code ([`MIN_PRODUCTION_SOURCES`]). A
+    /// record without it was not counted: RC-033 and RC-057 judge it as
+    /// before.
+    #[serde(default)]
+    pub production_sources: Option<u32>,
+    /// What kind of repository the tree reads as ([`repo_kind()`]). A record
+    /// without it reads as [`RepoKind::Unknown`]: RC-027 and RC-040 abstain.
+    #[serde(default)]
+    pub repo_kind: RepoKindFacts,
     /// True when the walk exhausted the tree (no unreadable directories).
     /// Only a complete walk licenses reasoning from absence — mirrors
     /// `Provenance::complete` on call-site packets.
@@ -256,8 +284,11 @@ impl Default for RepoStructure {
             rulesets: Vec::new(),
             ci_scans: CiScanFacts::default(),
             error_reporting: ErrorReportingFacts::default(),
+            golden_signals: GoldenSignalsFacts::default(),
             server_entry_points: Vec::new(),
             sast: SastFacts::default(),
+            production_sources: None,
+            repo_kind: RepoKindFacts::default(),
             walk_complete: false,
         }
     }
@@ -334,7 +365,7 @@ pub struct StructureFinding {
 /// Map structure facts to per-control verdicts, `today` the scan date as
 /// YYYY-MM-DD (it dates only RC-006's advisory staleness note). Deterministic,
 /// no model calls. Always returns one finding per control, in stable order:
-/// RC-033, RC-057, RC-058, RC-034, RC-070, RC-006, RC-027, RC-040.
+/// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052.
 ///
 /// Abstention philosophy, matching the call-site scanner: an absence is a
 /// decidable negative only when the walk was complete AND absence is
@@ -344,15 +375,74 @@ pub struct StructureFinding {
 /// the reason rather than guessing.
 pub fn evaluate(facts: &RepoStructure, today: &str) -> Vec<StructureFinding> {
     vec![
-        eval_unit_tests(facts),
-        eval_coverage(facts),
-        eval_integration(facts),
+        only_with_production_source(eval_unit_tests(facts), facts),
+        only_with_production_source(eval_coverage(facts), facts),
         eval_contract(facts),
         eval_manifests(facts),
         eval_runbooks(facts, today),
         error_reporting::evaluate(facts),
         sast::evaluate(facts),
+        golden_signals::evaluate(facts),
     ]
+}
+
+/// A finding of a rule that blocks only in a deployed service (RC-027,
+/// RC-040), gated on the repository's kind: a violation stands only in a
+/// repository read as a service, and abstains in a tool, a library or a
+/// repository with no deployment manifest. Every other verdict stands.
+pub(crate) fn only_in_a_service(mut f: StructureFinding, kind: &RepoKindFacts) -> StructureFinding {
+    if f.verdict != Verdict::Violates {
+        return f;
+    }
+    let why = match kind.kind {
+        RepoKind::Service => return f,
+        RepoKind::Tool | RepoKind::Library => format!(
+            "the repository reads as a {}{}, not a deployed service",
+            kind.kind.as_str(),
+            if kind.evidence.is_empty() {
+                " (source with no main)".to_string()
+            } else {
+                format!(" ({})", kind.evidence.join(", "))
+            }
+        ),
+        RepoKind::Unknown => format!(
+            "no deployment manifest found (a Kubernetes workload, a Helm chart, a Dockerfile \
+             that exposes a port, a Procfile web process){}: not read as a deployed service",
+            if kind.evidence.is_empty() {
+                String::new()
+            } else {
+                format!(" beside the {}", kind.evidence.join(", "))
+            }
+        ),
+    };
+    f.verdict = Verdict::Abstain;
+    f.reason = format!(
+        "{why}; judged only for a deployed service, where it would violate: {}",
+        f.reason
+    );
+    f.evidence = kind.evidence.clone();
+    f
+}
+
+/// A finding of a rule that judges the repository's own production source
+/// (RC-033, RC-057): a violation abstains when fewer than
+/// [`MIN_PRODUCTION_SOURCES`] production source files were counted. Every
+/// other verdict stands.
+fn only_with_production_source(mut f: StructureFinding, facts: &RepoStructure) -> StructureFinding {
+    let Some(n) = facts.production_sources else {
+        return f;
+    };
+    if f.verdict != Verdict::Violates || n >= MIN_PRODUCTION_SOURCES {
+        return f;
+    }
+    f.verdict = Verdict::Abstain;
+    f.reason = format!(
+        "{n} production source file(s) after leaving out tests, vendored, non-production and \
+         generated files, under the floor of {MIN_PRODUCTION_SOURCES}: no production source of \
+         its own to test; judged only where there is, where it would violate: {}",
+        f.reason
+    );
+    f
 }
 
 /// Ecosystems with any source at all — the candidates the test controls
@@ -395,7 +485,17 @@ fn eval_unit_tests(facts: &RepoStructure) -> StructureFinding {
         .iter()
         .filter(|e| e.source_files >= MIN_SOURCES_FOR_TEST_VERDICT && e.test_files == 0)
         .collect();
-    if !untested.is_empty() {
+    let list = untested
+        .iter()
+        .map(|e| format!("{} ({} source files)", e.name, e.source_files))
+        .collect::<Vec<_>>()
+        .join(", ");
+    // A language without tests violates when it is the largest by source
+    // files (each, on a tie) or no language has tests: a secondary language
+    // beside a tested main one is noted, not flagged.
+    let largest = eligible.iter().map(|e| e.source_files).max().unwrap_or(0);
+    let tested = eligible.iter().any(|e| e.test_files > 0);
+    if !untested.is_empty() && (!tested || untested.iter().any(|e| e.source_files == largest)) {
         if !facts.walk_complete {
             return mk(
                 Verdict::Abstain,
@@ -403,14 +503,9 @@ fn eval_unit_tests(facts: &RepoStructure) -> StructureFinding {
                 vec![],
             );
         }
-        let list = untested
-            .iter()
-            .map(|e| format!("{} ({} source files)", e.name, e.source_files))
-            .collect::<Vec<_>>()
-            .join(", ");
         return mk(Verdict::Violates, format!("no test files: {list}"), vec![]);
     }
-    if eligible.iter().any(|e| e.test_files > 0) {
+    if tested {
         let ratios = eligible
             .iter()
             .filter(|e| e.test_files > 0)
@@ -422,9 +517,14 @@ fn eval_unit_tests(facts: &RepoStructure) -> StructureFinding {
             })
             .collect::<Vec<_>>()
             .join(", ");
+        let secondary = if untested.is_empty() {
+            String::new()
+        } else {
+            format!("; no test files in a secondary language: {list}")
+        };
         return mk(
             Verdict::Satisfies,
-            format!("test files present — {ratios}"),
+            format!("test files present — {ratios}{secondary}"),
             vec![],
         );
     }
@@ -481,69 +581,6 @@ fn eval_coverage(facts: &RepoStructure) -> StructureFinding {
         Verdict::Violates,
         "no coverage tooling found in coverage config, CI workflows, Makefiles or build scripts"
             .into(),
-        vec![],
-    )
-}
-
-fn eval_integration(facts: &RepoStructure) -> StructureFinding {
-    let control = "RC-058";
-    let control_name = "integration and smoke tests";
-    let fix = "add integration/e2e tests (tests/integration/, e2e/, playwright/cypress) and run \
-               them post-deployment"
-        .to_string();
-    let mk = |verdict, reason: String, evidence| StructureFinding {
-        control,
-        control_name,
-        verdict,
-        reason,
-        evidence,
-        fix: fix.clone(),
-        severity: "medium",
-        weak: false,
-    };
-    let eligible = eligible(facts);
-    if eligible.is_empty() {
-        return mk(
-            Verdict::NotApplicable,
-            "no recognized source ecosystems".into(),
-            vec![],
-        );
-    }
-    let markers: Vec<String> = facts
-        .ecosystems
-        .iter()
-        .flat_map(|e| e.integration_markers.iter().cloned())
-        .collect();
-    if !markers.is_empty() {
-        return mk(
-            Verdict::Satisfies,
-            "integration/e2e test convention present".into(),
-            markers,
-        );
-    }
-    let total_tests: u32 = eligible.iter().map(|e| e.test_files).sum();
-    if total_tests > 0 {
-        return mk(
-            Verdict::Abstain,
-            "unit tests present but no recognizable integration/e2e convention; integration \
-             tests may exist under other names"
-                .into(),
-            vec![],
-        );
-    }
-    let big_enough = eligible
-        .iter()
-        .any(|e| e.source_files >= MIN_SOURCES_FOR_TEST_VERDICT);
-    if big_enough && facts.walk_complete {
-        return mk(
-            Verdict::Violates,
-            "no test files of any kind: integration and smoke tests are absent".into(),
-            vec![],
-        );
-    }
-    mk(
-        Verdict::Abstain,
-        "too few source files or truncated walk: cannot judge integration test presence".into(),
         vec![],
     )
 }

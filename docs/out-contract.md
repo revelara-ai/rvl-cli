@@ -237,7 +237,7 @@ The orchestrator uses it to:
     It mirrors the `structure:` line of the COVERAGE block. Null when the
     lane did not run.
 - `structure` is the repo-structure lane: one eval row per control (RC-033,
-  RC-057, RC-058, RC-034, RC-070, RC-006, RC-027, RC-040) in that order, with
+  RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052) in that order, with
   the same five fields as a `sites` row and no `scope`: a row is about the
   repository, not about a file. `site_id` is always `repo`, because the lane
   judges the repository and not a location, so `class`
@@ -250,6 +250,14 @@ The orchestrator uses it to:
   (`--changed-only`, or a `--retrieved` stream with no `repo_structure`
   record). An empty array never means that the repository satisfies the
   controls.
+  The `RC-033` and `RC-057` rows abstain where they would violate when the
+  repository has fewer than 5 production source files of its own: non-test
+  files of the recognized ecosystems, after the walk leaves out vendored
+  trees (`vendor/`, `third_party/`, `node_modules/`), the paths the config
+  lane's non-production classifier names (tests, examples, docs, demos,
+  labs, hack and the like, or a repository whose root directory names it
+  sample material) and generated files. IaC, config, template, docs and
+  shell files are no ecosystem's source.
   The `RC-006` row judges a repository with runbook files (markdown under a
   `runbooks/`, `runbook/` or `playbooks/` directory, or in `ops/` or
   `docs/ops/`, index and README files excepted). It violates when a runbook's
@@ -281,11 +289,42 @@ The orchestrator uses it to:
   SAST step (`semgrep ci`, CodeQL analyze, `snyk code test`, gosec, bandit,
   or a remote reusable workflow named for sast, codeql or semgrep) runs on a
   `pull_request` or `merge_group` workflow and fails its job on a finding.
+  golangci-lint is such a step when its root config enables gosec, run
+  directly, by its action, or by a `make` target whose recipe, a
+  prerequisite's or a `$(MAKE)` call's runs `golangci-lint run` (or a
+  variable named or valued `golangci-lint`) in the root Makefile, followed 4
+  steps deep.
   It violates when the CI files run no SAST step, when SAST runs only off the
   pull-request path, or when every SAST step on that path continues on
   error. It abstains otherwise: no server entry point, no CI file, or a read
   that could hide the gating step (an unparsed workflow, an opaque call, a
   CI system it does not read).
+  The `RC-052` row reads the record's `golden_signals` facts, each a list
+  of repo-relative paths (sorted, at most 5) or a token:
+  - `deploy_k8s`: a Helm `Chart.yaml`, or a YAML manifest with a
+    `Deployment`, `StatefulSet` or `DaemonSet`, in a path with no shared
+    non-production token and no `bench/` directory. A Dockerfile or a
+    Procfile is not one.
+  - `metrics_sources`: service source files (not tests, examples, docs,
+    tools or scripts; not a dependency manifest) that use a metrics
+    library: a Prometheus client (Go, Python, Node, .NET, Rust), Micrometer,
+    an OpenTelemetry metrics API or exporter, or a web-framework Prometheus
+    exporter.
+  - `alerting_files`: YAML, Helm template, Terraform, HCL, JSON, jsonnet,
+    TOML, `.rules`, CUE, river or alloy files that mention, in any case, a
+    `PrometheusRule`, an `alert:` line, Alertmanager, alert rules or alert
+    policies, a Datadog monitor, a CloudWatch metric alarm, a metric alert,
+    a New Relic NRQL alert, a Grafana rule group, a VictoriaMetrics rule, an
+    `AlertingRule`, a Sentry alert, PagerDuty, Opsgenie or a burn rate.
+  - `sample_repository`: the token of the root directory's name that marks
+    the repository as sample material, or null.
+  It violates when the repository reads as a service, `deploy_k8s` and
+  `metrics_sources` are not empty, `alerting_files` is empty and the walk
+  was complete. It never satisfies: any alerting file abstains, because
+  which signals its alerts cover is not read. It abstains too in a
+  repository that is not read as a service, with no chart or workload in a
+  production path, with no metrics library in service source, or whose name
+  marks it sample material.
 - `config_sites` is the config lane, one row per setting it read, whatever
   the verdict: the sites behind the `coverage.config.by_key` counts, so a
   consumer can sample them. The rows are pre-waiver engine truth. When no
@@ -310,6 +349,22 @@ The orchestrator uses it to:
     an abstention it says why (`no config spec for kubernetes.pod.anti-affinity`).
     A satisfied reason can hold the value, so `rule` is cut at 200
     characters in the same way as `value`.
+  The Argo CD and Flux rows (`argo-cd`, `flux`) carry the GitOps
+  reconciliation facts: `application.syncPolicy.automated` and its
+  `.prune`, `.selfHeal` and `.enabled` knobs, `kustomization.prune`,
+  `kustomization.interval`, `helmrelease.interval`, and
+  `helmrelease.driftDetection.mode` (`absent` when the HelmRelease has no
+  `driftDetection` block, `disabled` for a block without a mode). An
+  Application, ApplicationSet, Kustomization or HelmRelease row abstains,
+  its `value` `undecided: ` and the reason
+  (`undecided: non-production path: staging`), when the object is not whole or not deployed
+  to production: a non-production path, repository name or target (its
+  name, namespace, destination, source path or value files, Flux path or
+  target namespace), a chart template, a file that does not parse, a patch
+  or component fragment, an object declared in more than one file, a
+  templated value, or an interval that is not a Go duration. The
+  `helmrelease.driftDetection.mode` row alone also abstains when a YAML
+  file of the repository holds both `driftDetection` and `patch`.
   The rows are ordered by format, file, line, resource, then key. A scan
   lists at most 5000 of them; `config_sites_overflow` counts the settings
   past that cap, so `config_sites` plus `config_sites_overflow` equals

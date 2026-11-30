@@ -36,13 +36,18 @@ pub mod alertmanager;
 pub mod argo_flux;
 pub mod construction;
 pub mod dep_manifests;
+mod deploy_check;
 pub mod eval;
 pub mod github_actions;
 pub mod gitlab_ci;
 pub mod key_ledger;
 pub mod kubernetes;
+pub mod log_retention;
+pub mod loki;
+pub mod non_production;
 pub mod operators;
 pub mod prometheus;
+pub mod prometheus_repo;
 pub mod terraform;
 
 /// The canonical rendering of a decidable authored ABSENCE: a key the
@@ -51,6 +56,13 @@ pub mod terraform;
 /// Such packets are `Resolution::AsAuthored` with this value, and the
 /// `configured` spec pattern judges them.
 pub const ABSENT_RENDERING: &str = "absent";
+
+/// The prefix of a value the retriever read but will not let a spec judge:
+/// the rest of the value says why (a Kubernetes container with one probe of
+/// the two, a leader-elected controller at one replica). The verification
+/// lane abstains on such a packet whatever the spec expects, so neither a
+/// presence check nor a bound can turn the explanation into a verdict.
+pub const UNDECIDED_PREFIX: &str = "undecided: ";
 
 /// How the effective value of a config key was produced, ordered by
 /// decreasing evidentiary strength. This is the packet's confidence marker
@@ -261,6 +273,9 @@ pub fn registry() -> Vec<Box<dyn ConfigRetriever>> {
         Box::new(argo_flux::ArgoFlux),
         Box::new(terraform::Terraform),
         Box::new(operators::OperatorCrs),
+        // Loki claims a manifest only where Kubernetes would, and hands it
+        // on to Kubernetes as well (see the module).
+        Box::new(loki::Loki),
         // Kubernetes stays LAST: its content claim (bare apiVersion+kind
         // YAML) is the broadest, so narrower families (sloth CRDs, Argo/Flux
         // and operator CRs, rule files) must get first refusal.
@@ -498,6 +513,23 @@ fn sight_format(rel: &str, head: &str) -> Option<&'static str> {
     None
 }
 
+/// The lane's walk of `root`: every file the config lane may read, the
+/// gitignored and [`SKIP_DIRS`] trees left out (see [`retrieve_repo`]).
+pub(crate) fn walk(root: &Path) -> ignore::Walk {
+    ignore::WalkBuilder::new(root)
+        .hidden(false)
+        .git_ignore(true)
+        .git_exclude(true)
+        .git_global(false)
+        .parents(true)
+        .require_git(false)
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !SKIP_DIRS.contains(&name.as_ref())
+        })
+        .build()
+}
+
 /// Walk `root` for config files: run every matching [`registry`] retriever
 /// and record identity-only sightings for formats none of them support.
 pub fn retrieve_repo(root: &Path, snapshot_id: &str) -> LaneRetrieval {
@@ -538,19 +570,7 @@ pub fn retrieve_repo(root: &Path, snapshot_id: &str) -> LaneRetrieval {
     // keeps output independent of whose machine ran it. SKIP_DIRS stays as a
     // belt-and-suspenders filter (vendor/.terraform are not always
     // gitignored). Mirrors rvl-content::scan_root.
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(false)
-        .parents(true)
-        .require_git(false)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !SKIP_DIRS.contains(&name.as_ref())
-        })
-        .build();
-    for entry in walker.flatten() {
+    for entry in walk(root).flatten() {
         if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
@@ -574,19 +594,17 @@ pub fn retrieve_repo(root: &Path, snapshot_id: &str) -> LaneRetrieval {
             String::new()
         };
         // Content-identified formats (no canonical path) get a bounded
-        // head consult before the file degrades to a sighting.
+        // head consult before the file degrades to a sighting. A claimed
+        // file joins its retriever's batch, so a format that reads across
+        // its objects (the GitOps objects a second file restates) sees
+        // them all.
         if needs_head {
-            if let Some(r) = retrievers.iter().find(|r| r.matches_head(&rel, &head)) {
+            if let Some(idx) = retrievers.iter().position(|r| r.matches_head(&rel, &head)) {
                 let Ok(contents) = std::fs::read_to_string(path) else {
                     out.unparseable_files += 1;
                     continue;
                 };
-                absorb(
-                    &mut out,
-                    &mut sightings,
-                    &mut declined,
-                    r.retrieve_with_root(root, &rel, &contents, snapshot_id),
-                );
+                claimed[idx].push((rel, contents));
                 continue;
             }
         }
@@ -648,7 +666,7 @@ fn read_head(path: &Path, cap: usize) -> String {
 
 /// The repo-relative, forward-slashed spelling of `file` under `root`
 /// (matches the code lane's spelling so waivers and reports line up).
-fn repo_relative(root: &Path, file: &Path) -> String {
+pub(crate) fn repo_relative(root: &Path, file: &Path) -> String {
     let rel = file.strip_prefix(root).unwrap_or(file);
     rel.components()
         .map(|c| c.as_os_str().to_string_lossy())
