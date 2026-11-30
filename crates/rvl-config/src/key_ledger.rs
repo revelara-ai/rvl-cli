@@ -196,7 +196,17 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("kyverno", "rule.validate.failureAction"),
     judged("loki", "limits_config.retention_period-effective"),
     judged("loki", "table_manager.retention_period-effective"),
+    vocabulary_only(
+        "prometheus-rules",
+        "file.rule_pack_path",
+        "a guard predicate: the rule file's path names a skill package or a template to copy",
+    ),
     judged("prometheus-rules", "group.interval"),
+    vocabulary_only(
+        "prometheus-rules",
+        "repo.alertmanager.disabled",
+        "a guard predicate: a Helm values file of the repository sets alertmanager.enabled to false",
+    ),
     vocabulary_only(
         "prometheus-rules",
         "repo.alertmanager.mentions_runbook",
@@ -205,7 +215,7 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     vocabulary_only(
         "prometheus-rules",
         "repo.alertmanager.paging_receiver",
-        "a guard predicate: whether the repository's receivers can page (yes, no, none_declared)",
+        "a guard predicate: whether the repository's receivers can page (yes, webhook_only, no, none_declared)",
     ),
     vocabulary_only(
         "prometheus-rules",
@@ -216,6 +226,11 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("prometheus-rules", "rule.annotations.runbook.target"),
     judged("prometheus-rules", "rule.expr"),
     judged("prometheus-rules", "rule.for"),
+    vocabulary_only(
+        "prometheus-rules",
+        "rule.group.upstream_mixin",
+        "a guard predicate: the rule's group name is one of an upstream monitoring mixin",
+    ),
     vocabulary_only(
         "prometheus-rules",
         "rule.kustomize_patched",

@@ -444,7 +444,7 @@ fn dockerfile_serves(text: &str) -> bool {
 }
 
 /// A Kubernetes manifest (any document of it) for a long-lived workload.
-fn k8s_workload(text: &str) -> bool {
+pub(crate) fn k8s_workload(text: &str) -> bool {
     text.contains("apiVersion:")
         && text.lines().any(|l| {
             l.strip_prefix("kind:")
