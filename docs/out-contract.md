@@ -242,10 +242,10 @@ The orchestrator uses it to:
     It mirrors the `structure:` line of the COVERAGE block. Null when the
     lane did not run.
 - `structure` is the repo-structure lane: one eval row per control (RC-033,
-  RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-002) in that order, with
-  the same five fields as a `sites` row and no `scope`: a row is about the
-  repository, not about a file. `site_id` is always `repo`, because the lane
-  judges the repository and not a location, so `class`
+  RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052, RC-002) in that
+  order, with the same five fields as a `sites` row and no `scope`: a row is
+  about the repository, not about a file. `site_id` is always `repo`,
+  because the lane judges the repository and not a location, so `class`
   (`repo_structure.RC-XXX`) is the key of a row. Every verdict is present,
   `satisfies`, `abstain` and `not_applicable` included, and the rows are
   pre-waiver engine truth. The violations among them are also ladder rows in
@@ -305,6 +305,32 @@ The orchestrator uses it to:
   error. It abstains otherwise: no server entry point, no CI file, or a read
   that could hide the gating step (an unparsed workflow, an opaque call, a
   CI system it does not read).
+  The `RC-052` row reads the record's `golden_signals` facts, each a list
+  of repo-relative paths (sorted, at most 5) or a token:
+  - `deploy_k8s`: a Helm `Chart.yaml`, or a YAML manifest with a
+    `Deployment`, `StatefulSet` or `DaemonSet`, in a path with no shared
+    non-production token and no `bench/` directory. A Dockerfile or a
+    Procfile is not one.
+  - `metrics_sources`: service source files (not tests, examples, docs,
+    tools or scripts; not a dependency manifest) that use a metrics
+    library: a Prometheus client (Go, Python, Node, .NET, Rust), Micrometer,
+    an OpenTelemetry metrics API or exporter, or a web-framework Prometheus
+    exporter.
+  - `alerting_files`: YAML, Helm template, Terraform, HCL, JSON, jsonnet,
+    TOML, `.rules`, CUE, river or alloy files that mention, in any case, a
+    `PrometheusRule`, an `alert:` line, Alertmanager, alert rules or alert
+    policies, a Datadog monitor, a CloudWatch metric alarm, a metric alert,
+    a New Relic NRQL alert, a Grafana rule group, a VictoriaMetrics rule, an
+    `AlertingRule`, a Sentry alert, PagerDuty, Opsgenie or a burn rate.
+  - `sample_repository`: the token of the root directory's name that marks
+    the repository as sample material, or null.
+  It violates when the repository reads as a service, `deploy_k8s` and
+  `metrics_sources` are not empty, `alerting_files` is empty and the walk
+  was complete. It never satisfies: any alerting file abstains, because
+  which signals its alerts cover is not read. It abstains too in a
+  repository that is not read as a service, with no chart or workload in a
+  production path, with no metrics library in service source, or whose name
+  marks it sample material.
   The `RC-002` row asks whether a public host the repository serves has a
   synthetic or uptime check. The record carries its facts:
   `endpoint.ingress_hosts` and `endpoint.terraform` (lists of `{path,

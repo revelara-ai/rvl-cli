@@ -3,7 +3,7 @@
 //! Contents are read locally to detect markers; no source text is stored.
 
 use crate::sast::{self, SastFacts};
-use crate::{error_reporting, repo_kind, runbooks, synthetic};
+use crate::{error_reporting, golden_signals, repo_kind, runbooks, synthetic};
 use crate::{
     CiScanFacts, EcosystemFacts, ManifestFacts, RepoStructure, RunbookFacts, ScannerClass,
     ScannerFacts,
@@ -268,6 +268,7 @@ pub fn inventory(root: &Path) -> RepoStructure {
             ..acc.ci_scans
         },
         error_reporting: acc.error_reporting.finish(),
+        golden_signals: golden_signals::golden_signals(root),
         server_entry_points: acc.servers,
         sast: acc.sast,
         production_sources: Some(acc.production_sources),

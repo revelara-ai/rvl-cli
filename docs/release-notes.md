@@ -9,13 +9,25 @@ To read the installed version, run `rvl --version` or `rvl version`.
 
 ## After 1.6.0 (not released yet)
 
+### A service that emits metrics with no alert rule is a structure finding
+
+- New: the repo-structure lane's `RC-052` row (golden signals monitoring),
+  after `RC-040`. The lane judges eight controls. It violates in a
+  repository read as a service, with a Helm chart or a Kubernetes workload
+  in a production path and a metrics library in service source, where no
+  config file declares or mentions alerting; it abstains otherwise, and
+  never satisfies.
+- New: the record's `golden_signals` object, with the path lists
+  `deploy_k8s`, `metrics_sources` and `alerting_files` and the
+  `sample_repository` token. `docs/out-contract.md` lists what each holds.
+
 ### A public host with no uptime check is a repo-structure row
 
-- New: the repo-structure lane's `RC-002` row, after `RC-040`. It violates
+- New: the repo-structure lane's `RC-002` row, after `RC-052`. It violates
   when the repository serves a literal public host (an ingress-like object
   or a Terraform DNS record or domain resource in a production path) and no
   config file names a synthetic or uptime check and no scheduled workflow
-  runs `curl` or `wget`. It abstains otherwise. The lane judges eight
+  runs `curl` or `wget`. It abstains otherwise. The lane judges nine
   controls.
 - New: the record fields `endpoint`, `synthetic` and `sample_repository`.
   [The out contract](out-contract.md) lists their values.
