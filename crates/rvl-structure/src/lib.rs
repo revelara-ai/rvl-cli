@@ -30,12 +30,14 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod error_reporting;
+mod golden_signals;
 mod inventory;
 mod makefile;
 mod repo_kind;
 mod runbooks;
 mod sast;
 
+pub use golden_signals::GoldenSignalsFacts;
 pub use inventory::inventory;
 pub use repo_kind::{in_service_code, repo_kind, RepoKind, RepoKindFacts};
 pub use sast::{OnFailure, PrPath, SastFacts, SastStep};
@@ -238,6 +240,9 @@ pub struct RepoStructure {
     /// Error-reporting presence facts (RC-027).
     #[serde(default)]
     pub error_reporting: ErrorReportingFacts,
+    /// Golden-signal monitoring facts (RC-052).
+    #[serde(default)]
+    pub golden_signals: GoldenSignalsFacts,
     /// Repo-relative paths of non-test source files that start a listening
     /// server, outside test, example, tool and vendored directories: at most
     /// [`repo_kind::MAX_EVIDENCE`], since one is enough.
@@ -279,6 +284,7 @@ impl Default for RepoStructure {
             rulesets: Vec::new(),
             ci_scans: CiScanFacts::default(),
             error_reporting: ErrorReportingFacts::default(),
+            golden_signals: GoldenSignalsFacts::default(),
             server_entry_points: Vec::new(),
             sast: SastFacts::default(),
             production_sources: None,
@@ -359,7 +365,7 @@ pub struct StructureFinding {
 /// Map structure facts to per-control verdicts, `today` the scan date as
 /// YYYY-MM-DD (it dates only RC-006's advisory staleness note). Deterministic,
 /// no model calls. Always returns one finding per control, in stable order:
-/// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040.
+/// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052.
 ///
 /// Abstention philosophy, matching the call-site scanner: an absence is a
 /// decidable negative only when the walk was complete AND absence is
@@ -376,6 +382,7 @@ pub fn evaluate(facts: &RepoStructure, today: &str) -> Vec<StructureFinding> {
         eval_runbooks(facts, today),
         error_reporting::evaluate(facts),
         sast::evaluate(facts),
+        golden_signals::evaluate(facts),
     ]
 }
 
