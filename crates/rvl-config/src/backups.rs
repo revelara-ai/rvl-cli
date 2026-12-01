@@ -10,11 +10,13 @@
 //! single expectation (`true` is backed up):
 //!
 //!   * `cnpg` `cluster.backup.in-repository` (a Cluster that defines its
-//!     storage or instances): `true` when the Cluster or another definition
-//!     of the same name has a backup stanza or a plugin, a `ScheduledBackup`
-//!     names it, or a YAML, shell, Terraform, template or JSON file outside a
-//!     non-production path mentions a backup tool and the Cluster's name (or
-//!     one of the services and secrets CNPG derives from it); else `false`.
+//!     storage or instances): undecided, with the file in the reason, when
+//!     the Cluster or another definition of the same name has a backup
+//!     stanza or a plugin, a `ScheduledBackup` names it, or a YAML, shell,
+//!     Terraform, template or JSON file outside a non-production path
+//!     mentions a backup tool and the Cluster's name (or one of the services
+//!     and secrets CNPG derives from it): each configures or mentions a
+//!     backup and does not show that one runs; else `false`. Never `true`.
 //!   * `cnpg` `cluster.backup.schedule-active` (a Cluster with a backup
 //!     method): `false` when every `ScheduledBackup` that names it is
 //!     suspended, `true` when one is not.
@@ -25,8 +27,9 @@
 //!     `false` when `settings` has no `backup_configuration` block or one
 //!     with `enabled = false`; `true` with `enabled = true`.
 //!   * `kubernetes` `workload.database.backup-tool` (a StatefulSet running a
-//!     database image on a persistent volume): whether any file of the
-//!     repository names a backup tool.
+//!     database image on a persistent volume): undecided, with the file in
+//!     the reason, when a file of the repository names a backup tool, which
+//!     does not show that a backup runs; else `false`. Never `true`.
 //!
 //! A fact a spec must not judge is carried [`crate::UNDECIDED_PREFIX`] and
 //! the reason: a unit under a non-production, vendored or deliberately
@@ -687,8 +690,17 @@ impl<'a> Repo<'a> {
     fn cluster_covered(&self, c: &Cluster) -> Fact {
         let explicit =
             |file: &str, key_path: &str| vec![ProvenanceStep::new(file, key_path, "explicit")];
+        // A stanza configures a backup and does not show that one runs.
+        let stanza = |rel: &str| {
+            Fact::new(
+                Err(format!(
+                    "{rel} configures a backup of the Cluster, which does not show that one runs"
+                )),
+                explicit(rel, "spec.backup"),
+            )
+        };
         if c.backup {
-            return Fact::new(Ok("true"), explicit(&c.rel, "spec.backup"));
+            return stanza(&c.rel);
         }
         if let Some(other) = self
             .clusters
@@ -696,7 +708,7 @@ impl<'a> Repo<'a> {
             .chain(&self.definitions)
             .find(|o| o.name == c.name && o.backup)
         {
-            return Fact::new(Ok("true"), explicit(&other.rel, "spec.backup"));
+            return stanza(&other.rel);
         }
         if c.name.contains(['$', '%', '{', '<']) {
             if let Some(s) = self.schedules.first() {
@@ -710,7 +722,13 @@ impl<'a> Repo<'a> {
             }
         }
         if let Some(s) = self.schedules.iter().find(|s| s.cluster == c.name) {
-            return Fact::new(Ok("true"), explicit(&s.rel, "spec.cluster.name"));
+            return Fact::new(
+                Err(format!(
+                    "{} schedules a backup of the Cluster, which does not show that one runs",
+                    s.rel
+                )),
+                explicit(&s.rel, "spec.cluster.name"),
+            );
         }
         let name = c.name.to_ascii_lowercase();
         if let Some((rel, _)) = self
@@ -720,7 +738,9 @@ impl<'a> Repo<'a> {
             .find(|(rel, text)| *rel != c.rel && names_cluster(text, &name))
         {
             return Fact::new(
-                Ok("true"),
+                Err(format!(
+                    "{rel} mentions a backup and the Cluster, which does not show that one runs"
+                )),
                 explicit(rel, "a backup job that names the Cluster"),
             );
         }
@@ -776,7 +796,9 @@ impl<'a> Repo<'a> {
         }
         match &self.mentions().tool {
             Some(rel) => Fact::new(
-                Ok("true"),
+                Err(format!(
+                    "{rel} names a backup tool, which does not show that a backup runs"
+                )),
                 vec![ProvenanceStep::new(rel, "a backup tool", "explicit")],
             ),
             None => Fact::new(
@@ -1088,19 +1110,26 @@ mod tests {
     }
 
     #[test]
-    fn a_cluster_backed_up_nowhere_violates_and_a_scheduled_twin_satisfies() {
+    fn a_cluster_backed_up_nowhere_violates_and_a_scheduled_twin_abstains() {
         let pg = cluster("orders", "");
         let key = CNPG_COVERED_KEY;
         assert_eq!(
             verdict("platform", &[("k8s/db/cluster.yaml", &pg)], key),
             Violates
         );
-        let schedule = scheduled("orders", false);
-        let files = [
-            ("k8s/db/cluster.yaml", pg.as_str()),
-            ("k8s/db/backup.yaml", schedule.as_str()),
-        ];
-        assert_eq!(verdict("platform", &files, key), Satisfies);
+        // A ScheduledBackup, suspended or not, does not show that a backup
+        // runs: the fact is undecided and names its file.
+        for suspend in [false, true] {
+            let schedule = scheduled("orders", suspend);
+            let files = [
+                ("k8s/db/cluster.yaml", pg.as_str()),
+                ("k8s/db/backup.yaml", schedule.as_str()),
+            ];
+            let rows = verdicts("platform", &files);
+            let row = rows.iter().find(|r| r.1 == key).unwrap();
+            assert_eq!(row.2, Abstain, "{suspend}");
+            assert!(row.3.contains("k8s/db/backup.yaml"), "{}", row.3);
+        }
         // A ScheduledBackup of another Cluster backs nothing of this one up.
         let other = scheduled("billing", false);
         let files = [
@@ -1111,7 +1140,26 @@ mod tests {
     }
 
     #[test]
-    fn a_backup_stanza_on_another_definition_or_a_dump_job_covers_the_cluster() {
+    fn a_comment_that_mentions_a_backup_and_the_cluster_abstains() {
+        let pg = cluster("orders", "");
+        let note = "# TODO: no backup of orders yet
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: notes
+";
+        let files = [
+            ("k8s/db/cluster.yaml", pg.as_str()),
+            ("k8s/db/notes.yaml", note),
+        ];
+        let rows = verdicts("platform", &files);
+        let row = rows.iter().find(|r| r.1 == CNPG_COVERED_KEY).unwrap();
+        assert_eq!(row.2, Abstain);
+        assert!(row.3.contains("k8s/db/notes.yaml"), "{}", row.3);
+    }
+
+    #[test]
+    fn a_backup_stanza_on_another_definition_or_a_dump_job_abstains() {
         let pg = cluster("orders", "");
         let key = CNPG_COVERED_KEY;
         let overlay = format!(
@@ -1121,13 +1169,13 @@ mod tests {
             ("k8s/base/cluster.yaml", pg.as_str()),
             ("k8s/prod/cluster-backup.yaml", overlay.as_str()),
         ];
-        assert_eq!(verdict("platform", &files, key), Satisfies);
+        assert_eq!(verdict("platform", &files, key), Abstain);
         let dump = "apiVersion: batch/v1\nkind: CronJob\nmetadata:\n  name: dump\nspec:\n  schedule: \"@daily\"\n  jobTemplate:\n    spec:\n      template:\n        spec:\n          containers:\n            - name: dump\n              image: postgres:16\n              command: [\"pg_dump\"]\n              envFrom:\n                - secretRef:\n                    name: orders-app\n";
         let files = [
             ("k8s/db/cluster.yaml", pg.as_str()),
             ("k8s/jobs/dump.yaml", dump),
         ];
-        assert_eq!(verdict("platform", &files, key), Satisfies);
+        assert_eq!(verdict("platform", &files, key), Abstain);
         // The same job for a Cluster of another name.
         let files = [
             ("k8s/db/cluster.yaml", pg.as_str()),
@@ -1150,7 +1198,7 @@ mod tests {
                 ("k8s/db/backup.yaml", schedule.as_str()),
             ];
             assert_eq!(verdict("platform", &files, key), expected, "{suspend}");
-            assert_eq!(verdict("platform", &files, CNPG_COVERED_KEY), Satisfies);
+            assert_eq!(verdict("platform", &files, CNPG_COVERED_KEY), Abstain);
         }
         // No ScheduledBackup at all: an on-demand backup may run elsewhere.
         assert_eq!(
@@ -1328,13 +1376,21 @@ mod tests {
     }
 
     #[test]
-    fn a_database_statefulset_without_a_backup_tool_violates_and_a_twin_with_one_satisfies() {
+    fn a_database_statefulset_without_a_backup_tool_violates_and_a_twin_with_one_abstains() {
         let sts = statefulset("docker.io/library/postgres:16", "");
         let files = [("k8s/db.yaml", sts.as_str())];
         assert_eq!(verdict("platform", &files, STATEFULSET_KEY), Violates);
+        // A file that names a backup tool does not show that a backup runs:
+        // the fact is undecided and names that file.
         let script = "#!/bin/sh\nmysqldump --all-databases > /dump.sql\n";
-        let files = [("k8s/db.yaml", sts.as_str()), ("ops/dump.sh", script)];
-        assert_eq!(verdict("platform", &files, STATEFULSET_KEY), Satisfies);
+        let readme = "# Orders\n\nWe have no backup yet.\n";
+        for (rel, text) in [("ops/dump.sh", script), ("README.md", readme)] {
+            let files = [("k8s/db.yaml", sts.as_str()), (rel, text)];
+            let rows = verdicts("platform", &files);
+            let row = rows.iter().find(|r| r.1 == STATEFULSET_KEY).unwrap();
+            assert_eq!(row.2, Abstain, "{rel}");
+            assert!(row.3.contains(rel), "{}", row.3);
+        }
         // A StatefulSet that runs no database is not asked.
         let cache = statefulset("redis:7", "");
         assert!(verdicts("platform", &[("k8s/cache.yaml", &cache)]).is_empty());
