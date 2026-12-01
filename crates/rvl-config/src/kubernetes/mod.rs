@@ -42,6 +42,7 @@
 pub mod helm;
 pub mod kustomize;
 pub mod manifest;
+pub mod rbac;
 pub mod release;
 
 use crate::{ConfigRetriever, Retrieved};
@@ -147,6 +148,7 @@ impl ConfigRetriever for Kubernetes {
             out.unparseable += got.unparseable;
             out.sightings.extend(got.sightings);
         }
+        rbac::retrieve(Some(root), files, snapshot_id, &mut out);
         out
     }
 }

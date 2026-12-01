@@ -142,6 +142,7 @@ impl ConfigRetriever for Terraform {
             modules.extend(retrieve_dir(dir, &group, snapshot_id, &mut out));
         }
         let reusable = emit_module_kinds(&modules, snapshot_id, &mut out);
+        crate::kubernetes::rbac::terraform_guards(files, &mut out);
         gate_undeployed(root, &reusable, &mut out);
         out
     }
@@ -1433,7 +1434,7 @@ fn least_privilege_fact(
 /// valued `declared` | `none`, under its own key so each control has a spec:
 /// (key, value). The caller undecides it under the
 /// [`crate::non_production::STATIC_CREDENTIAL_DIR_TOKENS`] directories,
-/// where RC-044's fact stays.
+/// as [`crate::kubernetes::rbac::terraform_guards`] does RC-044's fact.
 fn static_credential(
     declared_key: &str,
     declared: Option<&str>,
@@ -3328,8 +3329,8 @@ module "local" {
                 "infra/deprecated/keys.tf",
                 "resource.aws_iam_access_key.declared"
             ),
-            some("true"),
-            "the RC-044 fact is unchanged"
+            some("undecided: retired, library or asset directory: deprecated"),
+            "the RC-044 fact is undecided there too"
         );
     }
 

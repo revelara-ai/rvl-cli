@@ -1,4 +1,9 @@
 # M3: the identity GKE nodes run as.
+resource "google_container_cluster" "main" {
+  name     = "main"
+  location = "us-central1"
+}
+
 resource "google_container_node_pool" "bare" {
   cluster = google_container_cluster.main.id
 }
