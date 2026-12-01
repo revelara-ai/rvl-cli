@@ -9,7 +9,10 @@
 //! - `orchestration`: a file of a tool that runs Terraform and configures
 //!   its state itself (Terragrunt, Atlantis, Pulumi).
 //! - `committed_state`: state files with resources in them, in a
-//!   production path.
+//!   production path, that git tracks in the scanned repository.
+//! - `tracked_unread`: there were state files, but the tracked files could
+//!   not be read (no git repository, or git failed): none counts as
+//!   committed.
 //! - `roots`: the production root modules, each with its backend. A root is
 //!   a directory of `*.tf` files no other directory calls as a module, in a
 //!   production path, that configures a provider and declares resources, and
@@ -21,9 +24,9 @@
 //!
 //! JUDGEMENT ([`evaluate`]) violates on a committed state file, or when every
 //! production root keeps local state and nothing in the repository names a
-//! backend. It satisfies when every production root names a remote backend,
-//! and abstains on sample repositories, orchestrated state, mixed setups and
-//! many-root repositories.
+//! backend. It never satisfies: it abstains with no Terraform files, when every
+//! production root names a remote backend, and on sample repositories,
+//! orchestrated state, mixed setups and many-root repositories.
 //!
 //! Privacy: the facts are paths, tokens and backend types, never file text.
 
@@ -52,9 +55,13 @@ pub struct TerraformStateFacts {
     /// A Terragrunt, Atlantis or Pulumi project file, if any.
     #[serde(default)]
     pub orchestration: Option<String>,
-    /// State files with resources, in a production path.
+    /// State files with resources, in a production path, tracked by git.
     #[serde(default)]
     pub committed_state: Vec<String>,
+    /// The tree held state files but the tracked files could not be read,
+    /// so none counts as committed.
+    #[serde(default)]
+    pub tracked_unread: bool,
     /// Every production root module, by directory.
     #[serde(default)]
     pub roots: Vec<TerraformRoot>,
@@ -261,6 +268,17 @@ pub fn terraform_state(root: &Path) -> TerraformStateFacts {
         })
         .map(|(rp, _)| rp)
         .collect();
+    // A state file in the tree is committed only when git tracks it.
+    let mut tracked_unread = false;
+    if !committed.is_empty() {
+        match tracked_state_files(root) {
+            Some(tracked) => committed.retain(|rp| tracked.contains(rp)),
+            None => {
+                tracked_unread = true;
+                committed.clear();
+            }
+        }
+    }
     committed.sort();
     committed.truncate(MAX_PATHS);
 
@@ -302,10 +320,33 @@ pub fn terraform_state(root: &Path) -> TerraformStateFacts {
         sample_repository: sample_repository(root),
         orchestration: orchestration.into_iter().next(),
         committed_state: committed,
+        tracked_unread,
         roots,
         other_backends,
         external_backend,
     }
+}
+
+/// The repo-relative paths of the state files git tracks under `root`, or
+/// `None` when the tracked files cannot be read: no git repository, or git
+/// fails.
+fn tracked_state_files(root: &Path) -> Option<BTreeSet<String>> {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--", "*.tfstate", "*.tfstate.backup"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(
+        out.stdout
+            .split(|b| *b == 0)
+            .filter(|p| !p.is_empty())
+            .map(|p| String::from_utf8_lossy(p).into_owned())
+            .collect(),
+    )
 }
 
 /// What the `*.tf` files of one directory declare.
@@ -470,15 +511,22 @@ const CONTROL_NAME: &str = "infrastructure as code";
 
 /// RC-016 from the facts: violates on committed state, or on production
 /// roots that all keep local state with no backend named anywhere in a
-/// completely walked repository. Satisfies when every production root names
-/// a remote backend. Abstains or is not applicable otherwise.
+/// completely walked repository. Abstains otherwise, with no Terraform files
+/// and when every production root names a remote backend included: a remote
+/// backend alone does not show the control is met. Never satisfies.
 pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
     let t = &facts.terraform_state;
     let mk = |verdict, reason: String, evidence: Vec<String>| StructureFinding {
         control: CONTROL,
         control_name: CONTROL_NAME,
         verdict,
-        reason,
+        reason: if t.tracked_unread {
+            format!(
+                "{reason}; tracked files could not be read, so no state file counts as committed"
+            )
+        } else {
+            reason
+        },
         evidence,
         fix: "keep Terraform state in a remote backend (a `backend` block for S3, GCS, azurerm \
               or similar, or a `cloud` block) and remove committed state files from the \
@@ -488,7 +536,7 @@ pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
         weak: false,
     };
     if t.tf_files == 0 {
-        return mk(Verdict::NotApplicable, "no Terraform files".into(), vec![]);
+        return mk(Verdict::Abstain, "no Terraform files".into(), vec![]);
     }
     if let Some(token) = &t.sample_repository {
         return mk(
@@ -545,9 +593,10 @@ pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
     let remote = |r: &&TerraformRoot| r.backend.as_deref().is_some_and(|b| b != "local");
     if all.iter().all(remote) {
         return mk(
-            Verdict::Satisfies,
+            Verdict::Abstain,
             format!(
-                "every production Terraform root module names a remote backend: {}",
+                "every production Terraform root module names a remote backend, which alone \
+                 does not show the control is met: {}",
                 all.iter()
                     .map(|r| format!(
                         "{} ({})",
@@ -613,8 +662,14 @@ mod tests {
     use super::*;
 
     /// The inventory of a tree of `(path, text)` files under a root named
-    /// `root`.
+    /// `root`, in no git repository.
     fn facts_in(root: &str, files: &[(&str, &str)]) -> RepoStructure {
+        facts_with(root, files, |_| {})
+    }
+
+    /// The inventory of a tree of `(path, text)` files under a root named
+    /// `root`, after `setup` runs on the root.
+    fn facts_with(root: &str, files: &[(&str, &str)], setup: impl Fn(&Path)) -> RepoStructure {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().join(root);
         std::fs::create_dir_all(&base).unwrap();
@@ -623,7 +678,27 @@ mod tests {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
             std::fs::write(path, text).unwrap();
         }
+        setup(&base);
         crate::inventory(&base)
+    }
+
+    fn git(root: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// The verdict on a git repository where every file not ignored is
+    /// tracked; `-f` adds even ignored ones.
+    fn verdict_tracked(files: &[(&str, &str)], add: &[&str]) -> StructureFinding {
+        evaluate(&facts_with("infra", files, |root| {
+            git(root, &["init", "-q"]);
+            git(root, &[&["add"], add].concat());
+        }))
     }
 
     fn verdict_in(root: &str, files: &[(&str, &str)]) -> StructureFinding {
@@ -677,9 +752,11 @@ mod tests {
     }
 
     #[test]
-    fn no_terraform_is_not_applicable() {
+    fn no_terraform_abstains() {
         let f = verdict(&[("README.md", "nothing here\n")]);
-        assert_eq!(f.verdict, Verdict::NotApplicable, "{f:?}");
+        assert_abstains(&f, "no Terraform files");
+        let f = verdict(&[("stack.yaml", "AWSTemplateFormatVersion: '2010-09-09'\n")]);
+        assert_abstains(&f, "no Terraform files");
     }
 
     /// The twin of the flagged root, in a repository whose name marks it
@@ -711,20 +788,55 @@ mod tests {
 
     const STATE: &str = "{\n  \"version\": 4,\n  \"resources\": [\n    {\n      \"type\": \"aws_s3_bucket\"\n    }\n  ]\n}\n";
 
-    /// Committed state with resources is flagged, even beside a remote
-    /// backend.
+    /// State with resources that git tracks is flagged, even beside a
+    /// remote backend.
     #[test]
-    fn committed_state_violates() {
+    fn tracked_state_violates() {
         let main = stack("aws", S3);
         for file in ["terraform.tfstate", "envs/prod/terraform.tfstate.backup"] {
-            let f = verdict(&[("main.tf", &main), (file, STATE)]);
+            let f = verdict_tracked(&[("main.tf", &main), (file, STATE)], &["-A"]);
             assert_flagged(&f);
             assert_eq!(f.evidence, [file], "{f:?}");
         }
     }
 
-    /// The twins: state under a test path, state with no resource, and the
-    /// backend cache Terraform keeps in `.terraform/`.
+    /// The twin: the same file, ignored and untracked, beside a remote
+    /// backend.
+    #[test]
+    fn untracked_ignored_state_is_not_committed() {
+        let files = [
+            ("main.tf", stack("aws", S3)),
+            (".gitignore", "*.tfstate\n".to_string()),
+            ("terraform.tfstate", STATE.to_string()),
+        ];
+        let files: Vec<(&str, &str)> = files.iter().map(|(p, t)| (*p, t.as_str())).collect();
+        let f = verdict_tracked(&files, &["-A"]);
+        assert_abstains(&f, "names a remote backend");
+        assert!(!f.reason.contains("could not be read"), "{f:?}");
+    }
+
+    /// With no git repository no state file counts as committed, the
+    /// reason says why, and the rest of the rule still runs.
+    #[test]
+    fn with_no_git_repository_no_state_is_committed() {
+        let f = verdict(&[("main.tf", &stack("aws", S3)), ("terraform.tfstate", STATE)]);
+        assert_abstains(&f, "names a remote backend");
+        assert!(
+            f.reason.contains("tracked files could not be read"),
+            "{f:?}"
+        );
+
+        let f = verdict(&[("main.tf", &stack("aws", "")), ("terraform.tfstate", STATE)]);
+        assert_flagged(&f);
+        assert_eq!(f.evidence, ["."], "{f:?}");
+        assert!(
+            f.reason.contains("tracked files could not be read"),
+            "{f:?}"
+        );
+    }
+
+    /// The twins, tracked: state under a test path, state with no resource,
+    /// and the backend cache Terraform keeps in `.terraform/`.
     #[test]
     fn test_empty_or_cached_state_is_not_committed_state() {
         let main = stack("aws", S3);
@@ -733,8 +845,8 @@ mod tests {
             ("terraform.tfstate", "{\n  \"version\": 4\n}\n"),
             (".terraform/terraform.tfstate", STATE),
         ] {
-            let f = verdict(&[("main.tf", &main), (file, text)]);
-            assert_eq!(f.verdict, Verdict::Satisfies, "{file}: {f:?}");
+            let f = verdict_tracked(&[("main.tf", &main), (file, text)], &["-A", "-f"]);
+            assert_abstains(&f, "names a remote backend");
         }
     }
 
@@ -750,7 +862,7 @@ mod tests {
         );
         // Called from another directory: the caller has a backend.
         let f = verdict(&[("net/main.tf", &main), ("envs/prod/main.tf", &caller)]);
-        assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+        assert_abstains(&f, "names a remote backend");
         assert_eq!(f.evidence, ["envs/prod"], "{f:?}");
 
         for dir in [
@@ -813,9 +925,10 @@ mod tests {
         assert_abstains(&f, "too many");
     }
 
-    /// Every root with a remote backend, or a cloud block, satisfies.
+    /// Every root with a remote backend, or a cloud block, abstains: the
+    /// rule never satisfies.
     #[test]
-    fn remote_backends_satisfy() {
+    fn remote_backends_abstain() {
         let cloud = stack(
             "google",
             "terraform {\n  cloud {\n    organization = \"acme\"\n  }\n}\n",
@@ -824,7 +937,7 @@ mod tests {
             ("envs/prod/main.tf", &stack("aws", S3)),
             ("envs/shared/main.tf", &cloud),
         ]);
-        assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+        assert_abstains(&f, "alone does not show the control is met");
         assert!(f.reason.contains("envs/shared (cloud)"), "{f:?}");
     }
 
