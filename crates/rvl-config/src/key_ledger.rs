@@ -188,6 +188,11 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("kubernetes", "pod.termination-grace-period-seconds"),
     judged("kubernetes", "pod.topology-spread-constraints"),
     judged("kubernetes", "pod.zone-pin.count"),
+    vocabulary_only(
+        "kubernetes",
+        "workload.hpa_target",
+        "a guard predicate: whether a HorizontalPodAutoscaler of the repository targets the workload",
+    ),
     judged("kubernetes", "workload.pdb-coverage"),
     judged("kubernetes", "workload.replicas"),
     judged("kubernetes", "workload.revision-history-limit"),
@@ -467,6 +472,10 @@ mod tests {
                 "kubernetes/release.rs",
                 include_str!("kubernetes/release.rs"),
             ),
+            (
+                "kubernetes/workload_abstain.rs",
+                include_str!("kubernetes/workload_abstain.rs"),
+            ),
             ("loki.rs", include_str!("loki.rs")),
             ("operators.rs", include_str!("operators.rs")),
             ("prometheus.rs", include_str!("prometheus.rs")),
@@ -652,9 +661,9 @@ mod tests {
         assert_eq!(q.emitted, EMITTED_KEYS.len());
         assert_eq!(q.keys.len(), q.emitted);
         assert_eq!(q.specced, 2);
-        // Three terraform raw-identity keys, thirteen guard predicates, and the
+        // Three terraform raw-identity keys, fourteen guard predicates, and the
         // liveness probe path.
-        assert_eq!(q.vocabulary_only, 17);
+        assert_eq!(q.vocabulary_only, 18);
         assert_eq!(q.specced + q.mint_queue + q.vocabulary_only, q.emitted);
         let row = q.keys.iter().find(|r| r.key == "module.version-pin");
         assert!(
