@@ -334,6 +334,9 @@ fn tracked_state_files(root: &Path) -> Option<BTreeSet<String>> {
     let out = std::process::Command::new("git")
         .arg("-C")
         .arg(root)
+        // The scanned repository's own config must not choose a program
+        // for git to run while it reads the index.
+        .args(["-c", "core.fsmonitor=false"])
         .args(["ls-files", "-z", "--", "*.tfstate", "*.tfstate.backup"])
         .output()
         .ok()?;
@@ -798,6 +801,38 @@ mod tests {
             assert_flagged(&f);
             assert_eq!(f.evidence, [file], "{f:?}");
         }
+    }
+
+    /// Reading the tracked files runs no program the scanned repository
+    /// configures.
+    #[cfg(unix)]
+    #[test]
+    fn tracked_state_is_read_without_running_a_configured_program() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let outside = tempfile::tempdir().unwrap();
+        let marker = outside.path().join("ran");
+        let script = outside.path().join("monitor.sh");
+        std::fs::write(
+            &script,
+            format!("#!/bin/sh\ntouch '{}'\n", marker.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let main = stack("aws", S3);
+        let files = [("main.tf", main.as_str()), ("terraform.tfstate", STATE)];
+        let f = evaluate(&facts_with("infra", &files, |root| {
+            git(root, &["init", "-q"]);
+            git(root, &["add", "-A"]);
+            let config = root.join(".git/config");
+            let mut text = std::fs::read_to_string(&config).unwrap();
+            text.push_str(&format!("[core]\n\tfsmonitor = {}\n", script.display()));
+            std::fs::write(&config, text).unwrap();
+        }));
+        assert_flagged(&f);
+        assert_eq!(f.evidence, ["terraform.tfstate"], "{f:?}");
+        assert!(!marker.exists(), "the configured program ran");
     }
 
     /// The twin: the same file, ignored and untracked, beside a remote
