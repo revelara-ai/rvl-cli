@@ -258,6 +258,115 @@ pub const VENDORED_TOKENS: &[&str] = &[
     "thirdparty",
 ];
 
+/// Path, object-name and namespace tokens that mark a workload's release
+/// facts (the tag its image rides, the revision history it keeps) as not
+/// deployed to production, on top of [`NON_PRODUCTION_TOKENS`]. Read only
+/// through [`release_token`], by the Kubernetes retriever's release facts.
+pub const RELEASE_NON_PRODUCTION_TOKENS: &[&str] = &["stg", "template", "templates", "k3d"];
+
+/// Repository-name tokens that mark a repository as teaching material for
+/// the release facts, on top of [`SAMPLE_REPOSITORY_TOKENS`]. Read only
+/// through [`release_root_token`].
+pub const RELEASE_SAMPLE_REPOSITORY_TOKENS: &[&str] = &[
+    "guide",
+    "guides",
+    "getting-started",
+    "practical",
+    "exercises",
+    "lessons",
+    "bootcamp",
+    "academy",
+    "handbook",
+    "study",
+    "talks",
+    "template",
+    "templates",
+];
+
+/// Substrings of a repository name that mark it as teaching material for
+/// the release facts even inside a longer word (`cloudworkshop`). Read only
+/// through [`release_root_token`].
+pub const RELEASE_SAMPLE_REPOSITORY_SUBSTRINGS: &[&str] = &[
+    "workshop", "tutorial", "training", "example", "sample", "demo",
+];
+
+/// Words that, followed by a number, name a directory of a numbered course
+/// (`day-2/`, `lesson03/`). Read only through [`lesson_dir`].
+pub const LESSON_DIR_WORDS: &[&str] = &[
+    "day", "week", "lesson", "chapter", "module", "lab", "part", "step", "section", "exercise",
+];
+
+/// Image-name prefixes that point at no registry a cluster pulls from: a
+/// documentation domain, the local host, a name to fill in. Read only
+/// through [`placeholder_image`].
+pub const PLACEHOLDER_REGISTRY_PREFIXES: &[&str] = &[
+    "example.org",
+    "example.com",
+    "example.io",
+    "localhost",
+    "my-registry",
+    "your-registry",
+];
+
+/// Text an image name holds when it is a slot to fill in, not a reference.
+/// Matched as written. Read only through [`placeholder_image`].
+pub const PLACEHOLDER_IMAGE_MARKERS: &[&str] =
+    &["placeholder", "<", "REPLACE", "CHANGEME", "YOUR_"];
+
+/// Image tags that name a moving line of builds rather than one build:
+/// the image a node pulls under them changes without the manifest
+/// changing. Read only through [`mutable_image_tag`].
+pub const MUTABLE_IMAGE_TAGS: &[&str] = &[
+    "latest", "main", "master", "edge", "nightly", "stable", "dev", "develop", "head", "trunk",
+    "canary", "snapshot",
+];
+
+/// Text in a CI file, Makefile or script that sets a workload's image at
+/// deploy time, so the tag committed in the manifest is not the one that
+/// runs. Matched as written. Read only through [`image_rewrite`].
+pub const IMAGE_REWRITE_MARKERS: &[&str] = &[
+    "kubectl set image",
+    "kustomize edit set image",
+    "envsubst",
+    "--set image.tag",
+    "--set-string image.tag",
+    "skaffold",
+    "ko apply",
+    "ko resolve",
+    "ko://",
+    "tilt up",
+    "IMAGE_TAG",
+    "IMG=",
+    "newTag",
+    "image-updater",
+    "ImagePolicy",
+];
+
+/// File names whose text says how a repository builds and deploys: CI
+/// definitions and Makefiles, read for [`image_rewrite`] through
+/// [`deploy_script`].
+pub const DEPLOY_SCRIPT_NAMES: &[&str] = &[
+    ".gitlab-ci.yml",
+    "Jenkinsfile",
+    "azure-pipelines.yml",
+    "bitbucket-pipelines.yml",
+    ".drone.yml",
+    "cloudbuild.yaml",
+    "Makefile",
+    "makefile",
+    "GNUmakefile",
+];
+
+/// File extensions of the scripts [`deploy_script`] reads.
+pub const DEPLOY_SCRIPT_EXTENSIONS: &[&str] = &["sh", "mk"];
+
+/// Directories every file of which [`deploy_script`] reads.
+pub const DEPLOY_SCRIPT_DIRS: &[&str] = &[".github/workflows", ".circleci"];
+
+/// Files of a development-loop tool that builds the images and sets them on
+/// the manifests it applies. Read only through [`image_build_tool`].
+pub const IMAGE_BUILD_TOOL_FILES: &[&str] = &["skaffold.yaml", "skaffold.yml", "Tiltfile"];
+
 /// Directories whose documents are kustomize fragments: patches, and the
 /// components an overlay mixes in.
 const FRAGMENT_DIRS: &[&str] = &["patches", "components"];
@@ -271,11 +380,21 @@ pub const FRAGMENT_REASON: &str = "patch fragment: the base carries this key";
 /// The first token of `s` that `list` holds: a token, or two adjacent
 /// tokens of one `/`-segment joined by `-` (`single_node` is `single-node`).
 fn listed(s: &str, list: &[&'static str]) -> Option<&'static str> {
+    listed_tokens(s, list, false)
+}
+
+/// [`listed`], with `strip_digits` reading each token without its trailing
+/// digits as well (`dev2` is `dev`).
+fn listed_tokens(s: &str, list: &[&'static str], strip_digits: bool) -> Option<&'static str> {
     s.split('/').find_map(|segment| {
         let tokens: Vec<String> = segment
             .split(|c: char| !c.is_alphanumeric())
             .filter(|t| !t.is_empty())
             .map(str::to_lowercase)
+            .map(|t| match t.trim_end_matches(|c: char| c.is_ascii_digit()) {
+                stripped if strip_digits && !stripped.is_empty() => stripped.to_string(),
+                _ => t,
+            })
             .collect();
         tokens.iter().enumerate().find_map(|(i, t)| {
             let pair = tokens.get(i + 1).map(|next| format!("{t}-{next}"));
@@ -346,6 +465,130 @@ pub fn gitops_path_token(rel_path: &str) -> Option<&'static str> {
 /// deploys (its name and namespace, a destination, a source path).
 pub fn gitops_value_token(value: &str) -> Option<&'static str> {
     listed(value, NON_PRODUCTION_TOKENS).or_else(|| listed(value, GITOPS_NON_PRODUCTION_TOKENS))
+}
+
+/// The token that marks a workload's release facts non-production: a
+/// [`NON_PRODUCTION_TOKENS`] or [`RELEASE_NON_PRODUCTION_TOKENS`] token of
+/// `value` (a path's directory or stem, an object name, a namespace), each
+/// token read without its trailing digits too, so a numbered environment
+/// (`dev2/`, `stg1`) is the environment.
+pub fn release_token(value: &str) -> Option<&'static str> {
+    listed_tokens(value, NON_PRODUCTION_TOKENS, true)
+        .or_else(|| listed_tokens(value, RELEASE_NON_PRODUCTION_TOKENS, true))
+}
+
+/// [`release_token`] of the directory, then the stem, of `rel_path`.
+pub fn release_path_token(rel_path: &str) -> Option<&'static str> {
+    let (dir, stem) = dir_and_stem(rel_path);
+    release_token(dir).or_else(|| release_token(stem))
+}
+
+/// The token of the scanned root's name that marks the repository as
+/// sample or teaching material for the release facts: [`root_token`], then
+/// [`RELEASE_SAMPLE_REPOSITORY_TOKENS`], then a
+/// [`RELEASE_SAMPLE_REPOSITORY_SUBSTRINGS`] entry anywhere in the name.
+pub fn release_root_token(root: &Path) -> Option<&'static str> {
+    let name = root_name(root)?;
+    let lower = name.to_lowercase();
+    root_token(root)
+        .or_else(|| listed(&name, RELEASE_SAMPLE_REPOSITORY_TOKENS))
+        .or_else(|| {
+            RELEASE_SAMPLE_REPOSITORY_SUBSTRINGS
+                .iter()
+                .copied()
+                .find(|s| lower.contains(s))
+        })
+}
+
+/// The directory segment of `rel_path` that numbers a lesson of a course:
+/// a [`LESSON_DIR_WORDS`] word followed by a number (`day2`, `lesson-03`,
+/// `step_1-deploy`), or a segment that starts with a number and a
+/// separator (`01-basics`). The file name is not read: numbered manifests
+/// (`01-namespace.yaml`) are an apply order, not a lesson.
+pub fn lesson_dir(rel_path: &str) -> Option<&str> {
+    let (dir, _) = dir_and_stem(rel_path);
+    dir.split('/').find(|seg| {
+        let lower = seg.to_ascii_lowercase();
+        let numbered = |rest: &str| {
+            rest.trim_start_matches(['-', '_'])
+                .starts_with(|c: char| c.is_ascii_digit())
+        };
+        let digits = lower.trim_start_matches(|c: char| c.is_ascii_digit());
+        (digits.len() < lower.len() && digits.starts_with(['-', '_']))
+            || LESSON_DIR_WORDS
+                .iter()
+                .any(|w| lower.strip_prefix(w).is_some_and(numbered))
+    })
+}
+
+/// The [`PLACEHOLDER_REGISTRY_PREFIXES`] or [`PLACEHOLDER_IMAGE_MARKERS`]
+/// entry of an image name, if any: an image no cluster can pull as written.
+pub fn placeholder_image(name: &str) -> Option<&'static str> {
+    let lower = name.to_ascii_lowercase();
+    PLACEHOLDER_REGISTRY_PREFIXES
+        .iter()
+        .copied()
+        .find(|p| lower.starts_with(p))
+        .or_else(|| {
+            PLACEHOLDER_IMAGE_MARKERS
+                .iter()
+                .copied()
+                .find(|m| name.contains(m))
+        })
+}
+
+/// Whether an image tag is one of [`MUTABLE_IMAGE_TAGS`].
+pub fn mutable_image_tag(tag: &str) -> bool {
+    MUTABLE_IMAGE_TAGS
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case(tag))
+}
+
+/// What in the text of a CI file, Makefile or script sets an image at
+/// deploy time, if anything: an [`IMAGE_REWRITE_MARKERS`] entry, or a line
+/// that runs `sed` on an image or a tag, or `yq` on an image.
+pub fn image_rewrite(text: &str) -> Option<&'static str> {
+    if let Some(m) = IMAGE_REWRITE_MARKERS
+        .iter()
+        .copied()
+        .find(|m| text.contains(m))
+    {
+        return Some(m);
+    }
+    text.lines().find_map(|line| {
+        let runs = |tool: &str| {
+            line.split(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                .any(|word| word == tool)
+        };
+        let lower = line.to_ascii_lowercase();
+        if runs("sed") && (lower.contains("image") || lower.contains("tag")) {
+            Some("sed")
+        } else if runs("yq") && lower.contains("image") {
+            Some("yq")
+        } else {
+            None
+        }
+    })
+}
+
+/// Whether the file at `rel_path` is a CI definition, a Makefile or a
+/// script ([`DEPLOY_SCRIPT_NAMES`], [`DEPLOY_SCRIPT_EXTENSIONS`],
+/// [`DEPLOY_SCRIPT_DIRS`]).
+pub fn deploy_script(rel_path: &str) -> bool {
+    let (dir, name) = rel_path.rsplit_once('/').unwrap_or(("", rel_path));
+    DEPLOY_SCRIPT_NAMES.contains(&name)
+        || name
+            .rsplit_once('.')
+            .is_some_and(|(_, ext)| DEPLOY_SCRIPT_EXTENSIONS.contains(&ext))
+        || DEPLOY_SCRIPT_DIRS
+            .iter()
+            .any(|d| dir == *d || dir.ends_with(&format!("/{d}")))
+}
+
+/// The [`IMAGE_BUILD_TOOL_FILES`] name of the file at `rel_path`, if any.
+pub fn image_build_tool(rel_path: &str) -> Option<&'static str> {
+    let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
+    IMAGE_BUILD_TOOL_FILES.iter().copied().find(|f| *f == name)
 }
 
 /// Whether a resource name is a template awaiting substitution rather than
@@ -738,6 +981,114 @@ mod tests {
             );
         }
         assert_eq!(vendored_token(None, "rules/alerts.yaml"), None);
+    }
+
+    #[test]
+    fn release_tokens_read_a_numbered_environment_as_the_environment() {
+        for (value, token) in [
+            ("envs_dev2/api", Some("dev")),
+            ("clusters/stg1", Some("stg")),
+            ("api-test3", Some("test")),
+            ("k3d", Some("k3d")),
+            ("templates", Some("templates")),
+            ("envs_prd/api", None),
+            ("v2/api", None),
+            ("payments", None),
+        ] {
+            assert_eq!(release_token(value), token, "{value}");
+        }
+        assert_eq!(release_path_token("envs/dev2/deployment.yaml"), Some("dev"));
+        assert_eq!(release_path_token("k8s/api-stg.yaml"), Some("stg"));
+        // The shared lists do not change: a numbered environment is the
+        // release facts' reading only.
+        assert_eq!(path_token("envs/dev2/deployment.yaml"), None);
+        assert_eq!(path_token("clusters/stg/apps.yaml"), None);
+    }
+
+    #[test]
+    fn a_teaching_repository_is_named_by_token_or_by_substring() {
+        for (root, token) in [
+            ("/scans/cloudworkshop", Some("workshop")),
+            ("/scans/kubernetes-handbook", Some("handbook")),
+            ("/scans/k8s-getting-started", Some("getting-started")),
+            ("/scans/cloud-native-bootcamp", Some("bootcamp")),
+            ("/scans/kubernetes-training", Some("training")),
+            ("/scans/payments", None),
+            ("/scans/platform", None),
+        ] {
+            assert_eq!(release_root_token(Path::new(root)), token, "{root}");
+        }
+        assert_eq!(root_token(Path::new("/scans/cloudworkshop")), None);
+    }
+
+    #[test]
+    fn a_numbered_lesson_directory_is_named_and_an_apply_order_is_not() {
+        for (path, segment) in [
+            ("day-2/deploy.yaml", Some("day-2")),
+            ("course/Lesson03/deploy.yaml", Some("Lesson03")),
+            ("k8s/step_1-deploy/app.yaml", Some("step_1-deploy")),
+            ("01-basics/app.yaml", Some("01-basics")),
+            ("k8s/01-namespace.yaml", None),
+            ("deploy/1.2/app.yaml", None),
+            ("k8s/daemonsets/app.yaml", None),
+            ("k8s/modules/app.yaml", None),
+            ("k8s/labels/app.yaml", None),
+        ] {
+            assert_eq!(lesson_dir(path), segment, "{path}");
+        }
+    }
+
+    #[test]
+    fn placeholder_images_and_moving_tags_are_named() {
+        for (name, marker) in [
+            ("example.com/team/api", Some("example.com")),
+            ("localhost:5000/api", Some("localhost")),
+            ("your-registry/api", Some("your-registry")),
+            ("<registry>/api", Some("<")),
+            ("ghcr.io/REPLACE_ME/api", Some("REPLACE")),
+            ("ghcr.io/acme/api", None),
+        ] {
+            assert_eq!(placeholder_image(name), marker, "{name}");
+        }
+        for tag in ["latest", "main", "Nightly", "snapshot"] {
+            assert!(mutable_image_tag(tag), "{tag}");
+        }
+        for tag in ["v1.2.3", "latest-1", "2024.10.01", "sha-1a2b3c"] {
+            assert!(!mutable_image_tag(tag), "{tag}");
+        }
+    }
+
+    #[test]
+    fn deploy_scripts_that_set_an_image_are_named() {
+        for (text, marker) in [
+            (
+                "kubectl set image deployment/api app=$REF",
+                Some("kubectl set image"),
+            ),
+            (
+                "helm upgrade api ./chart --set image.tag=$SHA",
+                Some("--set image.tag"),
+            ),
+            ("sed -i \"s/TAG/$SHA/\" k8s/api.yaml", Some("sed")),
+            ("yq -i '.image = env(REF)' values.yaml", Some("yq")),
+            ("docker build -t api .\ndocker push api", None),
+            ("used to tag releases", None),
+        ] {
+            assert_eq!(image_rewrite(text), marker, "{text}");
+        }
+        for path in [
+            ".github/workflows/deploy.yml",
+            "Makefile",
+            "scripts/deploy.sh",
+            "build/images.mk",
+            ".gitlab-ci.yml",
+        ] {
+            assert!(deploy_script(path), "{path}");
+        }
+        assert!(!deploy_script("k8s/api.yaml"));
+        assert_eq!(image_build_tool("dev/skaffold.yaml"), Some("skaffold.yaml"));
+        assert_eq!(image_build_tool("Tiltfile"), Some("Tiltfile"));
+        assert_eq!(image_build_tool("k8s/api.yaml"), None);
     }
 
     #[test]

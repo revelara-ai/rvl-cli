@@ -72,6 +72,7 @@
 //! they do not demote these defaults to `unresolvable` (contrast the
 //! GITHUB_TOKEN default, which always exists org-side).
 
+use super::release::{self, RepoFacts};
 use crate::{render_value, ConfigPacket, FormatSighting, ProvenanceStep, Resolution, Retrieved};
 use serde::Deserialize;
 use serde_yaml::{Mapping, Value};
@@ -156,6 +157,8 @@ pub(super) struct Emitter<'a> {
     pub file_anchor: &'a str,
     pub snapshot_id: &'a str,
     pub oracle: &'a dyn ProvenanceOracle,
+    /// What the release facts read beyond the document.
+    pub repo: &'a RepoFacts<'a>,
     pub out: Vec<ConfigPacket>,
 }
 
@@ -1091,6 +1094,38 @@ fn emit_doc(doc: &Value, set: &RenderedSet, em: &mut Emitter) {
     }
 
     let containers = lookup(doc, &format!("{prefix}.containers")).and_then(Value::as_sequence);
+
+    // The old ReplicaSets a rollback returns to (see [`release`]).
+    let apps_group = dig(doc, &["apiVersion"])
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.starts_with("apps/"));
+    if kind == "Deployment" && apps_group {
+        let why = release::object_abstain(doc).or_else(|| {
+            containers
+                .is_none_or(|c| c.is_empty())
+                .then(|| "no containers: a fragment another file completes".to_string())
+        });
+        let path = "spec.revisionHistoryLimit";
+        match why {
+            Some(why) => em.undecided(
+                &unit,
+                release::REVISION_HISTORY_KEY,
+                doc,
+                path,
+                "revisionHistoryLimit",
+                &why,
+            ),
+            None => em.setting(
+                &unit,
+                release::REVISION_HISTORY_KEY,
+                doc,
+                path,
+                "revisionHistoryLimit",
+                release::REVISION_HISTORY_DEFAULT,
+            ),
+        }
+    }
+
     for c in containers.into_iter().flatten() {
         let Some(cm) = c.as_mapping() else { continue };
         let Some(cname) = get(cm, "name").and_then(Value::as_str) else {
@@ -1200,6 +1235,23 @@ fn emit_doc(doc: &Value, set: &RenderedSet, em: &mut Emitter) {
                 &format!("{cpath}.image (pin shape)"),
                 pin,
             );
+            // Whether the tag moves, judged of the long-running workloads a
+            // rollout replaces (see [`release`]). Like the pin, the fact is
+            // the class, never the reference.
+            if replicated(kind) {
+                let value =
+                    match release::object_abstain(doc).or_else(|| em.repo.image_abstain(image)) {
+                        Some(why) => format!("{}{why}", crate::UNDECIDED_PREFIX),
+                        None => release::tag_mutable(image).to_string(),
+                    };
+                em.derived(
+                    &cunit,
+                    release::TAG_MUTABLE_KEY,
+                    &format!("{cpath}.image"),
+                    &format!("{cpath}.image (tag class)"),
+                    &value,
+                );
+            }
             match get(cm, "imagePullPolicy") {
                 Some(v) => em.present(
                     &cunit,
@@ -1251,6 +1303,7 @@ pub(super) fn parse_docs(contents: &str) -> (Vec<Value>, bool) {
 /// platform default. `root` lets PDB coverage see the file's directory.
 pub(super) fn retrieve_plain(
     root: Option<&Path>,
+    repo: &RepoFacts,
     rel_path: &str,
     contents: &str,
     snapshot_id: &str,
@@ -1280,6 +1333,7 @@ pub(super) fn retrieve_plain(
         file_anchor: rel_path,
         snapshot_id,
         oracle: &oracle,
+        repo,
         out: Vec::new(),
     };
     for doc in &docs {
@@ -1298,7 +1352,7 @@ mod tests {
     use crate::{ConfigPacket, Resolution};
 
     fn packets(yaml: &str) -> Retrieved {
-        retrieve_plain(None, "k8s/deploy.yaml", yaml, "snap")
+        retrieve_plain(None, &RepoFacts::new(None), "k8s/deploy.yaml", yaml, "snap")
     }
 
     fn find<'a>(got: &'a Retrieved, unit: &str, key: &str) -> &'a ConfigPacket {
@@ -1397,7 +1451,13 @@ spec:
     fn a_bare_deployment_still_carries_replicas_and_probes() {
         // The gates below leave the deployed, long-running case alone: one
         // replica and no probes still reach the specs that flag them.
-        let got = retrieve_plain(None, "deploy/k8s/web.yaml", BARE_DEPLOY, "snap");
+        let got = retrieve_plain(
+            None,
+            &RepoFacts::new(None),
+            "deploy/k8s/web.yaml",
+            BARE_DEPLOY,
+            "snap",
+        );
         let replicas = find(&got, "deployment:web", "workload.replicas");
         assert_eq!(replicas.resolved_value.as_deref(), Some("1"));
         for key in ["container.liveness-probe", "container.readiness-probe"] {
@@ -1473,7 +1533,7 @@ spec:
             "kubernetes/apps/web/patches/web.yaml",
             "components/web/base/deploy.yaml",
         ] {
-            let got = retrieve_plain(None, path, &patch, "snap");
+            let got = retrieve_plain(None, &RepoFacts::new(None), path, &patch, "snap");
             assert_eq!(
                 value_of(&got, "deployment:web", "workload.replicas"),
                 FRAGMENT
@@ -1493,7 +1553,13 @@ spec:
         }
         // A patch that sets replicas authors that key.
         let scaled = BARE_DEPLOY.replace("spec:\n  template:", "spec:\n  replicas: 1\n  template:");
-        let got = retrieve_plain(None, "config/default/replicas_patch.yaml", &scaled, "snap");
+        let got = retrieve_plain(
+            None,
+            &RepoFacts::new(None),
+            "config/default/replicas_patch.yaml",
+            &scaled,
+            "snap",
+        );
         assert_eq!(value_of(&got, "deployment:web", "workload.replicas"), "1");
 
         // A kustomization in the same directory lists the patch by path.
@@ -1505,14 +1571,26 @@ spec:
             "resources: [../base]\npatchesJson6902:\n- path: ./web.yaml\n  target: {kind: Deployment, name: web}\n",
         )
         .unwrap();
-        let got = retrieve_plain(Some(dir.path()), "overlay/web.yaml", &patch, "snap");
+        let got = retrieve_plain(
+            Some(dir.path()),
+            &RepoFacts::new(Some(dir.path())),
+            "overlay/web.yaml",
+            &patch,
+            "snap",
+        );
         assert_eq!(
             value_of(&got, "deployment:web", "workload.replicas"),
             FRAGMENT
         );
 
         // The base, a whole workload, still carries the default the specs flag.
-        let got = retrieve_plain(Some(dir.path()), "base/web.yaml", BARE_DEPLOY, "snap");
+        let got = retrieve_plain(
+            Some(dir.path()),
+            &RepoFacts::new(Some(dir.path())),
+            "base/web.yaml",
+            BARE_DEPLOY,
+            "snap",
+        );
         assert_eq!(value_of(&got, "deployment:web", "workload.replicas"), "1");
         assert_eq!(
             value_of(
@@ -1529,7 +1607,13 @@ spec:
             "          image: web:v1\n",
             &format!("          image: web:v1\n{probes}"),
         );
-        retrieve_plain(None, "deploy/web.yaml", &yaml, "snap")
+        retrieve_plain(
+            None,
+            &RepoFacts::new(None),
+            "deploy/web.yaml",
+            &yaml,
+            "snap",
+        )
     }
 
     const LIVENESS: &str =
@@ -1591,7 +1675,13 @@ spec:
                 "          image: web:v1\n",
                 &format!("          image: web:v1\n{args}"),
             );
-        retrieve_plain(None, "config/manager/manager.yaml", &yaml, "snap")
+        retrieve_plain(
+            None,
+            &RepoFacts::new(None),
+            "config/manager/manager.yaml",
+            &yaml,
+            "snap",
+        )
     }
 
     #[test]
@@ -2135,7 +2225,13 @@ spec:
             .find(|(name, _)| *name == "deploy.yaml")
             .expect("the fixture names deploy.yaml")
             .1;
-        retrieve_plain(Some(dir.path()), "k8s/deploy.yaml", own, "snap")
+        retrieve_plain(
+            Some(dir.path()),
+            &RepoFacts::new(Some(dir.path())),
+            "k8s/deploy.yaml",
+            own,
+            "snap",
+        )
     }
 
     fn coverage(got: &Retrieved) -> Option<&ConfigPacket> {
@@ -2580,7 +2676,13 @@ spec:
             ("deploy/datastore/db/template.yaml", "db-$NAME"),
             ("k8s/api.yaml", "api-${SUFFIX}"),
         ] {
-            let got = retrieve_plain(None, path, &workload(name, "1"), "snap");
+            let got = retrieve_plain(
+                None,
+                &RepoFacts::new(None),
+                path,
+                &workload(name, "1"),
+                "snap",
+            );
             let rows = judged_rows(&got, name);
             assert_eq!(rows.len(), 5, "{name}: {:?}", got.packets);
             for p in rows {
@@ -2595,6 +2697,7 @@ spec:
         // The same file with a name the API accepts is judged.
         let got = retrieve_plain(
             None,
+            &RepoFacts::new(None),
             "k8s/deployment.yaml",
             &workload("board-deployment", "1"),
             "snap",
@@ -2616,7 +2719,13 @@ spec:
     #[test]
     fn a_workload_scaled_to_zero_abstains() {
         let path = "infra/k8s/db/deployment.yaml";
-        let got = retrieve_plain(None, path, &workload("db", "0"), "snap");
+        let got = retrieve_plain(
+            None,
+            &RepoFacts::new(None),
+            path,
+            &workload("db", "0"),
+            "snap",
+        );
         let rows = judged_rows(&got, "db");
         assert_eq!(rows.len(), 5, "{:?}", got.packets);
         for p in rows {
@@ -2627,7 +2736,13 @@ spec:
                 p.key
             );
         }
-        let got = retrieve_plain(None, path, &workload("db", "1"), "snap");
+        let got = retrieve_plain(
+            None,
+            &RepoFacts::new(None),
+            path,
+            &workload("db", "1"),
+            "snap",
+        );
         assert_eq!(value_of(&got, "deployment:db", "workload.replicas"), "1");
         assert_eq!(
             value_of(

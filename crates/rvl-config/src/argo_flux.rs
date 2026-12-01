@@ -33,7 +33,9 @@
 //!     is the risk a spec judges), `application.targetRevision.shape`
 //!     (`pinned` | `floating`; HEAD/branch float, tag/SHA pin — the value is
 //!     the SHAPE, never the ref itself), `application.project`,
-//!     `application.ignoreDifferences`. An ApplicationSet's
+//!     `application.ignoreDifferences`, `application.revisionHistoryLimit`
+//!     (documented `10`: the synced revisions kept to roll back to). An
+//!     ApplicationSet's
 //!     `spec.template.spec` IS an Application spec: it emits the same
 //!     `application.*` keys under an `applicationset:` unit, so one spec
 //!     identity judges both.
@@ -48,7 +50,8 @@
 //!     `helmrelease.install.remediation.retries` /
 //!     `helmrelease.upgrade.remediation.retries` (documented `0`: a failed
 //!     install/upgrade is NOT remediated unless asked — the rollback
-//!     control's evidence).
+//!     control's evidence), `helmrelease.maxHistory` (documented `5`; `0`
+//!     keeps every revision, `1` none to roll back to).
 //!   * GitRepository / HelmRepository (`source.toolkit.fluxcd.io`) —
 //!     `.interval`, and `gitrepository.ref.shape` (`commit` | `semver` |
 //!     `tag` | `branch` | `other`; an absent ref is the documented
@@ -601,6 +604,21 @@ fn emit_application(e: &mut Emitter, spec: Option<&serde_yaml::Mapping>, base: &
         Some(v) => e.authored("application.ignoreDifferences", &jp("ignoreDifferences"), v),
         None => e.absent("application.ignoreDifferences", &jp("ignoreDifferences")),
     }
+
+    // The synced revisions Argo CD keeps for a rollback; `0` keeps none.
+    match sget("revisionHistoryLimit") {
+        Some(v) => e.authored(
+            "application.revisionHistoryLimit",
+            &jp("revisionHistoryLimit"),
+            v,
+        ),
+        None => e.platform_default(
+            "application.revisionHistoryLimit",
+            &jp("revisionHistoryLimit"),
+            "revisionHistoryLimit",
+            "10",
+        ),
+    }
 }
 
 fn emit_kustomization(e: &mut Emitter, spec: Option<&serde_yaml::Mapping>) {
@@ -667,6 +685,18 @@ fn emit_helmrelease(e: &mut Emitter, spec: Option<&serde_yaml::Mapping>) {
                 "disabled",
             ),
         },
+    }
+    // The Helm release revisions kept for a rollback: `1` keeps only the
+    // one deployed, so there is no earlier revision to roll back to, and
+    // `0` keeps every revision.
+    match sget("maxHistory") {
+        Some(v) => e.authored("helmrelease.maxHistory", "spec.maxHistory", v),
+        None => e.platform_default(
+            "helmrelease.maxHistory",
+            "spec.maxHistory",
+            "maxHistory",
+            "5",
+        ),
     }
     // Remediation retries: documented default 0 — a failed install/upgrade
     // is NOT remediated unless asked. This is the rollback control's fact.
@@ -1485,6 +1515,92 @@ mod tests {
                 .as_deref(),
             Some("true")
         );
+    }
+
+    /// The verdict of `key` on the one object of `yaml`, judged by `expect`.
+    fn verdict_of(yaml: &str, key: &str, expect: rvl_spec::ConfigExpect) -> rvl_core::Verdict {
+        let format = key
+            .split('.')
+            .next()
+            .map_or(FORMAT_FLUX, |kind| match kind {
+                "application" => FORMAT_ARGO,
+                _ => FORMAT_FLUX,
+            });
+        let specs = rvl_spec::SpecCache::from_file(rvl_spec::SpecFile {
+            config_keys: vec![rvl_spec::ConfigKeySpec {
+                format: format.into(),
+                key: key.into(),
+                expect,
+                confidence: 0.9,
+                rationale: String::new(),
+                control: "RC-014".into(),
+                severity: "medium".into(),
+                fix: String::new(),
+                gate: String::new(),
+            }],
+            ..Default::default()
+        });
+        let got = packets(yaml);
+        let p = got
+            .packets
+            .iter()
+            .find(|p| p.key == key)
+            .unwrap_or_else(|| panic!("no {key} in {:?}", got.packets));
+        crate::eval::evaluate(p, &got.predicates, &specs).verdict
+    }
+
+    #[test]
+    fn an_application_keeping_no_revisions_violates_and_the_default_satisfies() {
+        let app = |extra: &str| {
+            format!("{APP_HEAD}metadata:\n  name: api\nspec:\n  destination:\n    server: https://kubernetes.default.svc\n  source:\n    repoURL: https://example.com/deploy.git\n    targetRevision: v1.0.0\n{extra}")
+        };
+        let at_least_one = || rvl_spec::ConfigExpect::AtLeast { value: 1.0 };
+        let key = "application.revisionHistoryLimit";
+        assert_eq!(
+            verdict_of(&app("  revisionHistoryLimit: 0\n"), key, at_least_one()),
+            rvl_core::Verdict::Violates
+        );
+        assert_eq!(
+            verdict_of(&app(""), key, at_least_one()),
+            rvl_core::Verdict::Satisfies
+        );
+        let got = packets(&app(""));
+        let p = find(&got, "application:api", key);
+        assert_eq!(p.resolved_value.as_deref(), Some("10"));
+        assert_eq!(p.resolution, Resolution::PlatformDefault);
+        // With no destination the Application is a fragment.
+        let fragment = app("  revisionHistoryLimit: 0\n").replace(
+            "  destination:\n    server: https://kubernetes.default.svc\n",
+            "",
+        );
+        assert_eq!(
+            verdict_of(&fragment, key, at_least_one()),
+            rvl_core::Verdict::Abstain
+        );
+    }
+
+    #[test]
+    fn a_helmrelease_keeping_one_revision_violates_and_the_default_satisfies() {
+        let release = |extra: &str| {
+            format!("apiVersion: helm.toolkit.fluxcd.io/v2\nkind: HelmRelease\nmetadata:\n  name: podinfo\nspec:\n  chart:\n    spec:\n      chart: podinfo\n  interval: 5m\n{extra}")
+        };
+        let not_one = || rvl_spec::ConfigExpect::NotEquals { value: "1".into() };
+        let key = "helmrelease.maxHistory";
+        for (extra, verdict) in [
+            ("  maxHistory: 1\n", rvl_core::Verdict::Violates),
+            ("  maxHistory: 0\n", rvl_core::Verdict::Satisfies),
+            ("", rvl_core::Verdict::Satisfies),
+        ] {
+            assert_eq!(
+                verdict_of(&release(extra), key, not_one()),
+                verdict,
+                "{extra:?}"
+            );
+        }
+        let got = packets(&release(""));
+        let p = find(&got, "helmrelease:podinfo", key);
+        assert_eq!(p.resolved_value.as_deref(), Some("5"));
+        assert_eq!(p.resolution, Resolution::PlatformDefault);
     }
 
     #[test]
