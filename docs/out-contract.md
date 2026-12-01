@@ -367,22 +367,18 @@ The orchestrator uses it to:
   file of the repository holds both `driftDetection` and `patch`.
   The release rows say whether a rollout can be repeated and undone:
   - `kubernetes` `container.image.tag-mutable` (a Deployment or StatefulSet
-    container): `true` when the image has no digest and its tag is a
-    moving one, such as `latest` or a branch name, or is missing; else
-    `false`.
+    container): whether the container's image is on a tag that can move,
+    `true` or `false`.
   - `kubernetes` `workload.revision-history-limit` (an `apps/*`
-    Deployment): `spec.revisionHistoryLimit` as written, else the default
-    `10`.
+    Deployment): how many old revisions it keeps to roll back to, a
+    number, else the default `10`.
   - `argo-cd` `application.revisionHistoryLimit` (an Application or an
-    ApplicationSet template): as written, else the default `10`.
-  - `flux` `helmrelease.maxHistory`: as written, else the default `5`
-    (`0` keeps every revision).
-  The two `kubernetes` rows abstain, `undecided: ` and the reason, for a
-  workload that is not deployed as committed: a non-production path,
-  name, namespace or repository, a Helm chart file, a patch fragment or a
-  file that does not parse. The image row also abstains when the image is
-  a library or placeholder image, a kustomization sets its tag, or the
-  repository sets images at deploy time.
+    ApplicationSet template): how many old revisions it keeps, a number,
+    else the default `10`.
+  - `flux` `helmrelease.maxHistory`: how many old releases it keeps, a
+    number, else the default `5`.
+  A release row that could not be decided has a value that starts with
+  `undecided: ` and gives the reason.
   The rows are ordered by format, file, line, resource, then key. A scan
   lists at most 5000 of them; `config_sites_overflow` counts the settings
   past that cap, so `config_sites` plus `config_sites_overflow` equals
