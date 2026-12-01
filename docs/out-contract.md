@@ -365,6 +365,20 @@ The orchestrator uses it to:
   templated value, or an interval that is not a Go duration. The
   `helmrelease.driftDetection.mode` row alone also abstains when a YAML
   file of the repository holds both `driftDetection` and `patch`.
+  The release rows say whether a rollout can be repeated and undone:
+  - `kubernetes` `container.image.tag-mutable` (a Deployment or StatefulSet
+    container): whether the container's image is on a tag that can move,
+    `true` or `false`.
+  - `kubernetes` `workload.revision-history-limit` (an `apps/*`
+    Deployment): how many old revisions it keeps to roll back to, a
+    number, else the default `10`.
+  - `argo-cd` `application.revisionHistoryLimit` (an Application or an
+    ApplicationSet template): how many old revisions it keeps, a number,
+    else the default `10`.
+  - `flux` `helmrelease.maxHistory`: how many old releases it keeps, a
+    number, else the default `5`.
+  A release row that could not be decided has a value that starts with
+  `undecided: ` and gives the reason.
   The rows are ordered by format, file, line, resource, then key. A scan
   lists at most 5000 of them; `config_sites_overflow` counts the settings
   past that cap, so `config_sites` plus `config_sites_overflow` equals

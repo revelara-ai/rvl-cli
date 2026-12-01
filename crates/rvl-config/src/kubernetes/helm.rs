@@ -22,6 +22,7 @@
 //! vendored in-tree abstains entirely with `helm-unvendored-dependencies`.
 
 use super::manifest::{self, get, Emitter, ProvenanceOracle, RenderedSet};
+use super::release::RepoFacts;
 use crate::{render_value, FormatSighting, ProvenanceStep, Resolution, Retrieved};
 use serde_yaml::Value;
 use std::path::Path;
@@ -549,6 +550,7 @@ fn template_files(root: &Path, chart_dir: &str) -> Vec<String> {
 /// Render a chart's own templates with its committed values.
 pub(crate) fn retrieve(
     root: &Path,
+    repo: &RepoFacts,
     rel_path: &str,
     contents: &str,
     snapshot_id: &str,
@@ -672,6 +674,7 @@ pub(crate) fn retrieve(
             file_anchor: template_rel,
             snapshot_id,
             oracle: &oracle,
+            repo,
             out: Vec::new(),
         };
         for doc in docs {
@@ -795,7 +798,13 @@ spec:
 
     fn run(root: &Path) -> Retrieved {
         let contents = std::fs::read_to_string(root.join("chart/Chart.yaml")).unwrap();
-        retrieve(root, "chart/Chart.yaml", &contents, "snap")
+        retrieve(
+            root,
+            &RepoFacts::new(Some(root)),
+            "chart/Chart.yaml",
+            &contents,
+            "snap",
+        )
     }
 
     fn find<'a>(got: &'a Retrieved, unit: &str, key: &str) -> &'a ConfigPacket {
@@ -968,7 +977,13 @@ spec:
             "apiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: web\nspec:\n  template:\n    spec:\n      containers:\n        - name: app\n          image: {{ include \"mychart.image\" . }}\n",
         );
         let contents = std::fs::read_to_string(dir.path().join("chart/Chart.yaml")).unwrap();
-        let got = retrieve(dir.path(), "chart/Chart.yaml", &contents, "snap");
+        let got = retrieve(
+            dir.path(),
+            &RepoFacts::new(Some(dir.path())),
+            "chart/Chart.yaml",
+            &contents,
+            "snap",
+        );
         assert!(
             got.packets.is_empty(),
             "a placeholder must never become an image fact: {:?}",
