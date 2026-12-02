@@ -49,6 +49,7 @@ pub mod non_production;
 pub mod operators;
 pub mod prometheus;
 pub mod prometheus_repo;
+mod recovery;
 pub mod terraform;
 
 /// The canonical rendering of a decidable authored ABSENCE: a key the
@@ -630,8 +631,11 @@ pub fn retrieve_repo(root: &Path, snapshot_id: &str) -> LaneRetrieval {
         );
     }
 
-    let backups = backups::retrieve(root, &out.packets, snapshot_id);
+    let databases = backups::Repo::read(root);
+    let backups = backups::retrieve(&databases, &out.packets, snapshot_id);
     absorb(&mut out, &mut sightings, &mut declined, backups);
+    let recovery = recovery::retrieve(&databases, &out.packets, snapshot_id);
+    absorb(&mut out, &mut sightings, &mut declined, recovery);
 
     // Which sighted identities have a retriever behind them (an earlier change
     // defect 2). Three sources, in decreasing order of certainty: emitted BY a
