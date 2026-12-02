@@ -376,7 +376,7 @@ fn scan_heredoc(src: &str, b: &[u8], mut i: usize) -> (usize, String) {
 // --- bounded HCL subset: grammar ---
 
 #[derive(Debug, Clone, PartialEq)]
-enum Value {
+pub(crate) enum Value {
     /// A literal scalar, canonically rendered: strings bare, bools and
     /// numbers as written.
     Lit(String),
@@ -399,7 +399,7 @@ enum Value {
 /// string or heredoc. A part that needs evaluation is [`Doc::Unknown`], so
 /// the rest of the document stays readable.
 #[derive(Debug, Clone, PartialEq)]
-enum Doc {
+pub(crate) enum Doc {
     Str(String),
     List(Vec<Doc>),
     Map(Vec<(String, Doc)>),
@@ -407,16 +407,16 @@ enum Doc {
 }
 
 #[derive(Debug, Clone)]
-enum Item {
+pub(crate) enum Item {
     Attr(String, Value),
     Block(Block),
 }
 
 #[derive(Debug, Clone)]
-struct Block {
-    kind: String,
-    labels: Vec<String>,
-    body: Vec<Item>,
+pub(crate) struct Block {
+    pub(crate) kind: String,
+    pub(crate) labels: Vec<String>,
+    pub(crate) body: Vec<Item>,
 }
 
 struct Parser {
@@ -835,7 +835,7 @@ impl Parser {
     }
 }
 
-fn parse_file(src: &str) -> Result<Vec<Item>, ()> {
+pub(crate) fn parse_file(src: &str) -> Result<Vec<Item>, ()> {
     Parser {
         toks: tokenize(src),
         i: 0,
@@ -998,14 +998,14 @@ fn pin_class(constraint: &str) -> &'static str {
     }
 }
 
-fn get_attr<'a>(body: &'a [Item], name: &str) -> Option<&'a Value> {
+pub(crate) fn get_attr<'a>(body: &'a [Item], name: &str) -> Option<&'a Value> {
     body.iter().find_map(|it| match it {
         Item::Attr(k, v) if k == name => Some(v),
         _ => None,
     })
 }
 
-fn get_blocks<'a>(body: &'a [Item], kind: &str) -> impl Iterator<Item = &'a Block> {
+pub(crate) fn get_blocks<'a>(body: &'a [Item], kind: &str) -> impl Iterator<Item = &'a Block> {
     let kind = kind.to_string();
     body.iter().filter_map(move |it| match it {
         Item::Block(b) if b.kind == kind => Some(b),
@@ -1015,7 +1015,7 @@ fn get_blocks<'a>(body: &'a [Item], kind: &str) -> impl Iterator<Item = &'a Bloc
 
 /// Whether the body sets `name` as an attribute or a block (a literal or a
 /// `dynamic` one): `restore_to_point_in_time` is a block, the rest attributes.
-fn has_attr_or_block(body: &[Item], name: &str) -> bool {
+pub(crate) fn has_attr_or_block(body: &[Item], name: &str) -> bool {
     get_attr(body, name).is_some()
         || get_blocks(body, name).next().is_some()
         || get_blocks(body, "dynamic").any(|d| d.labels.first().is_some_and(|l| l == name))

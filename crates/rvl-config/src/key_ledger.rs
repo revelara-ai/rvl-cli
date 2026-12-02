@@ -87,8 +87,10 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("argo-rollouts", "rollout.analysis"),
     judged("argo-rollouts", "rollout.canary.steps.count"),
     judged("argo-rollouts", "rollout.strategy"),
+    judged("cnpg", "cluster.backup.in-repository"),
     judged("cnpg", "cluster.backup.method"),
     judged("cnpg", "cluster.backup.retentionPolicy"),
+    judged("cnpg", "cluster.backup.schedule-active"),
     judged("cnpg", "cluster.backup.wal-archiving"),
     judged("cnpg", "scheduledbackup.schedule"),
     judged("cnpg", "scheduledbackup.suspend"),
@@ -200,6 +202,7 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
         "a guard predicate: a binding of the repository grants the role to a ServiceAccount",
     ),
     judged("kubernetes", "rbac.role.wildcard"),
+    judged("kubernetes", "workload.database.backup-tool"),
     judged("kubernetes", "workload.pdb-coverage"),
     judged("kubernetes", "workload.replicas"),
     judged("kubernetes", "workload.revision-history-limit"),
@@ -276,6 +279,7 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
         "terraform",
         "resource.aws_cloudwatch_log_group.retention_in_days",
     ),
+    judged("terraform", "resource.aws_db_instance.automated-backups"),
     judged(
         "terraform",
         "resource.aws_db_instance.backup_retention_period",
@@ -340,6 +344,10 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged(
         "terraform",
         "resource.google_service_account_key.static-credential",
+    ),
+    judged(
+        "terraform",
+        "resource.google_sql_database_instance.automated-backups",
     ),
     judged(
         "terraform",
@@ -476,6 +484,7 @@ mod tests {
         [
             ("alertmanager.rs", include_str!("alertmanager.rs")),
             ("argo_flux.rs", include_str!("argo_flux.rs")),
+            ("backups.rs", include_str!("backups.rs")),
             ("dep_manifests.rs", include_str!("dep_manifests.rs")),
             ("deploy_check.rs", include_str!("deploy_check.rs")),
             ("github_actions.rs", include_str!("github_actions.rs")),
