@@ -1034,7 +1034,7 @@ fn evaluate_emits_one_finding_per_control_every_time() {
         controls,
         vec![
             "RC-033", "RC-057", "RC-034", "RC-070", "RC-006", "RC-027", "RC-040", "RC-052",
-            "RC-016", "RC-049", "RC-045"
+            "RC-016", "RC-049", "RC-045", "RC-002"
         ],
         "abstain/satisfies outcomes are part of the record, never dropped"
     );
