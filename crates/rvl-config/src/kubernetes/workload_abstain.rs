@@ -410,6 +410,22 @@ impl<'a> Workloads<'a> {
         best(false).or_else(|| best(true))
     }
 
+    /// Why the workload of kind `kind_lower` and `name`, for a packet
+    /// anchored to `file`, is teaching, tooling or test material.
+    pub(super) fn abstains(
+        &self,
+        rel_path: &str,
+        contents: &str,
+        file: &str,
+        kind_lower: &str,
+        name: &str,
+    ) -> Option<String> {
+        self.abstain(
+            file,
+            self.workload(rel_path, contents, file, kind_lower, name),
+        )
+    }
+
     /// Why the packet at `file` whose workload is `doc` is teaching,
     /// tooling or test material, or `None` when nothing says so.
     fn abstain(&self, file: &str, doc: Option<&Doc>) -> Option<String> {
@@ -501,7 +517,7 @@ fn unit_workload(unit: &str) -> Option<(&str, &str, Option<&str>)> {
 }
 
 /// The YAML documents of a file: its text split on `---` lines.
-fn documents(text: &str) -> Vec<&str> {
+pub(super) fn documents(text: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut at = 0;
@@ -518,7 +534,7 @@ fn documents(text: &str) -> Vec<&str> {
 }
 
 /// The comment lines of a file before its first YAML line, lower-cased.
-fn head_comments(text: &str) -> Vec<String> {
+pub(super) fn head_comments(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let bare = line.trim();

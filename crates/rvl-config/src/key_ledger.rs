@@ -218,6 +218,11 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("kubernetes", "workload.pdb-coverage"),
     judged("kubernetes", "workload.replicas"),
     judged("kubernetes", "workload.revision-history-limit"),
+    vocabulary_only(
+        "kubernetes",
+        "workload.routed_or_protected",
+        "a guard predicate: whether traffic is routed to the workload or a PodDisruptionBudget selects it",
+    ),
     judged("kubernetes", "workload.strategy.max-surge"),
     judged("kubernetes", "workload.strategy.max-unavailable"),
     judged("kubernetes", "workload.strategy.type"),
@@ -528,6 +533,10 @@ mod tests {
             ("kubernetes/mod.rs", include_str!("kubernetes/mod.rs")),
             ("kubernetes/rbac.rs", include_str!("kubernetes/rbac.rs")),
             (
+                "kubernetes/redundancy.rs",
+                include_str!("kubernetes/redundancy.rs"),
+            ),
+            (
                 "kubernetes/release.rs",
                 include_str!("kubernetes/release.rs"),
             ),
@@ -721,9 +730,9 @@ mod tests {
         assert_eq!(q.emitted, EMITTED_KEYS.len());
         assert_eq!(q.keys.len(), q.emitted);
         assert_eq!(q.specced, 2);
-        // Three terraform raw-identity keys, nineteen guard predicates, and the
+        // Three terraform raw-identity keys, twenty guard predicates, and the
         // liveness probe path.
-        assert_eq!(q.vocabulary_only, 23);
+        assert_eq!(q.vocabulary_only, 24);
         assert_eq!(q.specced + q.mint_queue + q.vocabulary_only, q.emitted);
         let row = q.keys.iter().find(|r| r.key == "module.version-pin");
         assert!(

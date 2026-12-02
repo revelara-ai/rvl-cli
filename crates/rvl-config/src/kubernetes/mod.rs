@@ -44,10 +44,12 @@ pub mod helm;
 pub mod kustomize;
 pub mod manifest;
 pub mod rbac;
+pub mod redundancy;
 pub mod release;
 pub mod workload_abstain;
 
 use crate::{ConfigRetriever, Retrieved};
+use redundancy::Redundancy;
 use release::RepoFacts;
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -104,6 +106,7 @@ impl ConfigRetriever for Kubernetes {
             &BTreeSet::new(),
             &repo,
             &Workloads::new(None),
+            &Redundancy::new(None),
             rel_path,
             contents,
             snapshot_id,
@@ -125,6 +128,7 @@ impl ConfigRetriever for Kubernetes {
             &BTreeSet::new(),
             &RepoFacts::new(Some(root)),
             &Workloads::new(Some(root)),
+            &Redundancy::new(Some(root)),
             rel_path,
             contents,
             snapshot_id,
@@ -148,12 +152,14 @@ impl ConfigRetriever for Kubernetes {
         let bases = kustomize::referenced_bases(files);
         let repo = RepoFacts::new(Some(root));
         let workloads = Workloads::new(Some(root));
+        let redundancy = Redundancy::new(Some(root));
         for (rel, contents) in files {
             let got = dispatch(
                 Some(root),
                 &bases,
                 &repo,
                 &workloads,
+                &redundancy,
                 rel,
                 contents,
                 snapshot_id,
@@ -191,12 +197,15 @@ fn core_group(api_version: &str) -> bool {
 /// it, and emits nothing as it stands. The release facts carry the
 /// abstains of their own files ([`release::undecide_files`]). Teaching,
 /// tooling and test workloads, and the autoscaled request facts, are
-/// [`workload_abstain`]'s.
+/// [`workload_abstain`]'s; the replica facts' routing and single-instance
+/// abstains are [`redundancy`]'s.
+#[allow(clippy::too_many_arguments)]
 fn dispatch(
     root: Option<&Path>,
     bases: &BTreeSet<String>,
     repo: &RepoFacts,
     workloads: &Workloads,
+    redundancy: &Redundancy,
     rel_path: &str,
     contents: &str,
     snapshot_id: &str,
@@ -211,6 +220,7 @@ fn dispatch(
     got.packets
         .retain(|p| crate::non_production::path_token(&p.file_path).is_none());
     workloads.apply(rel_path, contents, &mut got);
+    redundancy.apply(workloads, rel_path, contents, &mut got);
     release::undecide_files(root, &mut got);
     got
 }
