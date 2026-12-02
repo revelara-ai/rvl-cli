@@ -69,7 +69,7 @@ pub const MAX_EVIDENCE: usize = 2;
 /// Directories whose contents do not say what the repository is: samples of
 /// what it works on, its tests, its docs. Matched on any path component,
 /// lowercased, in addition to the inventory's vendored and build directories.
-const NOT_THE_REPO: &[&str] = &[
+pub(crate) const NOT_THE_REPO: &[&str] = &[
     "test",
     "tests",
     "testdata",
@@ -179,7 +179,7 @@ const TOOL_PHRASES: &[&str] = &[
 ];
 
 /// Server entry points: a call that serves or listens, by source extension.
-const LISTENERS: &[(&[&str], &[&str])] = &[
+pub(crate) const LISTENERS: &[(&[&str], &[&str])] = &[
     (
         &["go"],
         &[
@@ -438,7 +438,7 @@ pub(crate) fn is_test_source(name: &str) -> bool {
 }
 
 /// A Dockerfile that runs a server: it exposes a port.
-fn dockerfile_serves(text: &str) -> bool {
+pub(crate) fn dockerfile_serves(text: &str) -> bool {
     text.lines()
         .any(|l| l.trim_start().to_ascii_uppercase().starts_with("EXPOSE "))
 }
