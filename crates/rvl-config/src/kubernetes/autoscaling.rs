@@ -62,6 +62,7 @@
 //! under a non-production path or in a sample repository emits nothing.
 
 use crate::non_production as np;
+use crate::terraform::{get_attr, get_blocks, parse_file, Item, Value as TfValue};
 use crate::{ConfigPacket, ProvenanceStep, Resolution, Retrieved};
 use serde_yaml::{Mapping, Value};
 use std::cell::OnceCell;
@@ -736,209 +737,33 @@ const TF_POLICIES: &[&str] = &["aws_autoscaling_policy", "aws_appautoscaling_pol
 /// balancer.
 const TF_GROUP_BALANCER_ATTRS: &[&str] = &["target_group_arns", "load_balancers"];
 
-/// A top-level item of an HCL body: an attribute and its expression text,
-/// or a block with its labels and body text.
-enum Hcl<'a> {
-    Attr(&'a str, &'a str),
-    Block(&'a str, Vec<&'a str>, &'a str),
-}
-
-/// The index just past the string opening at `i` (a `"`), interpolations
-/// and their nested strings included.
-fn string_end(b: &[u8], i: usize) -> usize {
-    let mut i = i + 1;
-    while i < b.len() {
-        match b[i] {
-            b'\\' => i += 2,
-            b'"' => return i + 1,
-            b'$' | b'%' if b.get(i + 1) == Some(&b'{') => i = group_end(b, i + 1),
-            _ => i += 1,
-        }
-    }
-    b.len()
-}
-
-/// The index just past the bracket that closes the one at `i`.
-fn group_end(b: &[u8], i: usize) -> usize {
-    let mut depth = 0usize;
-    let mut i = i;
-    while i < b.len() {
-        match b[i] {
-            b'"' => {
-                i = string_end(b, i);
-                continue;
-            }
-            b'#' => i = line_end(b, i),
-            b'/' if b.get(i + 1) == Some(&b'/') => i = line_end(b, i),
-            b'/' if b.get(i + 1) == Some(&b'*') => i = comment_end(b, i),
-            b'<' if b.get(i + 1) == Some(&b'<') => {
-                i = heredoc_end(b, i);
-                continue;
-            }
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    return i + 1;
-                }
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    b.len()
-}
-
-/// The index of the newline that ends the line at `i` (or the end).
-fn line_end(b: &[u8], i: usize) -> usize {
-    b[i..]
-        .iter()
-        .position(|c| *c == b'\n')
-        .map_or(b.len(), |p| i + p)
-}
-
-/// The index of the `/` that closes the block comment at `i`.
-fn comment_end(b: &[u8], i: usize) -> usize {
-    b[i + 2..]
-        .windows(2)
-        .position(|w| w == b"*/")
-        .map_or(b.len(), |p| i + 2 + p + 1)
-}
-
-/// The index just past the heredoc opening at `i` (`<<EOF` or `<<-EOF`),
-/// or past the `<<` when no identifier follows.
-fn heredoc_end(b: &[u8], i: usize) -> usize {
-    let mut j = i + 2;
-    if b.get(j) == Some(&b'-') {
-        j += 1;
-    }
-    let start = j;
-    while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
-        j += 1;
-    }
-    if j == start {
-        return i + 2;
-    }
-    let marker = &b[start..j];
-    let mut line = line_end(b, j);
-    while line < b.len() {
-        let next = line_end(b, line + 1);
-        if b[line + 1..next].trim_ascii() == marker {
-            return next;
-        }
-        line = next;
-    }
-    b.len()
-}
-
-/// The top-level attributes and blocks of an HCL body. Anything the
-/// reader does not recognize is skipped to the end of its line.
-fn hcl_items(src: &str) -> Vec<Hcl<'_>> {
-    let b = src.as_bytes();
-    let ident = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        match b[i] {
-            c if c.is_ascii_whitespace() => {
-                i += 1;
-                continue;
-            }
-            b'#' => {
-                i = line_end(b, i);
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'/') => {
-                i = line_end(b, i);
-                continue;
-            }
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                i = comment_end(b, i) + 1;
-                continue;
-            }
-            _ => {}
-        }
-        let start = i;
-        while i < b.len() && ident(b[i]) {
-            i += 1;
-        }
-        let name = &src[start..i];
-        if name.is_empty() {
-            i = line_end(b, i);
-            continue;
-        }
-        while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-            i += 1;
-        }
-        if b.get(i) == Some(&b'=') && b.get(i + 1) != Some(&b'=') {
-            // An expression ends at the first newline outside brackets.
-            let value_start = i + 1;
-            let mut j = value_start;
-            while j < b.len() && b[j] != b'\n' {
-                j = match b[j] {
-                    b'"' => string_end(b, j),
-                    b'{' | b'[' | b'(' => group_end(b, j),
-                    b'<' if b.get(j + 1) == Some(&b'<') => heredoc_end(b, j),
-                    b'#' => line_end(b, j),
-                    b'/' if b.get(j + 1) == Some(&b'/') => line_end(b, j),
-                    _ => j + 1,
-                };
-            }
-            out.push(Hcl::Attr(name, src[value_start..j.min(b.len())].trim()));
-            i = j;
-            continue;
-        }
-        let mut labels = Vec::new();
-        loop {
-            while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-                i += 1;
-            }
-            match b.get(i) {
-                Some(b'"') => {
-                    let end = string_end(b, i);
-                    labels.push(&src[i + 1..end.saturating_sub(1).max(i + 1)]);
-                    i = end;
-                }
-                Some(&c) if ident(c) => {
-                    let s = i;
-                    while i < b.len() && ident(b[i]) {
-                        i += 1;
-                    }
-                    labels.push(&src[s..i]);
-                }
-                _ => break,
-            }
-        }
-        if b.get(i) == Some(&b'{') {
-            let end = group_end(b, i);
-            let body = &src[i + 1..end.saturating_sub(1).max(i + 1)];
-            out.push(Hcl::Block(name, labels, body));
-            i = end;
-        } else {
-            i = line_end(b, i);
-        }
-    }
-    out
-}
-
-fn hcl_attr<'a>(items: &[Hcl<'a>], name: &str) -> Option<&'a str> {
-    items.iter().find_map(|it| match it {
-        Hcl::Attr(k, v) if *k == name => Some(*v),
-        _ => None,
-    })
-}
-
-fn hcl_has_block(items: &[Hcl], name: &str) -> bool {
-    items
-        .iter()
-        .any(|it| matches!(it, Hcl::Block(k, _, _) if *k == name))
-}
-
 /// A literal whole number, bare or quoted.
-fn hcl_int(v: &str) -> Option<i64> {
-    let v = v.split('#').next().unwrap_or(v);
-    let v = v.split("//").next().unwrap_or(v);
-    v.trim().trim_matches('"').parse().ok()
+fn tf_int(v: Option<&TfValue>) -> Option<i64> {
+    match v {
+        Some(TfValue::Lit(n)) => n.parse().ok(),
+        _ => None,
+    }
+}
+
+/// Whether an expression of `body`, nested blocks and objects included,
+/// references the resource address `addr`.
+fn body_references(body: &[Item], addr: &str) -> bool {
+    let mut items: Vec<&Item> = body.iter().collect();
+    let mut values: Vec<&TfValue> = Vec::new();
+    while let Some(item) = items.pop() {
+        match item {
+            Item::Attr(_, v) => values.push(v),
+            Item::Block(b) => items.extend(&b.body),
+        }
+        while let Some(v) = values.pop() {
+            match v {
+                TfValue::Expr(text) if references(text, addr) => return true,
+                TfValue::Object(fields) => values.extend(fields.iter().map(|(_, v)| v)),
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 /// Whether `text` references the resource address `addr` (`type.name`) as
@@ -957,7 +782,7 @@ struct TfResource<'a> {
     file: &'a str,
     ty: &'a str,
     name: &'a str,
-    body: &'a str,
+    body: &'a [Item],
 }
 
 /// Emit the Terraform autoscaling rows of the claimed `files` into `out`.
@@ -969,18 +794,21 @@ pub(crate) fn retrieve_terraform(
     out: &mut Retrieved,
 ) {
     let dir_of = |rel: &str| rel.rsplit_once('/').map_or("", |(d, _)| d).to_string();
+    let parsed: Vec<(&str, Vec<Item>)> = files
+        .iter()
+        .filter(|(rel, _)| rel.ends_with(".tf"))
+        .filter_map(|(rel, text)| Some((rel.as_str(), parse_file(text).ok()?)))
+        .collect();
     let mut dirs: BTreeMap<String, Vec<TfResource>> = BTreeMap::new();
-    for (rel, text) in files.iter().filter(|(rel, _)| rel.ends_with(".tf")) {
-        for item in hcl_items(text) {
-            if let Hcl::Block("resource", labels, body) = item {
-                if let [ty, name] = labels.as_slice() {
-                    dirs.entry(dir_of(rel)).or_default().push(TfResource {
-                        file: rel,
-                        ty,
-                        name,
-                        body,
-                    });
-                }
+    for (rel, items) in &parsed {
+        for block in get_blocks(items, "resource") {
+            if let [ty, name] = block.labels.as_slice() {
+                dirs.entry(dir_of(rel)).or_default().push(TfResource {
+                    file: rel,
+                    ty,
+                    name,
+                    body: &block.body,
+                });
             }
         }
     }
@@ -1001,13 +829,12 @@ pub(crate) fn retrieve_terraform(
             let addr = format!("{}.{}", r.ty, r.name);
             let policy = resources
                 .iter()
-                .find(|p| TF_POLICIES.contains(&p.ty) && references(p.body, &addr));
+                .find(|p| TF_POLICIES.contains(&p.ty) && body_references(p.body, &addr));
             let Some(policy) = policy else {
                 continue;
             };
-            let items = hcl_items(r.body);
-            let min = hcl_attr(&items, min_attr).and_then(hcl_int);
-            let max = hcl_attr(&items, max_attr).and_then(hcl_int);
+            let min = tf_int(get_attr(r.body, min_attr));
+            let max = tf_int(get_attr(r.body, max_attr));
             let mut rows = Rows {
                 format: "terraform",
                 file: r.file,
@@ -1033,7 +860,7 @@ pub(crate) fn retrieve_terraform(
                 None => Err("the minimum is not a literal number".to_string()),
                 Some(min) => Ok(floor_class(min)
                     .unwrap_or_else(|| {
-                        if load_balanced(r, &items, resources) {
+                        if load_balanced(r, resources) {
                             "load-balanced"
                         } else {
                             "no-load-balancer"
@@ -1054,21 +881,24 @@ pub(crate) fn retrieve_terraform(
 
 /// Whether the Terraform autoscaler `r` sits behind a load balancer: its
 /// own attributes, an attachment, or the ECS service it scales.
-fn load_balanced(r: &TfResource, items: &[Hcl], resources: &[TfResource]) -> bool {
+fn load_balanced(r: &TfResource, resources: &[TfResource]) -> bool {
     let addr = format!("{}.{}", r.ty, r.name);
     if r.ty == "aws_autoscaling_group" {
         return TF_GROUP_BALANCER_ATTRS
             .iter()
-            .any(|a| hcl_attr(items, a).is_some())
+            .any(|a| get_attr(r.body, a).is_some())
             || resources
                 .iter()
-                .any(|a| a.ty == "aws_autoscaling_attachment" && references(a.body, &addr));
+                .any(|a| a.ty == "aws_autoscaling_attachment" && body_references(a.body, &addr));
     }
-    let resource_id = hcl_attr(items, "resource_id").unwrap_or("");
+    let resource_id = match get_attr(r.body, "resource_id") {
+        Some(TfValue::Expr(text)) => text.as_str(),
+        _ => "",
+    };
     resources.iter().any(|s| {
         s.ty == "aws_ecs_service"
             && references(resource_id, &format!("aws_ecs_service.{}", s.name))
-            && hcl_has_block(&hcl_items(s.body), "load_balancer")
+            && get_blocks(s.body, "load_balancer").next().is_some()
     })
 }
 
@@ -1624,18 +1454,24 @@ mod tests {
     }
 
     #[test]
-    fn the_hcl_reader_skips_strings_heredocs_and_comments() {
-        let src = "# a { comment\nresource \"a\" \"b\" {\n  x = \"}\" # }\n  y = <<EOF\n}\nEOF\n  z = 3\n  nested {\n    w = 1\n  }\n}\nlocals {\n  q = { a = 1 }\n}\n";
-        let items = hcl_items(src);
-        assert_eq!(items.len(), 2);
-        let Hcl::Block(kind, labels, body) = &items[0] else {
-            panic!("not a block");
-        };
-        assert_eq!((*kind, labels.as_slice()), ("resource", &["a", "b"][..]));
-        let inner = hcl_items(body);
-        assert_eq!(hcl_attr(&inner, "z").and_then(hcl_int), Some(3));
-        assert!(hcl_has_block(&inner, "nested"));
-        assert!(hcl_attr(&inner, "w").is_none());
+    fn a_deeply_nested_terraform_attribute_does_not_abort_the_scan() {
+        let depth = 200_000;
+        let deep = format!("{}{}", "\"${ ".repeat(depth), " }\"".repeat(depth));
+        let pinned = group("  min_size = 2\n  max_size = 2\n", "");
+        let main = format!("{PROVIDER}{pinned}{GROUP_POLICY}locals {{\n  deep = {deep}\n}}\n");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prod/main.tf");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, main).unwrap();
+        let got = crate::retrieve_repo(dir.path(), "snap");
+        assert!(got
+            .packets
+            .iter()
+            .any(|p| p.unit == GROUP && p.key == BOUNDS_EQUAL_KEY));
+    }
+
+    #[test]
+    fn references_match_a_whole_address() {
         assert!(references(
             "x = aws_autoscaling_group.web.name",
             "aws_autoscaling_group.web"
