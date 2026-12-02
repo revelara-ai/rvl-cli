@@ -43,6 +43,7 @@ pub mod autoscaling;
 pub mod helm;
 pub mod kustomize;
 pub mod manifest;
+pub mod rbac;
 pub mod release;
 pub mod workload_abstain;
 
@@ -163,6 +164,7 @@ impl ConfigRetriever for Kubernetes {
             out.sightings.extend(got.sightings);
         }
         autoscaling::retrieve(root, snapshot_id, &mut out);
+        rbac::retrieve(Some(root), files, snapshot_id, &mut out);
         out
     }
 }
