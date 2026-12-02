@@ -91,6 +91,7 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("cnpg", "cluster.backup.method"),
     judged("cnpg", "cluster.backup.retentionPolicy"),
     judged("cnpg", "cluster.backup.schedule-active"),
+    judged("cnpg", "cluster.backup.wal-archive-in-repository"),
     judged("cnpg", "cluster.backup.wal-archiving"),
     judged("cnpg", "scheduledbackup.schedule"),
     judged("cnpg", "scheduledbackup.suspend"),
@@ -191,6 +192,7 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("kubernetes", "pod.topology-spread-constraints"),
     judged("kubernetes", "pod.zone-pin.count"),
     judged("kubernetes", "workload.database.backup-tool"),
+    judged("kubernetes", "workload.database.wal-archive-tool"),
     judged("kubernetes", "workload.pdb-coverage"),
     judged("kubernetes", "workload.replicas"),
     judged("kubernetes", "workload.revision-history-limit"),
@@ -272,7 +274,12 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
         "terraform",
         "resource.aws_db_instance.backup_retention_period",
     ),
+    judged(
+        "terraform",
+        "resource.aws_db_instance.backup_retention_period.authored",
+    ),
     judged("terraform", "resource.aws_db_instance.multi_az"),
+    judged("terraform", "resource.aws_db_instance.point-in-time-recovery"),
     judged("terraform", "resource.aws_iam.statement-wildcard"),
     judged("terraform", "resource.aws_iam_access_key.declared"),
     judged("terraform", "resource.aws_iam_access_key.static-credential"),
@@ -329,6 +336,10 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged(
         "terraform",
         "resource.google_sql_database_instance.backup_configuration.point_in_time_recovery_enabled",
+    ),
+    judged(
+        "terraform",
+        "resource.google_sql_database_instance.point-in-time-recovery",
     ),
     judged(
         "terraform",
@@ -479,6 +490,7 @@ mod tests {
             ("loki.rs", include_str!("loki.rs")),
             ("operators.rs", include_str!("operators.rs")),
             ("prometheus.rs", include_str!("prometheus.rs")),
+            ("recovery.rs", include_str!("recovery.rs")),
             ("terraform.rs", include_str!("terraform.rs")),
         ]
         .into_iter()

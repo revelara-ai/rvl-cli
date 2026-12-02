@@ -104,7 +104,7 @@ const NON_PRODUCTION_TOKENS: &[&str] = &[
 /// Repository-name tokens, on top of [`np::root_token`], of a repository
 /// that holds deliberately broken or chaos-test databases, or the test
 /// inputs of static-analysis rules.
-const REPOSITORY_TOKENS: &[&str] = &[
+pub(crate) const REPOSITORY_TOKENS: &[&str] = &[
     "chaos",
     "misconfiguration",
     "misconfig",
@@ -159,7 +159,7 @@ const CNPG_BACKUP_WORDS: &[&str] = &[
 const CNPG_NAME_SUFFIXES: &[&str] = &["-rw", "-ro", "-r", "-app", "-superuser"];
 
 /// Extensions of the files read for a job that backs a CNPG Cluster up.
-const CNPG_BACKUP_EXTENSIONS: &[&str] =
+pub(crate) const CNPG_BACKUP_EXTENSIONS: &[&str] =
     &["yaml", "yml", "sh", "bash", "tf", "tpl", "gotmpl", "json"];
 
 /// The last path segment of an image name that runs a database.
@@ -218,20 +218,15 @@ const TEST_SOURCES: &[(&str, &str)] = &[
 /// Files larger than this are not read: a generated bundle or a dump.
 const MAX_FILE_BYTES: u64 = 2 << 20;
 
-/// Emit the backup facts of the databases under `root`. `retrieved` holds
+/// Emit the backup facts of the databases `repo` read. `retrieved` holds
 /// what the format retrievers emitted; the Terraform module kinds are read
 /// from it.
-pub(crate) fn retrieve(root: &Path, retrieved: &[ConfigPacket], snapshot_id: &str) -> Retrieved {
-    let repo = Repo::read(root);
+pub(crate) fn retrieve(repo: &Repo, retrieved: &[ConfigPacket], snapshot_id: &str) -> Retrieved {
     let mut out = Retrieved::default();
     if repo.clusters.is_empty() && repo.statefulsets.is_empty() && repo.resources.is_empty() {
         return out;
     }
-    let module_kinds: BTreeMap<&str, &str> = retrieved
-        .iter()
-        .filter(|p| p.format == "terraform" && p.key == "terraform.module-kind")
-        .filter_map(|p| Some((dir_of(&p.file_path), p.resolved_value.as_deref()?)))
-        .collect();
+    let module_kinds = module_kinds(retrieved);
     let mut emit = |format: &'static str, rel: &str, unit: String, key: &str, fact: Fact| {
         out.packets.push(ConfigPacket {
             snapshot_id: snapshot_id.to_string(),
@@ -295,15 +290,25 @@ pub(crate) fn retrieve(root: &Path, retrieved: &[ConfigPacket], snapshot_id: &st
     out
 }
 
+/// The `terraform.module-kind` of each directory, from what the format
+/// retrievers emitted.
+pub(crate) fn module_kinds(retrieved: &[ConfigPacket]) -> BTreeMap<&str, &str> {
+    retrieved
+        .iter()
+        .filter(|p| p.format == "terraform" && p.key == "terraform.module-kind")
+        .filter_map(|p| Some((dir_of(&p.file_path), p.resolved_value.as_deref()?)))
+        .collect()
+}
+
 /// One decided fact: `Ok` holds the value, `Err` why it is not judged.
-struct Fact {
-    value: Result<&'static str, String>,
-    resolution: Resolution,
-    provenance: Vec<ProvenanceStep>,
+pub(crate) struct Fact {
+    pub(crate) value: Result<&'static str, String>,
+    pub(crate) resolution: Resolution,
+    pub(crate) provenance: Vec<ProvenanceStep>,
 }
 
 impl Fact {
-    fn new(value: Result<&'static str, String>, steps: Vec<ProvenanceStep>) -> Self {
+    pub(crate) fn new(value: Result<&'static str, String>, steps: Vec<ProvenanceStep>) -> Self {
         Fact {
             value,
             resolution: Resolution::AsAuthored,
@@ -313,18 +318,20 @@ impl Fact {
 }
 
 /// A CNPG `Cluster` document.
-struct Cluster {
-    rel: String,
-    name: String,
-    namespace: Option<String>,
+pub(crate) struct Cluster {
+    pub(crate) rel: String,
+    pub(crate) name: String,
+    pub(crate) namespace: Option<String>,
     /// It defines `spec.storage` or `spec.instances`: a whole Cluster, not
     /// an overlay of one.
     full: bool,
     /// It has a backup stanza or a plugin.
-    backup: bool,
+    pub(crate) backup: bool,
+    /// It has an object store or a plugin, either of which archives WAL.
+    pub(crate) wal_archive: bool,
     /// Why it runs no primary of its own, if so.
-    inactive: Option<&'static str>,
-    image: Option<String>,
+    pub(crate) inactive: Option<&'static str>,
+    pub(crate) image: Option<String>,
 }
 
 /// A CNPG `ScheduledBackup` document.
@@ -335,37 +342,37 @@ struct Schedule {
 }
 
 /// A StatefulSet whose container runs a database image.
-struct StatefulSet {
-    rel: String,
-    name: String,
-    namespace: Option<String>,
-    image: String,
+pub(crate) struct StatefulSet {
+    pub(crate) rel: String,
+    pub(crate) name: String,
+    pub(crate) namespace: Option<String>,
+    pub(crate) image: String,
     /// It mounts a persistent volume claim.
-    storage: bool,
-    inactive: Option<&'static str>,
+    pub(crate) storage: bool,
+    pub(crate) inactive: Option<&'static str>,
 }
 
 /// An `aws_db_instance` or `google_sql_database_instance` resource.
-struct Resource {
-    rel: String,
-    ty: String,
-    name: String,
+pub(crate) struct Resource {
+    pub(crate) rel: String,
+    pub(crate) ty: String,
+    pub(crate) name: String,
     /// The literal `identifier` or `name` attribute.
-    instance_name: Option<String>,
-    body: Vec<Item>,
+    pub(crate) instance_name: Option<String>,
+    pub(crate) body: Vec<Item>,
 }
 
 /// What one walk of the repository read.
-struct Repo<'a> {
-    root: &'a Path,
+pub(crate) struct Repo<'a> {
+    pub(crate) root: &'a Path,
     /// Repo-relative path and absolute path of every walked file, sorted.
-    files: Vec<(String, PathBuf)>,
+    pub(crate) files: Vec<(String, PathBuf)>,
     /// Every Cluster document, whole or not; only whole ones are judged.
-    definitions: Vec<Cluster>,
-    clusters: Vec<Cluster>,
+    pub(crate) definitions: Vec<Cluster>,
+    pub(crate) clusters: Vec<Cluster>,
     schedules: Vec<Schedule>,
-    statefulsets: Vec<StatefulSet>,
-    resources: Vec<Resource>,
+    pub(crate) statefulsets: Vec<StatefulSet>,
+    pub(crate) resources: Vec<Resource>,
     /// Directories that hold a local-cluster config.
     local_cluster_dirs: BTreeSet<String>,
     /// Test sources: (top-level directory, path).
@@ -386,7 +393,7 @@ struct Mentions {
 }
 
 impl<'a> Repo<'a> {
-    fn read(root: &'a Path) -> Self {
+    pub(crate) fn read(root: &'a Path) -> Self {
         let mut files: Vec<(String, PathBuf)> = crate::walk(root)
             .flatten()
             .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
@@ -469,6 +476,12 @@ impl<'a> Repo<'a> {
                         s.get("backup").is_some_and(non_empty)
                             || s.get("plugins").is_some_and(non_empty)
                     }),
+                    wal_archive: spec.is_some_and(|s| {
+                        s.get("backup")
+                            .and_then(|b| b.get("barmanObjectStore"))
+                            .is_some_and(non_empty)
+                            || s.get("plugins").is_some_and(non_empty)
+                    }),
                     inactive: cluster_inactive(&doc),
                     image: str_at(&doc, &["spec", "imageName"]).map(str::to_string),
                 }),
@@ -535,7 +548,7 @@ impl<'a> Repo<'a> {
     }
 
     /// Why a unit at `rel` named `name` is not judged, whatever its kind.
-    fn unit_abstain(
+    pub(crate) fn unit_abstain(
         &self,
         rel: &str,
         name: &str,
@@ -616,7 +629,7 @@ impl<'a> Repo<'a> {
     }
 
     /// Why a Terraform resource is not judged.
-    fn terraform_abstain(&self, r: &Resource, kind: Option<&str>) -> Option<String> {
+    pub(crate) fn terraform_abstain(&self, r: &Resource, kind: Option<&str>) -> Option<String> {
         if dir_of(&r.rel)
             .split('/')
             .any(|s| s == "module" || s == "modules")
@@ -945,7 +958,7 @@ fn cloud_sql_fact(r: &Resource) -> Fact {
 
 /// Whether lower-cased `text` names the Cluster `name` (lower-cased),
 /// alone or as one of the services and secrets CNPG derives from it.
-fn names_cluster(text: &str, name: &str) -> bool {
+pub(crate) fn names_cluster(text: &str, name: &str) -> bool {
     let word = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
     let ends_word = |rest: &str| !rest.starts_with(word);
     text.match_indices(name).any(|(at, _)| {
@@ -984,7 +997,7 @@ fn image_tag(image: &str) -> Option<&str> {
 
 /// The last path segment of an image name, without tag or digest,
 /// lower-cased.
-fn image_base(image: &str) -> String {
+pub(crate) fn image_base(image: &str) -> String {
     let image = image.split('@').next().unwrap_or(image);
     let last = image.rsplit('/').next().unwrap_or(image);
     last.split(':').next().unwrap_or(last).to_ascii_lowercase()
@@ -998,18 +1011,18 @@ fn tokens(s: &str) -> impl Iterator<Item = String> + '_ {
 }
 
 /// The first token of `s` that `list` holds.
-fn listed(s: &str, list: &[&'static str]) -> Option<&'static str> {
+pub(crate) fn listed(s: &str, list: &[&'static str]) -> Option<&'static str> {
     tokens(s).find_map(|t| list.iter().copied().find(|w| *w == t))
 }
 
-fn read(path: &Path) -> Option<String> {
+pub(crate) fn read(path: &Path) -> Option<String> {
     let len = std::fs::metadata(path).ok()?.len();
     (len <= MAX_FILE_BYTES)
         .then(|| std::fs::read_to_string(path).ok())
         .flatten()
 }
 
-fn dir_of(rel: &str) -> &str {
+pub(crate) fn dir_of(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
@@ -1018,7 +1031,7 @@ fn top_of(rel: &str) -> &str {
     rel.split_once('/').map_or("", |(top, _)| top)
 }
 
-fn extension(name: &str) -> &str {
+pub(crate) fn extension(name: &str) -> &str {
     name.rsplit_once('.').map_or("", |(_, e)| e)
 }
 
