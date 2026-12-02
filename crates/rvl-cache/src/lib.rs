@@ -657,7 +657,11 @@ impl TieredLoaded {
     /// The specs to feed the engine: a base payload plus an optional overlay
     /// the engine merges over it (higher confidence wins). The OSS tier is
     /// the base and the commercial tier the overlay, so a keyed install
-    /// layers judgment lanes over the public vocabulary baseline.
+    /// layers judgment lanes over the public vocabulary baseline. The
+    /// overlay carries only the commercial `apis` and `configs`: every other lane
+    /// is the OSS tier's, so an older commercial artifact cannot bring back
+    /// entries the OSS tier has since changed or retired. A commercial tier
+    /// loaded alone is used whole.
     pub fn spec_texts(&self) -> anyhow::Result<Option<(String, Option<String>)>> {
         match (&self.oss, &self.commercial) {
             (None, None) => Ok(None),
@@ -665,7 +669,9 @@ impl TieredLoaded {
             (None, Some(c)) => Ok(Some((serde_json::to_string(&c.envelope.specs)?, None))),
             (Some(o), Some(c)) => Ok(Some((
                 serde_json::to_string(&o.envelope.specs)?,
-                Some(serde_json::to_string(&c.envelope.specs)?),
+                Some(serde_json::to_string(&commercial_overlay(
+                    &c.envelope.specs,
+                ))?),
             ))),
         }
     }
@@ -677,6 +683,23 @@ impl TieredLoaded {
             .as_ref()
             .and_then(|c| c.envelope.judgments.clone())
     }
+}
+
+/// The spec sections the commercial tier contributes when it overlays the
+/// OSS tier: the per-API verdicts and the config bounds.
+const COMMERCIAL_OVERLAY_SECTIONS: &[&str] = &["apis", "configs"];
+
+/// The commercial specs cut down to [`COMMERCIAL_OVERLAY_SECTIONS`]. A payload
+/// that is not an object yields an empty overlay, which merges as nothing.
+fn commercial_overlay(specs: &serde_json::Value) -> serde_json::Value {
+    let kept = specs
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| COMMERCIAL_OVERLAY_SECTIONS.contains(&k.as_str()))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    serde_json::Value::Object(kept)
 }
 
 /// Which tiers a load may open. A LOAD filter only: sync still installs
@@ -827,5 +850,59 @@ mod tests {
             t.judgments().is_some(),
             "judgments come from the commercial tier"
         );
+    }
+
+    #[test]
+    fn tiered_both_overlay_keeps_only_apis_and_configs() {
+        let t = TieredLoaded {
+            oss: Some(loaded_with(
+                serde_json::json!({"config_keys": [{"key": "open.key"}]}),
+                None,
+            )),
+            commercial: Some(loaded_with(
+                serde_json::json!({
+                    "apis": [{"type": "Client", "method": "overlay_api"}],
+                    "configs": [{"type": "overlay_config"}],
+                    "config_keys": [{"key": "retired.key"}],
+                    "server": [{"id": "retired_server"}],
+                    "emissions": [{"id": "retired_emission"}],
+                    "config_frames": [{"id": "retired_config_frame"}],
+                    "frames": [{"id": "retired_frame"}],
+                    "control_factors": [{"control": "retired_control"}],
+                    "misuse_shapes": [{"id": "retired_shape"}],
+                }),
+                Some(serde_json::json!([{"api": "x"}])),
+            )),
+        };
+        let (base, overlay) = t.spec_texts().unwrap().unwrap();
+        let overlay = overlay.expect("overlay");
+        assert!(base.contains("open.key"), "OSS tier is the base");
+        assert!(overlay.contains("overlay_api"), "apis overlay");
+        assert!(overlay.contains("overlay_config"), "configs overlay");
+        for dropped in [
+            "config_keys",
+            "retired.key",
+            "server",
+            "emissions",
+            "frames",
+            "control_factors",
+            "misuse_shapes",
+        ] {
+            assert!(!overlay.contains(dropped), "overlay carries {dropped}");
+        }
+        assert!(t.judgments().is_some(), "judgments are unchanged");
+    }
+
+    #[test]
+    fn tiered_commercial_only_is_used_whole() {
+        let t = TieredLoaded {
+            oss: None,
+            commercial: Some(loaded_with(
+                serde_json::json!({"apis": [1], "config_keys": [{"key": "c.key"}]}),
+                None,
+            )),
+        };
+        let (base, _) = t.spec_texts().unwrap().unwrap();
+        assert!(base.contains("c.key"), "no OSS tier: commercial is whole");
     }
 }
