@@ -390,6 +390,25 @@ The orchestrator uses it to:
     number, else the default `5`.
   A release row that could not be decided has a value that starts with
   `undecided: ` and gives the reason.
+  The autoscaling rows say whether an autoscaler can scale and keep a
+  served workload up:
+  - `kubernetes` and `terraform` `autoscaler.bounds-equal` (a
+    HorizontalPodAutoscaler, a KEDA ScaledObject, or an AWS autoscaling
+    group or target that a scaling policy uses): whether the minimum and
+    maximum replica counts are equal, `true` or `false`.
+  - `kubernetes` and `terraform` `autoscaler.floor-of-one`: whether a
+    minimum of one copy fronts traffic, a word: `routed`, `budgeted`,
+    `unexposed`, `load-balanced`, `no-load-balancer`, `above-one` or
+    `zero`.
+  - `kubernetes` `hpa.scale-down-stabilization`: the scale-down window in
+    seconds, a number, else the default `300`.
+  - `kubernetes` `scaledobject.cooldown-period`: the cooldown in seconds, a
+    number, else the default `300`.
+  - `kubernetes` `hpa.utilization-unrequested`: the resources the HPA
+    targets by utilization that no container requests, a comma-separated
+    list, else `none`.
+  An autoscaling row that could not be decided has a value that starts
+  with `undecided: ` and gives the reason.
   The rows are ordered by format, file, line, resource, then key. A scan
   lists at most 5000 of them; `config_sites_overflow` counts the settings
   past that cap, so `config_sites` plus `config_sites_overflow` equals

@@ -162,6 +162,8 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("gitlab-ci", "job.post-deploy-check"),
     judged("gitlab-ci", "job.retry"),
     judged("gitlab-ci", "job.timeout"),
+    judged("kubernetes", "autoscaler.bounds-equal"),
+    judged("kubernetes", "autoscaler.floor-of-one"),
     judged("kubernetes", "container.image-pull-policy"),
     judged("kubernetes", "container.image.pin"),
     judged("kubernetes", "container.image.tag-mutable"),
@@ -181,6 +183,8 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("kubernetes", "container.startup-probe"),
     judged("kubernetes", "hpa.max-replicas"),
     judged("kubernetes", "hpa.min-replicas"),
+    judged("kubernetes", "hpa.scale-down-stabilization"),
+    judged("kubernetes", "hpa.utilization-unrequested"),
     judged("kubernetes", "pdb.max-unavailable"),
     judged("kubernetes", "pdb.min-available"),
     judged("kubernetes", "pod.anti-affinity"),
@@ -190,6 +194,7 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("kubernetes", "pod.termination-grace-period-seconds"),
     judged("kubernetes", "pod.topology-spread-constraints"),
     judged("kubernetes", "pod.zone-pin.count"),
+    judged("kubernetes", "scaledobject.cooldown-period"),
     judged("kubernetes", "workload.database.backup-tool"),
     vocabulary_only(
         "kubernetes",
@@ -255,6 +260,8 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("prometheus-rules", "slo.alerting.ticket_alert"),
     judged("prometheus-rules", "slo.objective"),
     judged("prometheus-rules", "slo.time_window"),
+    judged("terraform", "autoscaler.bounds-equal"),
+    judged("terraform", "autoscaler.floor-of-one"),
     judged("terraform", "module.pin-class"),
     vocabulary_only(
         "terraform",
@@ -467,6 +474,10 @@ mod tests {
             ("deploy_check.rs", include_str!("deploy_check.rs")),
             ("github_actions.rs", include_str!("github_actions.rs")),
             ("gitlab_ci.rs", include_str!("gitlab_ci.rs")),
+            (
+                "kubernetes/autoscaling.rs",
+                include_str!("kubernetes/autoscaling.rs"),
+            ),
             ("kubernetes/helm.rs", include_str!("kubernetes/helm.rs")),
             (
                 "kubernetes/kustomize.rs",
