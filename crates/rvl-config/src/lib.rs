@@ -34,6 +34,7 @@ use std::path::Path;
 
 pub mod alertmanager;
 pub mod argo_flux;
+mod backups;
 pub mod construction;
 pub mod dep_manifests;
 mod deploy_check;
@@ -628,6 +629,9 @@ pub fn retrieve_repo(root: &Path, snapshot_id: &str) -> LaneRetrieval {
             retrievers[idx].retrieve_all(root, files, snapshot_id),
         );
     }
+
+    let backups = backups::retrieve(root, &out.packets, snapshot_id);
+    absorb(&mut out, &mut sightings, &mut declined, backups);
 
     // Which sighted identities have a retriever behind them (an earlier change
     // defect 2). Three sources, in decreasing order of certainty: emitted BY a
