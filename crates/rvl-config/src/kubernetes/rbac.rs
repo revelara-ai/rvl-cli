@@ -50,12 +50,14 @@
 //!   * every least-privilege fact of a retired, library or asset directory,
 //!     or of a vendored tree, is undecided.
 //!
-//! The Terraform part reads the claimed text with a small scanner of HCL
-//! blocks and attributes ([`hcl`]): the references these guards follow
+//! The Terraform part reads the claimed files with the Terraform
+//! retriever's parser: the references these guards follow
 //! (`google_service_account.x.email`, `data.aws_iam_policy_document.x.json`)
-//! are expressions the Terraform retriever's literal subset does not keep.
+//! are in the source text of its expressions. A module with a file the
+//! parser cannot read gets no guard, and its guarded facts are undecided.
 
 use crate::non_production as np;
+use crate::terraform::{self as tf, Item};
 use crate::{ConfigPacket, ConfigPredicate, ProvenanceStep, Resolution, Retrieved};
 use serde_yaml::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -473,10 +475,17 @@ pub(crate) fn terraform_guards(files: &[(String, String)], out: &mut Retrieved) 
         let Some((block_kind, ty, name)) = tf_unit(&unit) else {
             continue;
         };
+        if let Some(unread) = module.unread {
+            np::undecide(
+                p,
+                &format!("a file of its module could not be read: {unread}"),
+            );
+            continue;
+        }
         let guard = match key.as_str() {
             ROLE_CLASS_KEY => module
                 .block(&file, block_kind, ty, name)
-                .and_then(|body| member_kind(body))
+                .and_then(|b| member_kind(&b.body))
                 .map(|v| (MEMBER_KIND_KEY, v)),
             STATEMENT_WILDCARD_KEY => {
                 Some((POLICY_USE_KEY, module.policy_use(block_kind, ty, name)))
@@ -513,7 +522,9 @@ fn tf_unit(unit: &str) -> Option<(&str, &str, &str)> {
 /// The blocks of one module directory, in path order.
 struct Module<'a> {
     /// (file, top-level block) for every block of every `.tf` file.
-    blocks: Vec<(&'a str, hcl::Block<'a>)>,
+    blocks: Vec<(&'a str, tf::Block)>,
+    /// The first file the parser could not read.
+    unread: Option<&'a str>,
     /// Whether any file of the module holds a [`WORKLOAD_IDENTITY_MARKERS`]
     /// entry.
     workload_identity: bool,
@@ -521,22 +532,34 @@ struct Module<'a> {
 
 impl<'a> Module<'a> {
     fn read(files: &[(&'a str, &'a str)]) -> Self {
-        Module {
-            blocks: files
-                .iter()
-                .flat_map(|(rel, text)| hcl::blocks(text).into_iter().map(move |b| (*rel, b)))
-                .collect(),
+        let mut module = Module {
+            blocks: Vec::new(),
+            unread: None,
             workload_identity: files
                 .iter()
                 .any(|(_, text)| WORKLOAD_IDENTITY_MARKERS.iter().any(|m| text.contains(m))),
+        };
+        for (rel, text) in files {
+            match tf::parse_file(text) {
+                Ok(items) => module
+                    .blocks
+                    .extend(items.into_iter().filter_map(|it| match it {
+                        Item::Block(b) => Some((*rel, b)),
+                        Item::Attr(..) => None,
+                    })),
+                Err(()) => {
+                    module.unread.get_or_insert(rel);
+                }
+            }
         }
+        module
     }
 
-    fn block(&self, file: &str, kind: &str, ty: &str, name: &str) -> Option<&'a str> {
+    fn block(&self, file: &str, kind: &str, ty: &str, name: &str) -> Option<&tf::Block> {
         self.blocks
             .iter()
-            .find(|(f, b)| *f == file && b.is(kind, ty, name))
-            .map(|(_, b)| b.body)
+            .find(|(f, b)| *f == file && is(b, kind, ty, name))
+            .map(|(_, b)| b)
     }
 
     fn workload_identity(&self) -> &'static str {
@@ -554,9 +577,13 @@ impl<'a> Module<'a> {
         if ty == "google_container_cluster" {
             return true;
         }
-        let Some(cluster) = self
-            .block(file, "resource", ty, name)
-            .and_then(|body| hcl::attr(body, "cluster"))
+        let Some(cluster) =
+            self.block(file, "resource", ty, name).and_then(|b| {
+                match tf::get_attr(&b.body, "cluster") {
+                    Some(tf::Value::Expr(text)) => Some(text),
+                    _ => None,
+                }
+            })
         else {
             return false;
         };
@@ -568,7 +595,7 @@ impl<'a> Module<'a> {
         target.is_some_and(|c| {
             self.blocks
                 .iter()
-                .any(|(_, b)| b.is("resource", "google_container_cluster", c))
+                .any(|(_, b)| is(b, "resource", "google_container_cluster", c))
         })
     }
 
@@ -587,15 +614,14 @@ impl<'a> Module<'a> {
         let uses: BTreeSet<PolicyUse> = self
             .blocks
             .iter()
-            .filter(|(_, b)| hcl::refers(b.body, &target))
+            .filter(|(_, b)| refers(&b.body, &target))
             .map(|(_, b)| {
-                let resource = (b.kind == "resource").then(|| b.labels.first().copied());
-                match resource.flatten() {
+                let resource = (b.kind == "resource").then(|| b.labels.first());
+                match resource.flatten().map(String::as_str) {
                     Some(t) if WORKLOAD_POLICIES.contains(&t) => PolicyUse::Workload,
                     Some("aws_iam_role")
-                        if hcl::blocks(b.body).iter().any(|inner| {
-                            inner.kind == "inline_policy" && hcl::refers(inner.body, &target)
-                        }) =>
+                        if tf::get_blocks(&b.body, "inline_policy")
+                            .any(|inner| refers(&inner.body, &target)) =>
                     {
                         PolicyUse::Workload
                     }
@@ -629,14 +655,59 @@ impl PolicyUse {
     }
 }
 
+/// Whether a block is `kind "ty" "name"`.
+fn is(b: &tf::Block, kind: &str, ty: &str, name: &str) -> bool {
+    b.kind == kind && b.labels.len() >= 2 && b.labels[0] == ty && b.labels[1] == name
+}
+
+/// Whether an expression or heredoc anywhere in `body` refers to `target`
+/// (`data.x.y`) as a whole name.
+fn refers(body: &[Item], target: &str) -> bool {
+    let mut items: Vec<&Item> = body.iter().collect();
+    let mut values: Vec<&tf::Value> = Vec::new();
+    loop {
+        if let Some(v) = values.pop() {
+            match v {
+                tf::Value::Expr(text) | tf::Value::Heredoc(text) if names(text, target) => {
+                    return true
+                }
+                tf::Value::Object(attrs) => values.extend(attrs.iter().map(|(_, v)| v)),
+                _ => {}
+            }
+            continue;
+        }
+        match items.pop() {
+            None => return false,
+            Some(Item::Block(b)) => items.extend(&b.body),
+            Some(Item::Attr(_, v)) => values.push(v),
+        }
+    }
+}
+
+/// Whether `text` holds `target` with no name character on either side.
+fn names(text: &str, target: &str) -> bool {
+    let name_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
+    let b = text.as_bytes();
+    text.match_indices(target).any(|(at, _)| {
+        let before = at.checked_sub(1).map(|j| b[j]);
+        let after = b.get(at + target.len()).copied();
+        !before.is_some_and(|c| name_byte(c) || c == b'.') && !after.is_some_and(name_byte)
+    })
+}
+
 /// The member kind of a GCP IAM grant's `member` or every entry of its
 /// `members`, or `None` when one needs evaluation.
-fn member_kind(body: &str) -> Option<&'static str> {
-    let members: Vec<&str> = match hcl::attr(body, "member") {
-        Some(m) => vec![m],
-        None => hcl::list_items(hcl::attr(body, "members")?)?,
+fn member_kind(body: &[Item]) -> Option<&'static str> {
+    let kinds: Vec<Option<&str>> = match tf::get_attr(body, "member") {
+        Some(tf::Value::Lit(m)) => vec![string_member(m)],
+        Some(tf::Value::Expr(m)) => vec![one_member(m)],
+        Some(_) => vec![None],
+        None => match tf::get_attr(body, "members")? {
+            tf::Value::List(items) => items.iter().map(|m| string_member(m)).collect(),
+            tf::Value::Expr(text) => tf::list_items(text)?.into_iter().map(one_member).collect(),
+            _ => return None,
+        },
     };
-    let kinds: Vec<Option<&str>> = members.iter().map(|m| one_member(m)).collect();
     if kinds.is_empty() {
         None
     } else if kinds.contains(&Some("human")) {
@@ -650,17 +721,10 @@ fn member_kind(body: &str) -> Option<&'static str> {
     }
 }
 
+/// The kind of a member's source text.
 fn one_member(member: &str) -> Option<&'static str> {
     if let Some(s) = member.strip_prefix('"') {
-        return if s.starts_with("serviceAccount:") {
-            Some("service-account")
-        } else if HUMAN_MEMBER_PREFIXES.iter().any(|p| s.starts_with(p)) {
-            Some("human")
-        } else if s.starts_with("${") {
-            None
-        } else {
-            Some("other")
-        };
+        return string_member(s);
     }
     let account_ref = member
         .strip_prefix("google_service_account.")
@@ -669,271 +733,16 @@ fn one_member(member: &str) -> Option<&'static str> {
     account_ref.then_some("service-account")
 }
 
-/// A scanner of HCL structure, enough to find a block's body, its
-/// attributes and the references in it. Strings, heredocs and comments are
-/// skipped whole, so a brace inside one never closes a block.
-mod hcl {
-    /// One block: `kind "label" ... { body }`.
-    #[derive(Debug)]
-    pub struct Block<'a> {
-        pub kind: &'a str,
-        pub labels: Vec<&'a str>,
-        pub body: &'a str,
-    }
-
-    impl Block<'_> {
-        pub fn is(&self, kind: &str, ty: &str, name: &str) -> bool {
-            self.kind == kind
-                && self.labels.len() >= 2
-                && self.labels[0] == ty
-                && self.labels[1] == name
-        }
-    }
-
-    fn ident_byte(c: u8) -> bool {
-        c.is_ascii_alphanumeric() || c == b'_' || c == b'-'
-    }
-
-    /// The index after a string, heredoc or comment starting at `i`, or
-    /// `None` when none starts there.
-    fn skip_atom(b: &[u8], i: usize) -> Option<usize> {
-        match b[i] {
-            b'"' => Some(skip_string(b, i + 1)),
-            b'#' => Some(line_end(b, i)),
-            b'/' if b.get(i + 1) == Some(&b'/') => Some(line_end(b, i)),
-            b'/' if b.get(i + 1) == Some(&b'*') => {
-                Some(find(b, i + 2, b"*/").map_or(b.len(), |j| j + 2))
-            }
-            b'<' if b.get(i + 1) == Some(&b'<') => skip_heredoc(b, i + 2),
-            _ => None,
-        }
-    }
-
-    fn line_end(b: &[u8], i: usize) -> usize {
-        b[i..]
-            .iter()
-            .position(|&c| c == b'\n')
-            .map_or(b.len(), |p| i + p)
-    }
-
-    fn find(b: &[u8], from: usize, pat: &[u8]) -> Option<usize> {
-        b.get(from..)?
-            .windows(pat.len())
-            .position(|w| w == pat)
-            .map(|p| from + p)
-    }
-
-    /// After a string's opening quote: the index after its closing one.
-    /// An interpolation may hold strings of its own.
-    fn skip_string(b: &[u8], mut i: usize) -> usize {
-        while i < b.len() {
-            match b[i] {
-                b'\\' => i += 2,
-                b'"' => return i + 1,
-                b'$' | b'%' if b.get(i + 1) == Some(&b'{') => i = close(b, i + 1) + 1,
-                b'\n' => return i,
-                _ => i += 1,
-            }
-        }
-        b.len()
-    }
-
-    fn skip_heredoc(b: &[u8], mut i: usize) -> Option<usize> {
-        if b.get(i) == Some(&b'-') {
-            i += 1;
-        }
-        let start = i;
-        while i < b.len() && ident_byte(b[i]) {
-            i += 1;
-        }
-        if i == start {
-            return None;
-        }
-        let tag = &b[start..i];
-        let mut line = line_end(b, i) + 1;
-        while line < b.len() {
-            let end = line_end(b, line);
-            if b[line..end].trim_ascii() == tag {
-                return Some(end);
-            }
-            line = end + 1;
-        }
-        Some(b.len())
-    }
-
-    /// The index of the bracket closing the one at `open`, or the end.
-    fn close(b: &[u8], open: usize) -> usize {
-        let mut depth = 0usize;
-        let mut i = open;
-        while i < b.len() {
-            if let Some(j) = skip_atom(b, i) {
-                i = j;
-                continue;
-            }
-            match b[i] {
-                b'{' | b'[' | b'(' => depth += 1,
-                b'}' | b']' | b')' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return i;
-                    }
-                }
-                _ => {}
-            }
-            i += 1;
-        }
-        b.len()
-    }
-
-    /// The end of a value that starts at `i`: the newline at its own depth.
-    fn value_end(b: &[u8], mut i: usize) -> usize {
-        while i < b.len() {
-            if let Some(j) = skip_atom(b, i) {
-                if b[i] == b'#' || (b[i] == b'/' && b.get(i + 1) == Some(&b'/')) {
-                    return i;
-                }
-                i = j;
-                continue;
-            }
-            match b[i] {
-                b'\n' | b'}' | b']' | b')' | b',' => return i,
-                b'{' | b'[' | b'(' => i = close(b, i) + 1,
-                _ => i += 1,
-            }
-        }
-        b.len()
-    }
-
-    /// A statement at the top level of `text`.
-    enum Stmt<'a> {
-        Attr(&'a str, &'a str),
-        Block(Block<'a>),
-    }
-
-    fn statements(text: &str) -> Vec<Stmt<'_>> {
-        let b = text.as_bytes();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i].is_ascii_whitespace() || b[i] == b',' {
-                i += 1;
-                continue;
-            }
-            if let Some(j) = skip_atom(b, i) {
-                i = j;
-                continue;
-            }
-            if !(b[i].is_ascii_alphabetic() || b[i] == b'_') {
-                i = value_end(b, i).max(i + 1);
-                continue;
-            }
-            let start = i;
-            while i < b.len() && ident_byte(b[i]) {
-                i += 1;
-            }
-            let word = &text[start..i];
-            let mut labels = Vec::new();
-            loop {
-                while i < b.len() && (b[i] == b' ' || b[i] == b'\t') {
-                    i += 1;
-                }
-                match b.get(i) {
-                    Some(b'=') if b.get(i + 1) != Some(&b'=') => {
-                        let from = i + 1;
-                        let end = value_end(b, from);
-                        out.push(Stmt::Attr(word, text[from..end].trim()));
-                        i = end;
-                        break;
-                    }
-                    Some(b'"') => {
-                        let end = skip_string(b, i + 1);
-                        let label_end = end.saturating_sub(1).max(i + 1);
-                        labels.push(&text[i + 1..label_end]);
-                        i = end;
-                    }
-                    Some(b'{') => {
-                        let end = close(b, i);
-                        out.push(Stmt::Block(Block {
-                            kind: word,
-                            labels,
-                            body: &text[(i + 1).min(end)..end],
-                        }));
-                        i = end + 1;
-                        break;
-                    }
-                    Some(c) if c.is_ascii_alphabetic() || *c == b'_' => {
-                        let s = i;
-                        while i < b.len() && ident_byte(b[i]) {
-                            i += 1;
-                        }
-                        labels.push(&text[s..i]);
-                    }
-                    _ => {
-                        i = value_end(b, i).max(i + 1);
-                        break;
-                    }
-                }
-            }
-        }
-        out
-    }
-
-    /// The blocks at the top level of `text`.
-    pub fn blocks(text: &str) -> Vec<Block<'_>> {
-        statements(text)
-            .into_iter()
-            .filter_map(|s| match s {
-                Stmt::Block(b) => Some(b),
-                Stmt::Attr(..) => None,
-            })
-            .collect()
-    }
-
-    /// The text of the attribute `name` at the top level of a body.
-    pub fn attr<'a>(body: &'a str, name: &str) -> Option<&'a str> {
-        statements(body).into_iter().find_map(|s| match s {
-            Stmt::Attr(k, v) if k == name => Some(v),
-            _ => None,
-        })
-    }
-
-    /// The items of a list literal, or `None` when the value is no list.
-    pub fn list_items(value: &str) -> Option<Vec<&str>> {
-        let inner = value.strip_prefix('[')?.strip_suffix(']')?;
-        let b = inner.as_bytes();
-        let mut items = Vec::new();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i].is_ascii_whitespace() || b[i] == b',' {
-                i += 1;
-                continue;
-            }
-            if b[i] == b'#' || (b[i] == b'/' && b.get(i + 1) == Some(&b'/')) {
-                i = skip_atom(b, i).unwrap_or(i + 1);
-                continue;
-            }
-            let end = value_end(b, i).max(i + 1);
-            items.push(inner[i..end].trim());
-            i = end;
-        }
-        Some(items)
-    }
-
-    /// Whether `text` refers to `target` (`data.x.y`) as a whole name.
-    pub fn refers(text: &str, target: &str) -> bool {
-        let b = text.as_bytes();
-        let mut from = 0;
-        while let Some(at) = text[from..].find(target).map(|p| from + p) {
-            let before = at.checked_sub(1).map(|j| b[j]);
-            let after = b.get(at + target.len()).copied();
-            let whole = !before.is_some_and(|c| ident_byte(c) || c == b'.')
-                && !after.is_some_and(ident_byte);
-            if whole {
-                return true;
-            }
-            from = at + target.len();
-        }
-        false
+/// The kind of a member string, from its start.
+fn string_member(s: &str) -> Option<&'static str> {
+    if s.starts_with("serviceAccount:") {
+        Some("service-account")
+    } else if HUMAN_MEMBER_PREFIXES.iter().any(|p| s.starts_with(p)) {
+        Some("human")
+    } else if s.starts_with("${") {
+        None
+    } else {
+        Some("other")
     }
 }
 
@@ -1435,30 +1244,72 @@ resource "google_container_node_pool" "main" {
     }
 
     #[test]
-    fn the_scanner_skips_strings_heredocs_and_comments() {
+    fn references_are_read_from_expression_text() {
         let text = r#"
-# resource "x" "y" {
 resource "a" "b" {
-  s = "}{ ${lookup(m, "}")} "
-  h = <<-EOT
-    } not a close
-  EOT
-  /* } */
+  s = "}{ ${data.c.d.json} "
   inner {
-    k = [1, 2]
+    k = [1, data.c.dd.json]
   }
-  last = true
+  o = { p = mydata.c.d.json }
 }
-data "c" "d" {}
 "#;
-        let got = hcl::blocks(text);
-        assert_eq!(got.len(), 2, "{got:?}");
-        assert!(got[0].is("resource", "a", "b"));
-        assert_eq!(hcl::attr(got[0].body, "last"), Some("true"));
-        assert_eq!(hcl::blocks(got[0].body)[0].kind, "inner");
-        assert!(got[1].is("data", "c", "d"));
-        assert!(hcl::refers("x = data.c.d.json", "data.c.d"));
-        assert!(!hcl::refers("x = data.c.dd.json", "data.c.d"));
-        assert!(!hcl::refers("x = mydata.c.d.json", "data.c.d"));
+        let items = tf::parse_file(text).unwrap();
+        let Item::Block(b) = &items[0] else {
+            panic!("{items:?}")
+        };
+        assert!(refers(&b.body, "data.c.d"));
+        assert!(refers(&b.body, "data.c.dd"));
+        assert!(!refers(&b.body[1..], "data.c.d"));
+        assert_eq!(
+            tf::list_items("[1, data.c.dd.json, f(a, b)]"),
+            Some(vec!["1", "data.c.dd.json", "f(a, b)"])
+        );
+    }
+
+    #[test]
+    fn a_module_with_an_unreadable_file_gets_no_guard() {
+        let doc = WIDE_DOC.replace("NAME", "role");
+        let got = tf(&[
+            ("infra/policies.tf", &doc),
+            ("infra/broken.tf", "resource \"aws_iam_role_policy\" {\n"),
+        ]);
+        let p = got
+            .packets
+            .iter()
+            .find(|p| {
+                p.unit == "data:aws_iam_policy_document.role" && p.key == STATEMENT_WILDCARD_KEY
+            })
+            .unwrap();
+        assert!(
+            p.resolved_value
+                .as_deref()
+                .is_some_and(|v| v.contains("could not be read: infra/broken.tf")),
+            "{p:?}"
+        );
+        assert!(!got
+            .predicates
+            .iter()
+            .any(|q| q.key.ends_with(POLICY_USE_KEY)));
+    }
+
+    #[test]
+    fn a_deeply_nested_string_does_not_stop_the_guards() {
+        let depth = 200_000;
+        let deep = format!(
+            "locals {{\n  x = {}{}\n}}\n",
+            "\"${".repeat(depth),
+            "}\"".repeat(depth)
+        );
+        let doc = WIDE_DOC.replace("NAME", "role");
+        let mut got = tf(&[("infra/policies.tf", &doc)]);
+        let files = [
+            ("infra/deep.tf".to_string(), deep),
+            ("infra/policies.tf".to_string(), doc),
+        ];
+        terraform_guards(&files, &mut got);
+        assert!(got.packets.iter().any(|p| {
+            p.unit == "data:aws_iam_policy_document.role" && p.key == STATEMENT_WILDCARD_KEY
+        }));
     }
 }

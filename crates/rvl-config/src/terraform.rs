@@ -219,12 +219,15 @@ enum Tok {
     Heredoc(String),
 }
 
-fn tokenize(src: &str) -> Vec<Tok> {
+/// The tokens of `src`, each with the byte span of its source text.
+fn tokenize(src: &str) -> (Vec<Tok>, Vec<(usize, usize)>) {
     let mut toks = Vec::new();
+    let mut spans = Vec::new();
     let b = src.as_bytes();
     let mut i = 0;
     while i < b.len() {
         let c = b[i] as char;
+        let (at, n) = (i, toks.len());
         match c {
             '\n' => {
                 toks.push(Tok::Newline);
@@ -287,8 +290,11 @@ fn tokenize(src: &str) -> Vec<Tok> {
                 i += 1;
             }
         }
+        if toks.len() > n {
+            spans.push((at, i.min(b.len())));
+        }
     }
-    toks
+    (toks, spans)
 }
 
 /// Scan a quoted string starting AFTER the opening quote; returns the token
@@ -392,8 +398,9 @@ pub(crate) enum Value {
     /// A heredoc's body.
     Heredoc(String),
     /// Anything needing evaluation: templates, functions, other references,
-    /// lists, heredocs, operators. Never resolved, never guessed.
-    Expr,
+    /// lists, heredocs, operators. Never resolved, never guessed. Holds its
+    /// source text, so a reader can see what it refers to.
+    Expr(String),
 }
 
 /// A JSON-shaped document: the argument of `jsonencode(...)`, or a policy
@@ -420,12 +427,14 @@ pub(crate) struct Block {
     pub(crate) body: Vec<Item>,
 }
 
-struct Parser {
+struct Parser<'a> {
+    src: &'a str,
     toks: Vec<Tok>,
+    spans: Vec<(usize, usize)>,
     i: usize,
 }
 
-impl Parser {
+impl Parser<'_> {
     fn peek(&self) -> Option<&Tok> {
         self.toks.get(self.i)
     }
@@ -504,7 +513,18 @@ impl Parser {
         )
     }
 
+    /// One value; an expression keeps the source text of its tokens.
     fn parse_value(&mut self) -> Value {
+        let first = self.i;
+        match self.parse_value_inner() {
+            Value::Expr(_) if self.i > first => {
+                Value::Expr(self.src[self.spans[first].0..self.spans[self.i - 1].1].to_string())
+            }
+            v => v,
+        }
+    }
+
+    fn parse_value_inner(&mut self) -> Value {
         let candidate = match self.peek() {
             Some(Tok::Str { template, .. }) => {
                 let template = *template;
@@ -512,7 +532,7 @@ impl Parser {
                     unreachable!()
                 };
                 if template {
-                    Value::Expr
+                    Value::Expr(String::new())
                 } else {
                     Value::Lit(value)
                 }
@@ -539,10 +559,10 @@ impl Parser {
                         };
                         Value::VarRef(name)
                     } else {
-                        Value::Expr
+                        Value::Expr(String::new())
                     }
                 } else {
-                    Value::Expr
+                    Value::Expr(String::new())
                 }
             }
             Some(Tok::Heredoc(_)) => {
@@ -566,7 +586,7 @@ impl Parser {
                 } else {
                     // More than one argument: skip to the call's `)`.
                     self.consume_list();
-                    Value::Expr
+                    Value::Expr(String::new())
                 }
             }
             Some(Tok::Punct('{')) => {
@@ -577,11 +597,11 @@ impl Parser {
                 self.bump();
                 self.parse_list()
             }
-            _ => Value::Expr,
+            _ => Value::Expr(String::new()),
         };
-        if matches!(candidate, Value::Expr) || !self.at_value_end() {
+        if matches!(candidate, Value::Expr(_)) || !self.at_value_end() {
             self.consume_expr();
-            return Value::Expr;
+            return Value::Expr(String::new());
         }
         candidate
     }
@@ -606,16 +626,16 @@ impl Parser {
                     };
                     if !matches!(self.peek(), Some(Tok::Punct('='))) {
                         self.skip_balanced_brace();
-                        return Value::Expr;
+                        return Value::Expr(String::new());
                     }
                     self.bump();
                     let v = self.parse_value();
                     attrs.push((key, v));
                 }
-                None => return Value::Expr,
+                None => return Value::Expr(String::new()),
                 _ => {
                     self.skip_balanced_brace();
-                    return Value::Expr;
+                    return Value::Expr(String::new());
                 }
             }
         }
@@ -644,7 +664,7 @@ impl Parser {
                 },
                 _ => {
                     self.consume_list();
-                    return Value::Expr;
+                    return Value::Expr(String::new());
                 }
             };
             items.push(lit);
@@ -658,7 +678,7 @@ impl Parser {
                 Some(Tok::Punct(']')) => {}
                 _ => {
                     self.consume_list();
-                    return Value::Expr;
+                    return Value::Expr(String::new());
                 }
             }
         }
@@ -837,11 +857,40 @@ impl Parser {
 }
 
 pub(crate) fn parse_file(src: &str) -> Result<Vec<Item>, ()> {
+    let (toks, spans) = tokenize(src);
     Parser {
-        toks: tokenize(src),
+        src,
+        toks,
+        spans,
         i: 0,
     }
     .parse_body(true)
+}
+
+/// The source text of each item of a list expression, or `None` when
+/// `text` is no list.
+pub(crate) fn list_items(text: &str) -> Option<Vec<&str>> {
+    let (toks, spans) = tokenize(text);
+    let (first, last) = (toks.first()?, toks.last()?);
+    if *first != Tok::Punct('[') || *last != Tok::Punct(']') || toks.len() < 2 {
+        return None;
+    }
+    let mut items = Vec::new();
+    let (mut depth, mut start) = (0usize, None);
+    for (t, &(from, to)) in toks.iter().zip(&spans).take(toks.len() - 1).skip(1) {
+        match t {
+            Tok::Punct(',') | Tok::Newline if depth == 0 => {
+                items.extend(start.take().map(|s: (usize, usize)| &text[s.0..s.1]));
+                continue;
+            }
+            Tok::Punct('(') | Tok::Punct('[') | Tok::Punct('{') => depth += 1,
+            Tok::Punct(')') | Tok::Punct(']') | Tok::Punct('}') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        start = Some((start.map_or(from, |s| s.0), to));
+    }
+    items.extend(start.map(|s| &text[s.0..s.1]));
+    Some(items)
 }
 
 // --- the per-directory model ---
