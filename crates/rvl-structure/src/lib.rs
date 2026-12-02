@@ -21,6 +21,9 @@
 //! service, a tool or a library, for the rules that block only in a service:
 //! RC-027 and RC-040 violate only in a repository read as a service.
 //!
+//! [`ingress_limits`] reads whether a deployed service limits or sheds what
+//! it accepts, for RC-069.
+//!
 //! Privacy: facts are shape-only — file names, counts, and presence booleans.
 //! Content is read locally to detect markers (a `#[cfg(test)]` attribute, a
 //! coverage key in a config) but no source text is ever stored in the facts.
@@ -31,6 +34,7 @@ use std::path::Path;
 
 mod error_reporting;
 mod golden_signals;
+mod ingress_limits;
 mod inventory;
 mod makefile;
 mod policy;
@@ -41,6 +45,7 @@ mod synthetic_monitoring;
 mod terraform_state;
 
 pub use golden_signals::GoldenSignalsFacts;
+pub use ingress_limits::{IngressLimitsFacts, LIMITER_VOCABULARY};
 pub use inventory::inventory;
 pub use policy::PolicyFacts;
 pub use repo_kind::{in_service_code, repo_kind, RepoKind, RepoKindFacts};
@@ -258,6 +263,9 @@ pub struct RepoStructure {
     /// Synthetic monitoring facts (RC-002).
     #[serde(default)]
     pub synthetic_monitoring: SyntheticMonitoringFacts,
+    /// Ingress rate-limit and load-shedding facts (RC-069).
+    #[serde(default)]
+    pub ingress_limits: IngressLimitsFacts,
     /// Repo-relative paths of non-test source files that start a listening
     /// server, outside test, example, tool and vendored directories: at most
     /// [`repo_kind::MAX_EVIDENCE`], since one is enough.
@@ -303,6 +311,7 @@ impl Default for RepoStructure {
             terraform_state: TerraformStateFacts::default(),
             policy: PolicyFacts::default(),
             synthetic_monitoring: SyntheticMonitoringFacts::default(),
+            ingress_limits: IngressLimitsFacts::default(),
             server_entry_points: Vec::new(),
             sast: SastFacts::default(),
             production_sources: None,
@@ -384,7 +393,7 @@ pub struct StructureFinding {
 /// YYYY-MM-DD (it dates only RC-006's advisory staleness note). Deterministic,
 /// no model calls. Always returns one finding per control, in stable order:
 /// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052, RC-016,
-/// RC-049, RC-045, RC-002.
+/// RC-049, RC-045, RC-002, RC-069.
 ///
 /// Abstention philosophy, matching the call-site scanner: an absence is a
 /// decidable negative only when the walk was complete AND absence is
@@ -406,6 +415,7 @@ pub fn evaluate(facts: &RepoStructure, today: &str) -> Vec<StructureFinding> {
         policy::evaluate_policy_as_code(facts),
         policy::evaluate_approved_registry(facts),
         synthetic_monitoring::evaluate(facts),
+        ingress_limits::evaluate(facts),
     ]
 }
 

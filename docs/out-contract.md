@@ -238,7 +238,7 @@ The orchestrator uses it to:
     lane did not run.
 - `structure` is the repo-structure lane: one eval row per control (RC-033,
   RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052, RC-016, RC-049,
-  RC-045, RC-002) in that order, with
+  RC-045, RC-002, RC-069) in that order, with
   the same five fields as a `sites` row and no `scope`: a row is about the
   repository, not about a file. `site_id` is always `repo`, because the lane
   judges the repository and not a location, so `class`
@@ -336,6 +336,11 @@ The orchestrator uses it to:
   runs a synthetic or uptime check against it. It reads the record's
   `synthetic_monitoring` facts: `sample_repository` is a string or null, and
   every other value is a list of repo-relative paths.
+  The `RC-069` row reports whether a deployed service limits or sheds the
+  traffic it accepts. It reads the record's `ingress_limits` facts:
+  `unix_socket_only` is a boolean, `limiter_files` an integer count,
+  `repository_token` a string or null, and every other value a list of
+  repo-relative paths.
 - `config_sites` is the config lane, one row per setting it read, whatever
   the verdict: the sites behind the `coverage.config.by_key` counts, so a
   consumer can sample them. The rows are pre-waiver engine truth. When no

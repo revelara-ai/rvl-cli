@@ -195,6 +195,18 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("kubernetes", "pod.termination-grace-period-seconds"),
     judged("kubernetes", "pod.topology-spread-constraints"),
     judged("kubernetes", "pod.zone-pin.count"),
+    vocabulary_only(
+        "kubernetes",
+        "rbac.binding.role-ref",
+        "a guard predicate: the kind and name of the role a binding grants",
+    ),
+    judged("kubernetes", "rbac.binding.subject-kinds"),
+    vocabulary_only(
+        "kubernetes",
+        "rbac.role.bound-to-service-account",
+        "a guard predicate: a binding of the repository grants the role to a ServiceAccount",
+    ),
+    judged("kubernetes", "rbac.role.wildcard"),
     judged("kubernetes", "scaledobject.cooldown-period"),
     judged("kubernetes", "workload.database.backup-tool"),
     judged("kubernetes", "workload.database.wal-archive-tool"),
@@ -292,6 +304,11 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     ),
     judged("terraform", "resource.aws_db_instance.multi_az"),
     judged("terraform", "resource.aws_db_instance.point-in-time-recovery"),
+    vocabulary_only(
+        "terraform",
+        "resource.aws_iam.policy-use",
+        "a guard predicate: what the policy is granted to, or what refers to a policy document",
+    ),
     judged("terraform", "resource.aws_iam.statement-wildcard"),
     judged("terraform", "resource.aws_iam_access_key.declared"),
     judged("terraform", "resource.aws_iam_access_key.static-credential"),
@@ -314,6 +331,16 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged(
         "terraform",
         "resource.google_container_node_pool.node_locations-count",
+    ),
+    vocabulary_only(
+        "terraform",
+        "resource.google_container_node_pool.workload-identity",
+        "a guard predicate: a file of the node pool's module sets up Workload Identity",
+    ),
+    vocabulary_only(
+        "terraform",
+        "resource.google_iam.member-kind",
+        "a guard predicate: the kind of member an IAM grant names",
     ),
     judged("terraform", "resource.google_iam.role-class"),
     judged(
@@ -499,6 +526,7 @@ mod tests {
                 include_str!("kubernetes/manifest.rs"),
             ),
             ("kubernetes/mod.rs", include_str!("kubernetes/mod.rs")),
+            ("kubernetes/rbac.rs", include_str!("kubernetes/rbac.rs")),
             (
                 "kubernetes/release.rs",
                 include_str!("kubernetes/release.rs"),
@@ -693,9 +721,9 @@ mod tests {
         assert_eq!(q.emitted, EMITTED_KEYS.len());
         assert_eq!(q.keys.len(), q.emitted);
         assert_eq!(q.specced, 2);
-        // Three terraform raw-identity keys, fourteen guard predicates, and the
+        // Three terraform raw-identity keys, nineteen guard predicates, and the
         // liveness probe path.
-        assert_eq!(q.vocabulary_only, 18);
+        assert_eq!(q.vocabulary_only, 23);
         assert_eq!(q.specced + q.mint_queue + q.vocabulary_only, q.emitted);
         let row = q.keys.iter().find(|r| r.key == "module.version-pin");
         assert!(
