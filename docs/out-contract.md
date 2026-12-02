@@ -237,7 +237,8 @@ The orchestrator uses it to:
     It mirrors the `structure:` line of the COVERAGE block. Null when the
     lane did not run.
 - `structure` is the repo-structure lane: one eval row per control (RC-033,
-  RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052, RC-016) in that order, with
+  RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052, RC-016, RC-049,
+  RC-045) in that order, with
   the same five fields as a `sites` row and no `scope`: a row is about the
   repository, not about a file. `site_id` is always `repo`, because the lane
   judges the repository and not a location, so `class`
@@ -325,6 +326,12 @@ The orchestrator uses it to:
   repository that is not read as a service, with no chart or workload in a
   production path, with no metrics library in service source, or whose name
   marks it sample material.
+  The `RC-049` row reports whether a repository that delivers Kubernetes
+  workloads defines admission policy as code, and the `RC-045` row whether
+  such a repository restricts the image registries its workloads may use.
+  Both read the record's `policy` facts: each `k8s.` and `repo.` value is an
+  integer count or a boolean, and `workload_paths` and `policy_paths` are
+  lists of repo-relative paths.
 - `config_sites` is the config lane, one row per setting it read, whatever
   the verdict: the sites behind the `coverage.config.by_key` counts, so a
   consumer can sample them. The rows are pre-waiver engine truth. When no

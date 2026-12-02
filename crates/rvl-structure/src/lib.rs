@@ -33,6 +33,7 @@ mod error_reporting;
 mod golden_signals;
 mod inventory;
 mod makefile;
+mod policy;
 mod repo_kind;
 mod runbooks;
 mod sast;
@@ -40,6 +41,7 @@ mod terraform_state;
 
 pub use golden_signals::GoldenSignalsFacts;
 pub use inventory::inventory;
+pub use policy::PolicyFacts;
 pub use repo_kind::{in_service_code, repo_kind, RepoKind, RepoKindFacts};
 pub use sast::{OnFailure, PrPath, SastFacts, SastStep};
 pub use terraform_state::{TerraformRoot, TerraformStateFacts};
@@ -248,6 +250,9 @@ pub struct RepoStructure {
     /// Terraform state facts (RC-016).
     #[serde(default)]
     pub terraform_state: TerraformStateFacts,
+    /// Admission-policy facts (RC-049, RC-045).
+    #[serde(default)]
+    pub policy: PolicyFacts,
     /// Repo-relative paths of non-test source files that start a listening
     /// server, outside test, example, tool and vendored directories: at most
     /// [`repo_kind::MAX_EVIDENCE`], since one is enough.
@@ -291,6 +296,7 @@ impl Default for RepoStructure {
             error_reporting: ErrorReportingFacts::default(),
             golden_signals: GoldenSignalsFacts::default(),
             terraform_state: TerraformStateFacts::default(),
+            policy: PolicyFacts::default(),
             server_entry_points: Vec::new(),
             sast: SastFacts::default(),
             production_sources: None,
@@ -371,7 +377,8 @@ pub struct StructureFinding {
 /// Map structure facts to per-control verdicts, `today` the scan date as
 /// YYYY-MM-DD (it dates only RC-006's advisory staleness note). Deterministic,
 /// no model calls. Always returns one finding per control, in stable order:
-/// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052, RC-016.
+/// RC-033, RC-057, RC-034, RC-070, RC-006, RC-027, RC-040, RC-052, RC-016,
+/// RC-049, RC-045.
 ///
 /// Abstention philosophy, matching the call-site scanner: an absence is a
 /// decidable negative only when the walk was complete AND absence is
@@ -390,6 +397,8 @@ pub fn evaluate(facts: &RepoStructure, today: &str) -> Vec<StructureFinding> {
         sast::evaluate(facts),
         golden_signals::evaluate(facts),
         terraform_state::evaluate(facts),
+        policy::evaluate_policy_as_code(facts),
+        policy::evaluate_approved_registry(facts),
     ]
 }
 
