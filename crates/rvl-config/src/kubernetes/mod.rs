@@ -39,6 +39,7 @@
 //! image PIN SHAPE (`digest`/`tag`/`latest`), never the image reference;
 //! sightings are identity + count, structurally (audited in lib.rs tests).
 
+pub mod autoscaling;
 pub mod helm;
 pub mod kustomize;
 pub mod manifest;
@@ -147,6 +148,7 @@ impl ConfigRetriever for Kubernetes {
             out.unparseable += got.unparseable;
             out.sightings.extend(got.sightings);
         }
+        autoscaling::retrieve(root, snapshot_id, &mut out);
         out
     }
 }
