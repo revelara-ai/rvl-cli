@@ -39,16 +39,19 @@
 //! image PIN SHAPE (`digest`/`tag`/`latest`), never the image reference;
 //! sightings are identity + count, structurally (audited in lib.rs tests).
 
+pub mod autoscaling;
 pub mod helm;
 pub mod kustomize;
 pub mod manifest;
 pub mod rbac;
 pub mod release;
+pub mod workload_abstain;
 
 use crate::{ConfigRetriever, Retrieved};
 use release::RepoFacts;
 use std::collections::BTreeSet;
 use std::path::Path;
+use workload_abstain::Workloads;
 
 pub struct Kubernetes;
 
@@ -100,6 +103,7 @@ impl ConfigRetriever for Kubernetes {
             None,
             &BTreeSet::new(),
             &repo,
+            &Workloads::new(None),
             rel_path,
             contents,
             snapshot_id,
@@ -120,6 +124,7 @@ impl ConfigRetriever for Kubernetes {
             Some(root),
             &BTreeSet::new(),
             &RepoFacts::new(Some(root)),
+            &Workloads::new(Some(root)),
             rel_path,
             contents,
             snapshot_id,
@@ -142,12 +147,23 @@ impl ConfigRetriever for Kubernetes {
         let mut out = Retrieved::default();
         let bases = kustomize::referenced_bases(files);
         let repo = RepoFacts::new(Some(root));
+        let workloads = Workloads::new(Some(root));
         for (rel, contents) in files {
-            let got = dispatch(Some(root), &bases, &repo, rel, contents, snapshot_id);
+            let got = dispatch(
+                Some(root),
+                &bases,
+                &repo,
+                &workloads,
+                rel,
+                contents,
+                snapshot_id,
+            );
             out.packets.extend(got.packets);
+            out.predicates.extend(got.predicates);
             out.unparseable += got.unparseable;
             out.sightings.extend(got.sightings);
         }
+        autoscaling::retrieve(root, snapshot_id, &mut out);
         rbac::retrieve(Some(root), files, snapshot_id, &mut out);
         out
     }
@@ -173,11 +189,14 @@ fn core_group(api_version: &str) -> bool {
 /// behavior for test material. Sightings and parse failures still count.
 /// A kustomization in `bases` is rendered by the overlays that reference
 /// it, and emits nothing as it stands. The release facts carry the
-/// abstains of their own files ([`release::undecide_files`]).
+/// abstains of their own files ([`release::undecide_files`]). Teaching,
+/// tooling and test workloads, and the autoscaled request facts, are
+/// [`workload_abstain`]'s.
 fn dispatch(
     root: Option<&Path>,
     bases: &BTreeSet<String>,
     repo: &RepoFacts,
+    workloads: &Workloads,
     rel_path: &str,
     contents: &str,
     snapshot_id: &str,
@@ -191,6 +210,7 @@ fn dispatch(
     }
     got.packets
         .retain(|p| crate::non_production::path_token(&p.file_path).is_none());
+    workloads.apply(rel_path, contents, &mut got);
     release::undecide_files(root, &mut got);
     got
 }
@@ -729,7 +749,7 @@ mod tests {
             ("envs/dev2/api/deployment.yaml", flagged.clone()),
             ("clusters/stg/api.yaml", flagged.clone()),
             ("k8s/templates/api.yaml", flagged.clone()),
-            ("k8s/day-2/api.yaml", flagged.clone()),
+            ("k8s/02-setup/api.yaml", flagged.clone()),
             (
                 "k8s/api.yaml",
                 flagged.replace("name: api", "name: api-test1"),
@@ -761,12 +781,11 @@ mod tests {
             "ghcr.io/acme/api:latest",
             "  revisionHistoryLimit: 1\n",
         );
+        // A teaching repository emits no workload facts at all
+        // ([`workload_abstain`]).
         for repo in ["cloudworkshop", "kubernetes-handbook", "devops-bootcamp"] {
-            assert_eq!(
-                both_release_verdicts(repo, "k8s/api.yaml", &flagged),
-                [Abstain, Abstain],
-                "{repo}"
-            );
+            let rows = release_verdicts(repo, &[("k8s/api.yaml", flagged.as_str())]);
+            assert!(rows.is_empty(), "{repo}: {rows:?}");
         }
         assert_eq!(
             both_release_verdicts("payments", "k8s/api.yaml", &flagged),

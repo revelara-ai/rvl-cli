@@ -142,6 +142,7 @@ impl ConfigRetriever for Terraform {
             modules.extend(retrieve_dir(dir, &group, snapshot_id, &mut out));
         }
         let reusable = emit_module_kinds(&modules, snapshot_id, &mut out);
+        crate::kubernetes::autoscaling::retrieve_terraform(files, snapshot_id, &mut out);
         crate::kubernetes::rbac::terraform_guards(files, &mut out);
         gate_undeployed(root, &reusable, &mut out);
         out
