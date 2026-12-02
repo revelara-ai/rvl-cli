@@ -4,8 +4,8 @@
 
 use crate::sast::{self, SastFacts};
 use crate::{
-    error_reporting, golden_signals, policy, repo_kind, runbooks, synthetic_monitoring,
-    terraform_state,
+    error_reporting, golden_signals, ingress_limits, policy, repo_kind, runbooks,
+    synthetic_monitoring, terraform_state,
 };
 use crate::{
     CiScanFacts, EcosystemFacts, ManifestFacts, RepoStructure, RunbookFacts, ScannerClass,
@@ -272,6 +272,7 @@ pub fn inventory(root: &Path) -> RepoStructure {
         terraform_state: terraform_state::terraform_state(root),
         policy: policy::policy(root),
         synthetic_monitoring: synthetic_monitoring::synthetic_monitoring(root),
+        ingress_limits: ingress_limits::ingress_limits(root),
         server_entry_points: acc.servers,
         sast: acc.sast,
         production_sources: Some(acc.production_sources),
