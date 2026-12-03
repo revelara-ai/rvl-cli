@@ -1411,10 +1411,22 @@ pub fn humanize_bound_reason(
             // The library does bound it, which is still worth surfacing: a
             // multi-minute SDK default in a request path holds the worker for
             // that long before it ever returns.
-            DefaultBound::Seconds { seconds } => format!(
+            DefaultBound::Seconds {
+                seconds,
+                attempts: 0 | 1,
+            } => format!(
                 "{verified}, so it falls back to the {class} default of {}, \
                  which is usually far too long for a request path",
                 humanize_seconds(seconds)
+            ),
+            // A library that retries by default multiplies the wait, and the
+            // total is what holds the worker.
+            DefaultBound::Seconds { seconds, attempts } => format!(
+                "{verified}, so it falls back to the {class} default of {} per attempt, \
+                 and the library makes {attempts} attempts by default, so it can wait about {} \
+                 in all, which is usually far too long for a request path",
+                humanize_seconds(seconds),
+                humanize_seconds(default_bound.total_seconds().unwrap_or(seconds))
             ),
         }
     } else if reason == "no bound found and the search was truncated" {
@@ -1664,7 +1676,10 @@ mod humanize_tests {
             "openai.OpenAI",
             "create",
             COMPLETE,
-            DefaultBound::Seconds { seconds: 600.0 },
+            DefaultBound::Seconds {
+                seconds: 600.0,
+                attempts: 1,
+            },
         );
         assert_eq!(
             s,
@@ -1674,6 +1689,29 @@ mod humanize_tests {
              request path"
         );
         assert!(!s.contains("hang indefinitely"), "{s}");
+    }
+
+    /// A library that retries by default can wait several times its
+    /// per-attempt default; the sentence names both figures.
+    #[test]
+    fn a_default_with_several_attempts_states_the_total_wait() {
+        let s = humanize_bound_reason(
+            "acme.Client",
+            "send",
+            COMPLETE,
+            DefaultBound::Seconds {
+                seconds: 600.0,
+                attempts: 3,
+            },
+        );
+        assert_eq!(
+            s,
+            "acme.Client.send has no timeout or deadline — not at the call, not on a client \
+             or session it is built from, and not anywhere up the call chain, so it falls back \
+             to the acme.Client default of 600s (10m) per attempt, and the library makes 3 \
+             attempts by default, so it can wait about 1800s (30m) in all, which is usually \
+             far too long for a request path"
+        );
     }
 
     #[test]
