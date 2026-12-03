@@ -81,7 +81,12 @@ pub enum DefaultBound {
         seconds: f64,
         /// How many attempts the library makes by default. Absent reads as 1,
         /// and 1 is not written, so caches without the key are unchanged.
-        #[serde(default = "one", skip_serializing_if = "is_one")]
+        /// 0 is rejected: a call is attempted at least once.
+        #[serde(
+            default = "one",
+            skip_serializing_if = "is_one",
+            deserialize_with = "at_least_one_attempt"
+        )]
         attempts: u32,
     },
 }
@@ -92,6 +97,19 @@ fn one() -> u32 {
 
 fn is_one(n: &u32) -> bool {
     *n == 1
+}
+
+fn at_least_one_attempt<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let n = u32::deserialize(deserializer)?;
+    if n == 0 {
+        return Err(serde::de::Error::custom(
+            "attempts must be at least 1, got 0",
+        ));
+    }
+    Ok(n)
 }
 
 impl DefaultBound {
@@ -3230,5 +3248,14 @@ mod tests {
         assert!(!one.contains("attempts"), "{one}");
         assert_eq!(DefaultBound::None.total_seconds(), None);
         assert_eq!(DefaultBound::Unknown.total_seconds(), None);
+    }
+
+    #[test]
+    fn zero_default_attempts_fail_to_deserialize() {
+        let err = serde_json::from_str::<DefaultBound>(
+            r#"{"kind":"seconds","seconds":600,"attempts":0}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("attempts"), "{err}");
     }
 }
