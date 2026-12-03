@@ -453,7 +453,7 @@ fn config_evidence(
         ));
     }
     let default = match s.default_bound {
-        DefaultBound::Seconds { seconds } => Some(seconds),
+        DefaultBound::Seconds { seconds, .. } => Some(seconds),
         _ => None,
     };
     let mut set = field_evidence(s, constructions);
@@ -2014,7 +2014,10 @@ mod tests {
         // the spec says so in `default_bound` rather than in prose.
         let mut by_default = http_client_cfg(Bounds::WholeCall, &[]);
         by_default.type_name = "System.Net.Http.HttpClient".into();
-        by_default.default_bound = DefaultBound::Seconds { seconds: 100.0 };
+        by_default.default_bound = DefaultBound::Seconds {
+            seconds: 100.0,
+            attempts: 1,
+        };
         let mut s = http_do_site("new HttpClient()");
         s.client_type = "System.Net.Http.HttpClient".into();
         s.client_construction[0].symbol = "System.Net.Http.HttpClient".into();

@@ -77,8 +77,50 @@ pub enum DefaultBound {
     Unknown,
     None,
     Seconds {
+        /// The default bound on one attempt.
         seconds: f64,
+        /// How many attempts the library makes by default. Absent reads as 1,
+        /// and 1 is not written, so caches without the key are unchanged.
+        /// 0 is rejected: a call is attempted at least once.
+        #[serde(
+            default = "one",
+            skip_serializing_if = "is_one",
+            deserialize_with = "at_least_one_attempt"
+        )]
+        attempts: u32,
     },
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
+}
+
+fn at_least_one_attempt<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let n = u32::deserialize(deserializer)?;
+    if n == 0 {
+        return Err(serde::de::Error::custom(
+            "attempts must be at least 1, got 0",
+        ));
+    }
+    Ok(n)
+}
+
+impl DefaultBound {
+    /// The longest a call relying on the default can wait across all of its
+    /// default attempts; `None` when the library declares no default.
+    pub fn total_seconds(&self) -> Option<f64> {
+        match *self {
+            DefaultBound::Seconds { seconds, attempts } => Some(seconds * f64::from(attempts)),
+            _ => None,
+        }
+    }
 }
 
 /// WHY a call blocks: because bounding it was forgotten, or because waiting
@@ -1644,7 +1686,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             by_default.default_bound,
-            DefaultBound::Seconds { seconds: 100.0 }
+            DefaultBound::Seconds {
+                seconds: 100.0,
+                attempts: 1,
+            }
         );
     }
 
@@ -1720,7 +1765,10 @@ mod tests {
         // A library default IS a named bound: constructing the type is the
         // evidence (System.Net.Http.HttpClient's 100s).
         let mut by_default = cfg(Bounds::WholeCall, Scope::ThisClient, &[], false);
-        by_default.default_bound = DefaultBound::Seconds { seconds: 100.0 };
+        by_default.default_bound = DefaultBound::Seconds {
+            seconds: 100.0,
+            attempts: 1,
+        };
         assert!(!by_default.names_no_bounding_field());
         // "Applies no default" without a field is still nothing to check.
         let mut no_default = cfg(Bounds::WholeCall, Scope::ThisClient, &[], false);
@@ -2352,7 +2400,10 @@ mod tests {
                 .api(&("openai.OpenAI".into(), "create".into()))
                 .unwrap()
                 .default_bound,
-            DefaultBound::Seconds { seconds: 600.0 },
+            DefaultBound::Seconds {
+                seconds: 600.0,
+                attempts: 1,
+            },
             "openai 3.1.0 ships DEFAULT_TIMEOUT read=600"
         );
         assert_eq!(
@@ -2396,16 +2447,25 @@ mod tests {
         let mut base = SpecCache::from_file(mk(0.7, DefaultBound::None));
         base.merge(SpecCache::from_file(mk(
             0.95,
-            DefaultBound::Seconds { seconds: 600.0 },
+            DefaultBound::Seconds {
+                seconds: 600.0,
+                attempts: 1,
+            },
         )));
         assert_eq!(
             base.api(&("t".into(), "Do".into())).unwrap().default_bound,
-            DefaultBound::Seconds { seconds: 600.0 }
+            DefaultBound::Seconds {
+                seconds: 600.0,
+                attempts: 1,
+            }
         );
         base.merge(SpecCache::from_file(mk(0.5, DefaultBound::Unknown)));
         assert_eq!(
             base.api(&("t".into(), "Do".into())).unwrap().default_bound,
-            DefaultBound::Seconds { seconds: 600.0 },
+            DefaultBound::Seconds {
+                seconds: 600.0,
+                attempts: 1,
+            },
             "a lower-confidence spec never displaces the winner's default bound"
         );
     }
@@ -3155,5 +3215,47 @@ mod tests {
         }));
         assert_eq!(c.api_count(), 1);
         assert_eq!(c.config_count(), 1);
+    }
+
+    #[test]
+    fn default_attempts_read_as_one_and_round_trip() {
+        let absent: DefaultBound =
+            serde_json::from_str(r#"{"kind":"seconds","seconds":600}"#).unwrap();
+        assert_eq!(
+            absent,
+            DefaultBound::Seconds {
+                seconds: 600.0,
+                attempts: 1,
+            }
+        );
+        assert_eq!(absent.total_seconds(), Some(600.0));
+
+        let three: DefaultBound =
+            serde_json::from_str(r#"{"kind":"seconds","seconds":600,"attempts":3}"#).unwrap();
+        assert_eq!(
+            three,
+            DefaultBound::Seconds {
+                seconds: 600.0,
+                attempts: 3,
+            }
+        );
+        assert_eq!(three.total_seconds(), Some(1800.0));
+        assert!(serde_json::to_string(&three)
+            .unwrap()
+            .contains(r#""attempts":3"#));
+
+        let one = serde_json::to_string(&absent).unwrap();
+        assert!(!one.contains("attempts"), "{one}");
+        assert_eq!(DefaultBound::None.total_seconds(), None);
+        assert_eq!(DefaultBound::Unknown.total_seconds(), None);
+    }
+
+    #[test]
+    fn zero_default_attempts_fail_to_deserialize() {
+        let err = serde_json::from_str::<DefaultBound>(
+            r#"{"kind":"seconds","seconds":600,"attempts":0}"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("attempts"), "{err}");
     }
 }
