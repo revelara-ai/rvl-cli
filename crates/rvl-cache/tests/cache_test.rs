@@ -174,6 +174,37 @@ fn newer_schema_keeps_current_and_emits_one_hint() {
     assert_eq!(loaded.envelope.content_version, "2026-07-29.1");
 }
 
+/// Schema 2 installs, and a schema 1 cache still installs and loads as
+/// before: the server keeps serving schema 1 until this release is out.
+#[test]
+fn schema_1_and_schema_2_both_install_and_load() {
+    let k = keys();
+    let (_d, s) = store();
+    let v1 = envelope_bytes(1, "2026-07-29.1");
+    let v2 = envelope_bytes(2, "2026-07-30.1");
+    assert!(matches!(
+        s.install(&v1, &sign_b64(&k, &v1), &k.keyset),
+        SyncOutcome::Installed { .. }
+    ));
+    let loaded = s.load(&k.keyset, "2026-07-30").unwrap();
+    assert_eq!(loaded.envelope.schema, 1);
+    assert!(loaded.upgrade_hint.is_none());
+
+    assert!(matches!(
+        s.install(&v2, &sign_b64(&k, &v2), &k.keyset),
+        SyncOutcome::Installed { .. }
+    ));
+    let loaded = s.load(&k.keyset, "2026-07-30").unwrap();
+    assert_eq!(loaded.envelope.schema, 2);
+    assert_eq!(loaded.source, LoadSource::Current);
+
+    let v3 = envelope_bytes(3, "2026-07-31.1");
+    assert!(matches!(
+        s.install(&v3, &sign_b64(&k, &v3), &k.keyset),
+        SyncOutcome::SchemaTooNew { .. }
+    ));
+}
+
 // --- staleness ---
 
 #[test]

@@ -123,6 +123,53 @@ impl DefaultBound {
     }
 }
 
+/// What an API does with no explicit bound, measured for ONE package at ONE
+/// exact version: an entry of [`ApiSpec::default_bounds`].
+///
+/// A library's default can change between releases, so a value measured on
+/// one version says nothing about another. The package is spelled as the
+/// ecosystem's lockfile spells it (`requests`, `github.com/jackc/pgx/v4`), or
+/// `std` for the standard library; the version is one exact version, spelled
+/// as the lockfile spells it (`2.34.2`, `v4.18.3`, the CPython minor `3.14`,
+/// the Go release `go1.26.8`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VersionedDefaultBound {
+    pub package: String,
+    pub version: String,
+    /// Never [`DefaultBound::Unknown`] as served: unknown means there is no
+    /// entry. One that arrives anyway is skipped, never applied.
+    #[serde(flatten)]
+    pub bound: DefaultBound,
+}
+
+/// The version of one package a repository locks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LockedVersion {
+    /// Nothing in the repository names the version.
+    Unknown,
+    One(String),
+    /// The repository locks more than one version, so no single default is
+    /// the one its calls get.
+    Several(Vec<String>),
+}
+
+/// The default bound of an API for the version a repository locks.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VersionedDefault {
+    /// The entry whose package and version equal the locked version.
+    Measured {
+        package: String,
+        version: String,
+        bound: DefaultBound,
+    },
+    /// No entry for what the repository locks. Another version's value is
+    /// never applied in its place.
+    NotMeasured {
+        package: String,
+        locked: LockedVersion,
+    },
+}
+
 /// WHY a call blocks: because bounding it was forgotten, or because waiting
 /// IS the job.
 ///
@@ -308,6 +355,13 @@ pub struct ApiSpec {
     /// library behaviour nobody verified.
     #[serde(default)]
     pub default_bound: DefaultBound,
+    /// The default bound per package and exact version (envelope schema 2).
+    /// When it carries an entry, [`ApiSpec::default_bound`] is not read: see
+    /// [`ApiSpec::default_for`]. Empty, which schema 2 serves by omitting the
+    /// key, means not measured for any version; a schema 1 cache never
+    /// carries it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub default_bounds: Vec<VersionedDefaultBound>,
     /// Whether blocking here is the POINT of the call.
     /// Serde-defaulted to [`BlockingIntent::Incidental`]: every cache
     /// predating the field parses unchanged and keeps reporting exactly what
@@ -364,6 +418,53 @@ pub struct CapacityArg {
 }
 
 impl ApiSpec {
+    /// The default bound for the version the repository locks, read from
+    /// [`ApiSpec::default_bounds`]. `locked` answers the locked version of a
+    /// package the entries name.
+    ///
+    /// `None` when the spec carries no entry, which is every spec of a schema
+    /// 1 cache: the caller reads [`ApiSpec::default_bound`] as before. With
+    /// entries, only the one whose package and version equal the locked
+    /// version applies; an unknown version, a version no entry names, or two
+    /// locked versions are [`VersionedDefault::NotMeasured`].
+    pub fn default_for(&self, locked: impl Fn(&str) -> LockedVersion) -> Option<VersionedDefault> {
+        let entries: Vec<&VersionedDefaultBound> = self
+            .default_bounds
+            .iter()
+            .filter(|e| e.bound != DefaultBound::Unknown)
+            .collect();
+        let mut packages: Vec<&str> = Vec::new();
+        for e in &entries {
+            if !packages.contains(&e.package.as_str()) {
+                packages.push(&e.package);
+            }
+        }
+        // One package per spec is the usual case. With several, the one the
+        // repository locks is the one its calls run.
+        let looked: Vec<(&str, LockedVersion)> = packages.iter().map(|p| (*p, locked(p))).collect();
+        let (package, version) = looked
+            .iter()
+            .find(|(_, v)| *v != LockedVersion::Unknown)
+            .or_else(|| looked.first())?
+            .clone();
+        if let LockedVersion::One(v) = &version {
+            if let Some(e) = entries
+                .iter()
+                .find(|e| e.package == package && e.version == *v)
+            {
+                return Some(VersionedDefault::Measured {
+                    package: package.to_string(),
+                    version: v.clone(),
+                    bound: e.bound,
+                });
+            }
+        }
+        Some(VersionedDefault::NotMeasured {
+            package: package.to_string(),
+            locked: version,
+        })
+    }
+
     /// Whether `value` is a declared unbounded sentinel for this API.
     ///
     /// Comparison is trimmed and ASCII-case-insensitive, deliberately more
@@ -1538,6 +1639,7 @@ mod tests {
             site_kinds: vec![],
             unbounded_sentinels: vec![],
             default_bound: DefaultBound::Unknown,
+            default_bounds: vec![],
             blocking_intent: BlockingIntent::Incidental,
             family: None,
             capacity_arg: None,
@@ -2375,6 +2477,151 @@ mod tests {
         assert_eq!(spec.default_bound, DefaultBound::Unknown);
     }
 
+    /// A schema 2 spec: one measured default per package and exact version.
+    const SCHEMA_2: &str = r#"{"apis":[
+         {"type":"sdk.Client","method":"create","blocking":"yes","confidence":0.9,
+          "default_bounds":[
+            {"package":"sdk","version":"3.1.0","kind":"seconds","seconds":600,"attempts":3},
+            {"package":"sdk","version":"3.2.0","kind":"none"}]},
+         {"type":"subprocess","method":"run","blocking":"yes","confidence":0.9,
+          "default_bounds":[{"package":"std","version":"3.14","kind":"none"}]},
+         {"type":"sdk.Client","method":"close","blocking":"yes","confidence":0.9}],
+       "configs":[]}"#;
+
+    fn locked(version: &str) -> impl Fn(&str) -> LockedVersion + '_ {
+        move |_| LockedVersion::One(version.to_string())
+    }
+
+    #[test]
+    fn a_schema_2_spec_applies_the_entry_of_the_locked_version() {
+        let cache = SpecCache::load(SCHEMA_2).unwrap();
+        let spec = cache.api(&("sdk.Client".into(), "create".into())).unwrap();
+        assert_eq!(
+            spec.default_for(locked("3.1.0")),
+            Some(VersionedDefault::Measured {
+                package: "sdk".into(),
+                version: "3.1.0".into(),
+                bound: DefaultBound::Seconds {
+                    seconds: 600.0,
+                    attempts: 3
+                },
+            })
+        );
+        assert_eq!(
+            spec.default_for(locked("3.2.0")),
+            Some(VersionedDefault::Measured {
+                package: "sdk".into(),
+                version: "3.2.0".into(),
+                bound: DefaultBound::None,
+            })
+        );
+        // Schema 2 carries no unversioned value, so the old field is empty.
+        assert_eq!(spec.default_bound, DefaultBound::Unknown);
+    }
+
+    #[test]
+    fn another_locked_version_is_not_measured_and_borrows_no_value() {
+        let cache = SpecCache::load(SCHEMA_2).unwrap();
+        let spec = cache.api(&("sdk.Client".into(), "create".into())).unwrap();
+        // 3.1.1 is one patch away from a measured 3.1.0: still not measured.
+        assert_eq!(
+            spec.default_for(locked("3.1.1")),
+            Some(VersionedDefault::NotMeasured {
+                package: "sdk".into(),
+                locked: LockedVersion::One("3.1.1".into()),
+            })
+        );
+        assert_eq!(
+            spec.default_for(|_| LockedVersion::Unknown),
+            Some(VersionedDefault::NotMeasured {
+                package: "sdk".into(),
+                locked: LockedVersion::Unknown,
+            })
+        );
+        let two = LockedVersion::Several(vec!["3.1.0".into(), "3.2.0".into()]);
+        assert_eq!(
+            spec.default_for(|_| two.clone()),
+            Some(VersionedDefault::NotMeasured {
+                package: "sdk".into(),
+                locked: two.clone(),
+            })
+        );
+    }
+
+    #[test]
+    fn the_standard_library_is_keyed_on_std() {
+        let cache = SpecCache::load(SCHEMA_2).unwrap();
+        let spec = cache.api(&("subprocess".into(), "run".into())).unwrap();
+        let asked = std::cell::RefCell::new(Vec::new());
+        let got = spec.default_for(|p| {
+            asked.borrow_mut().push(p.to_string());
+            LockedVersion::One("3.14".into())
+        });
+        assert_eq!(asked.into_inner(), vec!["std".to_string()]);
+        assert!(matches!(
+            got,
+            Some(VersionedDefault::Measured {
+                bound: DefaultBound::None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_spec_without_entries_or_with_only_unknown_ones_falls_back() {
+        let cache = SpecCache::load(SCHEMA_2).unwrap();
+        let spec = cache.api(&("sdk.Client".into(), "close".into())).unwrap();
+        assert_eq!(spec.default_for(locked("3.1.0")), None);
+        let unknown = SpecCache::load(
+            r#"{"apis":[{"type":"t","method":"m","blocking":"yes","confidence":0.9,
+                 "default_bounds":[{"package":"p","version":"1","kind":"unknown"}]}],
+               "configs":[]}"#,
+        )
+        .unwrap();
+        let spec = unknown.api(&("t".into(), "m".into())).unwrap();
+        assert_eq!(spec.default_for(locked("1")), None);
+    }
+
+    #[test]
+    fn entries_win_over_an_unversioned_value_on_the_same_spec() {
+        let cache = SpecCache::load(
+            r#"{"apis":[{"type":"t","method":"m","blocking":"yes","confidence":0.9,
+                 "default_bound":{"kind":"seconds","seconds":30},
+                 "default_bounds":[{"package":"p","version":"1.0","kind":"none"}]}],
+               "configs":[]}"#,
+        )
+        .unwrap();
+        let spec = cache.api(&("t".into(), "m".into())).unwrap();
+        assert_eq!(
+            spec.default_for(locked("2.0")),
+            Some(VersionedDefault::NotMeasured {
+                package: "p".into(),
+                locked: LockedVersion::One("2.0".into()),
+            })
+        );
+    }
+
+    #[test]
+    fn a_schema_2_entry_round_trips() {
+        let entry = VersionedDefaultBound {
+            package: "github.com/jackc/pgx/v4".into(),
+            version: "v4.18.3".into(),
+            bound: DefaultBound::Seconds {
+                seconds: 5.0,
+                attempts: 1,
+            },
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        assert_eq!(
+            json,
+            r#"{"package":"github.com/jackc/pgx/v4","version":"v4.18.3","kind":"seconds","seconds":5.0}"#
+        );
+        assert_eq!(
+            serde_json::from_str::<VersionedDefaultBound>(&json).unwrap(),
+            entry
+        );
+    }
+
     #[test]
     fn the_three_default_bound_states_are_distinguishable_on_the_wire() {
         let cache = SpecCache::load(
@@ -2440,6 +2687,7 @@ mod tests {
         let mk = |confidence: f64, db: DefaultBound| SpecFile {
             apis: vec![ApiSpec {
                 default_bound: db,
+                default_bounds: vec![],
                 ..api(Blocking::Yes, confidence)
             }],
             ..Default::default()

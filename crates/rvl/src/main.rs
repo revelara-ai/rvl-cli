@@ -940,10 +940,16 @@ fn report(outcome: &SyncOutcome) -> ExitCode {
 /// (counts, control) are not yet populated — they arrive from the corpus/
 /// judgment layer — so they default to empty and the ladder degrades to
 /// severity + coverage until that data flows.
+///
+/// `root` is the scanned repository, whose lockfiles give the version a
+/// per-version default is applied at. They are read once, and only when a
+/// spec measures its default per version.
 fn triage_to_findings(
     items: &[rvl_triage::TriagedItem],
     specs: Option<&rvl_spec::SpecCache>,
+    root: Option<&std::path::Path>,
 ) -> Vec<render::Finding> {
+    let locked = std::cell::OnceCell::new();
     items
         .iter()
         .map(|it| {
@@ -980,16 +986,18 @@ fn triage_to_findings(
                     short,
                     &ck.method,
                     &ck.reason,
-                    specs
-                        .and_then(|c| {
+                    library_default(
+                        specs.and_then(|c| {
                             // The engine's order: framework type, then client type.
                             [&ck.framework_type, &ck.client_type]
                                 .into_iter()
                                 .filter(|t| !t.is_empty())
                                 .find_map(|t| c.api(&(t.clone(), ck.method.clone())))
-                        })
-                        .map(|s| s.default_bound)
-                        .unwrap_or_default(),
+                        }),
+                        it.sites.first().or(it.example_sites.first()),
+                        root,
+                        &locked,
+                    ),
                 ),
                 disposition: it.disposition.clone(),
                 severity: it.severity.clone(),
@@ -1010,6 +1018,40 @@ fn triage_to_findings(
             }
         })
         .collect()
+}
+
+/// What the finding of a class may say about the library's own default.
+///
+/// A spec that measures its default per package version is applied only at
+/// the version the repository locks, read from the lockfiles of the site's
+/// language; any other outcome is not measured, and never another version's
+/// value. A spec without per-version entries (every spec of a schema 1 cache)
+/// gives its unversioned default as before.
+fn library_default(
+    spec: Option<&rvl_spec::ApiSpec>,
+    site: Option<&String>,
+    root: Option<&std::path::Path>,
+    locked: &std::cell::OnceCell<rvl_config::locked_versions::LockedVersions>,
+) -> render::LibraryDefault {
+    use rvl_config::locked_versions::{Ecosystem, LockedVersions};
+    use rvl_spec::{LockedVersion, VersionedDefault};
+    let Some(spec) = spec else {
+        return rvl_spec::DefaultBound::Unknown.into();
+    };
+    let ecosystem = site.and_then(|s| Ecosystem::of_path(s));
+    let versioned = spec.default_for(|package| match (ecosystem, root) {
+        (Some(eco), Some(root)) => locked
+            .get_or_init(|| LockedVersions::read(root))
+            .get(eco, package),
+        _ => LockedVersion::Unknown,
+    });
+    match versioned {
+        None => spec.default_bound.into(),
+        Some(VersionedDefault::Measured { bound, .. }) => bound.into(),
+        Some(VersionedDefault::NotMeasured { package, locked }) => {
+            render::LibraryDefault::NotMeasured { package, locked }
+        }
+    }
 }
 
 /// Stamp each ladder finding with its control's causal factor codes from the
@@ -4119,6 +4161,7 @@ mod construction_gate_tests {
         triage_to_findings(
             &construction_items(sites, &specs, added, root),
             Some(&specs),
+            root,
         )
     }
 
@@ -4936,7 +4979,7 @@ fn render_scan_output(
             coverage.abstain_other += 1;
         }
     }
-    let mut ladder_findings = triage_to_findings(items, specs);
+    let mut ladder_findings = triage_to_findings(items, specs, Some(path));
     // Repo-structure lane findings join the ladder (always Advisory) and the
     // persisted last-scan state, so explain/suppress resolve their ids too.
     ladder_findings.extend(structure.iter().cloned());
@@ -6634,7 +6677,7 @@ fn run_explain(
     if retrieved.is_none() {
         items.extend(content_items(path));
     }
-    let mut ladder_findings = triage_to_findings(&items, Some(&specs));
+    let mut ladder_findings = triage_to_findings(&items, Some(&specs), Some(path));
     ladder_findings.extend(resolve_structure_findings(retrieved, &stream.text, path));
     // Config-lane ids resolve here too: the fresh scan mirrors what the
     // ladder printed, config rows included.
@@ -6709,7 +6752,7 @@ fn run_suppress(
                 if retrieved.is_none() {
                     items.extend(content_items(scan_path));
                 }
-                let mut ladder_findings = triage_to_findings(&items, Some(&specs));
+                let mut ladder_findings = triage_to_findings(&items, Some(&specs), Some(scan_path));
                 ladder_findings.extend(resolve_structure_findings(
                     retrieved,
                     &stream.text,
@@ -9183,7 +9226,11 @@ mod tests {
             rvl_core::Verdict::Violates,
             "no bound anywhere".to_string(),
         )];
-        triage_to_findings(&rvl_triage::triage(&sites, &verdicts, judgments), None)
+        triage_to_findings(
+            &rvl_triage::triage(&sites, &verdicts, judgments),
+            None,
+            None,
+        )
     }
 
     // --- the ladder's sentence follows the spec's default bound ---
@@ -9208,7 +9255,7 @@ mod tests {
             "no bound anywhere and the search was complete".to_string(),
         )];
         let items = rvl_triage::triage(&sites, &verdicts, &[]);
-        let findings = triage_to_findings(&items, specs);
+        let findings = triage_to_findings(&items, specs, None);
         assert_eq!(findings.len(), 1);
         findings[0].description.clone()
     }
@@ -9266,6 +9313,202 @@ mod tests {
         );
         assert!(d.contains("far too long for a request path"), "{d}");
         assert!(!d.contains("hang indefinitely"), "{d}");
+    }
+
+    // --- a default measured per package version ---
+
+    /// A schema 2 cache: `sdk.Client.create` measured at sdk 3.1.0,
+    /// `subprocess.run` at CPython 3.14, `net/http.Client.Do` at go1.26.8.
+    const PER_VERSION: &str = r#"{"apis":[
+         {"type":"sdk.Client","method":"create","blocking":"yes","confidence":0.9,
+          "default_bounds":[{"package":"sdk","version":"3.1.0","kind":"seconds",
+                             "seconds":600,"attempts":3}]},
+         {"type":"subprocess","method":"run","blocking":"yes","confidence":0.9,
+          "default_bounds":[{"package":"std","version":"3.14","kind":"none"}]},
+         {"type":"net/http.Client","method":"Do","blocking":"yes","confidence":0.9,
+          "default_bounds":[{"package":"std","version":"go1.26.8","kind":"none"}]}],
+       "configs":[]}"#;
+
+    /// The finding sentence for one violating site at `file_path`, in a
+    /// repository holding `files`.
+    fn description_in_repo(
+        client_type: &str,
+        method: &str,
+        specs: &str,
+        file_path: &str,
+        files: &[(&str, &str)],
+    ) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        for (rel, contents) in files {
+            std::fs::write(dir.path().join(rel), contents).unwrap();
+        }
+        let specs = rvl_spec::SpecCache::load(specs).unwrap();
+        let sites = vec![rvl_core::Site {
+            file_path: file_path.into(),
+            line_number: 12,
+            client_type: client_type.into(),
+            method: method.into(),
+            ..Default::default()
+        }];
+        let verdicts = vec![(
+            sites[0].site_key(),
+            rvl_core::Verdict::Violates,
+            "no bound anywhere and the search was complete".to_string(),
+        )];
+        let items = rvl_triage::triage(&sites, &verdicts, &[]);
+        let findings = triage_to_findings(&items, Some(&specs), Some(dir.path()));
+        assert_eq!(findings.len(), 1);
+        findings[0].description.clone()
+    }
+
+    const UV_LOCK_310: &str = "[[package]]\nname = \"sdk\"\nversion = \"3.1.0\"\n";
+
+    #[test]
+    fn a_per_version_default_applies_at_the_locked_version() {
+        let d = description_in_repo(
+            "sdk.Client",
+            "create",
+            PER_VERSION,
+            "svc/app.py",
+            &[("uv.lock", UV_LOCK_310)],
+        );
+        assert!(d.contains("default of 600s (10m) per attempt"), "{d}");
+        assert!(d.contains("makes 3 attempts by default"), "{d}");
+    }
+
+    #[test]
+    fn another_locked_version_is_not_measured_and_shows_no_value() {
+        let d = description_in_repo(
+            "sdk.Client",
+            "create",
+            PER_VERSION,
+            "svc/app.py",
+            &[("requirements.txt", "sdk==3.2.0\n")],
+        );
+        assert!(
+            d.ends_with("the sdk.Client default is not measured for this version (sdk 3.2.0)"),
+            "{d}"
+        );
+        assert!(!d.contains("600s") && !d.contains("attempts"), "{d}");
+    }
+
+    #[test]
+    fn an_unknown_version_is_not_measured() {
+        let d = description_in_repo(
+            "sdk.Client",
+            "create",
+            PER_VERSION,
+            "svc/app.py",
+            &[("requirements.txt", "sdk>=3.0\n")],
+        );
+        assert!(
+            d.ends_with("not measured for this version (sdk, version unknown)"),
+            "{d}"
+        );
+        assert!(!d.contains("600s"), "{d}");
+    }
+
+    #[test]
+    fn two_locked_versions_of_one_package_apply_neither() {
+        let d = description_in_repo(
+            "sdk.Client",
+            "create",
+            PER_VERSION,
+            "svc/app.py",
+            &[
+                ("uv.lock", UV_LOCK_310),
+                ("requirements.txt", "sdk==3.2.0\n"),
+            ],
+        );
+        assert!(
+            d.contains("the repository locks more than one version of sdk (3.1.0, 3.2.0)"),
+            "{d}"
+        );
+        assert!(!d.contains("600s"), "{d}");
+    }
+
+    #[test]
+    fn the_python_standard_library_minor_from_python_version() {
+        let d = description_in_repo(
+            "subprocess",
+            "run",
+            PER_VERSION,
+            "svc/app.py",
+            &[(".python-version", "3.14.1\n")],
+        );
+        assert!(d.contains("applies no default of its own"), "{d}");
+        let other = description_in_repo(
+            "subprocess",
+            "run",
+            PER_VERSION,
+            "svc/app.py",
+            &[(".python-version", "3.13\n")],
+        );
+        assert!(
+            other.ends_with("not measured for this version (the standard library 3.13)"),
+            "{other}"
+        );
+    }
+
+    #[test]
+    fn the_python_standard_library_minor_from_a_dockerfile() {
+        let d = description_in_repo(
+            "subprocess",
+            "run",
+            PER_VERSION,
+            "svc/app.py",
+            &[(
+                "Dockerfile",
+                "FROM python:3.14-slim\nCMD [\"python\", \"app.py\"]\n",
+            )],
+        );
+        assert!(d.contains("applies no default of its own"), "{d}");
+    }
+
+    #[test]
+    fn the_go_standard_library_from_go_mod() {
+        let d = description_in_repo(
+            "net/http.Client",
+            "Do",
+            PER_VERSION,
+            "cmd/main.go",
+            &[(
+                "go.mod",
+                "module example.com/app\n\ngo 1.26\n\ntoolchain go1.26.8\n",
+            )],
+        );
+        assert!(d.contains("applies no default of its own"), "{d}");
+        // The same repository's Python minor is not the Go release.
+        let python = description_in_repo(
+            "subprocess",
+            "run",
+            PER_VERSION,
+            "svc/app.py",
+            &[("go.mod", "module example.com/app\n\ngo 1.26.8\n")],
+        );
+        assert!(
+            python.ends_with("(the standard library, version unknown)"),
+            "{python}"
+        );
+    }
+
+    #[test]
+    fn a_schema_1_spec_is_read_as_before_whatever_the_repository_locks() {
+        let schema_1 = r#"{"apis":[{"type":"sdk.Client","method":"create","blocking":"yes",
+             "confidence":0.9,"default_bound":{"kind":"seconds","seconds":600.0}}],
+           "configs":[]}"#;
+        let d = description_in_repo(
+            "sdk.Client",
+            "create",
+            schema_1,
+            "svc/app.py",
+            &[("requirements.txt", "sdk==9.9.9\n")],
+        );
+        assert!(
+            d.contains("falls back to the sdk.Client default of 600s"),
+            "{d}"
+        );
+        assert!(!d.contains("not measured"), "{d}");
     }
 
     // --- blocking by design, end to end ---
@@ -9333,7 +9576,7 @@ mod tests {
             .map(|(s, f)| (s.site_key(), f.verdict, f.reason.clone()))
             .collect();
         let items = rvl_triage::triage(&sites, &verdicts, &[]);
-        let rows: Vec<String> = triage_to_findings(&items, Some(&specs))
+        let rows: Vec<String> = triage_to_findings(&items, Some(&specs), None)
             .into_iter()
             .map(|f| f.description)
             .collect();
