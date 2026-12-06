@@ -10,7 +10,7 @@
 //!     incident citations, control, and fix. Invoked via `rvl explain`.
 
 use rvl_data::BIN;
-use rvl_spec::DefaultBound;
+use rvl_spec::{DefaultBound, LockedVersion};
 use std::fmt::Write as _;
 
 /// When to emit ANSI color. Auto honors NO_COLOR and a non-tty stdout.
@@ -1382,12 +1382,22 @@ fn trim_float(v: f64) -> String {
 /// unknown says only what was verified, [`DefaultBound::None`] licenses the
 /// strong "can hang indefinitely" claim, and [`DefaultBound::Seconds`] names
 /// the fallback the call actually relies on.
+///
+/// A spec that measures the default per version gives
+/// [`LibraryDefault::NotMeasured`] when nothing is measured for the version
+/// the repository locks, and the sentence says so, naming what it found.
 pub fn humanize_bound_reason(
     class: &str,
     method: &str,
     reason: &str,
-    default_bound: DefaultBound,
+    default_bound: impl Into<LibraryDefault>,
 ) -> String {
+    let default_bound = match default_bound.into() {
+        LibraryDefault::Known(bound) => bound,
+        LibraryDefault::NotMeasured { package, locked } => {
+            return not_measured_reason(class, method, reason, &package, &locked)
+        }
+    };
     let call = format!("{class}.{method}");
     if reason == "no bound anywhere and the search was complete" {
         // What the SEARCH established, and nothing beyond it: there is no
@@ -1448,6 +1458,59 @@ pub fn humanize_bound_reason(
         // so a new propagation reason degrades to today's output, never to a
         // blank line.
         format!("{call} — {reason}")
+    }
+}
+
+/// What a finding may say about the library's own default.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LibraryDefault {
+    /// An unversioned spec's value, or the entry for the locked version.
+    Known(DefaultBound),
+    /// The spec measures the default per version, and none is measured for
+    /// the version the repository locks.
+    NotMeasured {
+        package: String,
+        locked: LockedVersion,
+    },
+}
+
+impl From<DefaultBound> for LibraryDefault {
+    fn from(bound: DefaultBound) -> Self {
+        LibraryDefault::Known(bound)
+    }
+}
+
+/// [`humanize_bound_reason`] when the default is not measured for the locked
+/// version: the sentence of an unknown default, plus which package and version
+/// it found. Another version's value is never shown.
+fn not_measured_reason(
+    class: &str,
+    method: &str,
+    reason: &str,
+    package: &str,
+    locked: &LockedVersion,
+) -> String {
+    let base = humanize_bound_reason(class, method, reason, DefaultBound::Unknown);
+    if reason != "no bound anywhere and the search was complete" {
+        return base;
+    }
+    let package = if package == "std" {
+        "the standard library"
+    } else {
+        package
+    };
+    match locked {
+        LockedVersion::One(v) => format!(
+            "{base}; the {class} default is not measured for this version ({package} {v})"
+        ),
+        LockedVersion::Unknown => format!(
+            "{base}; the {class} default is not measured for this version ({package}, version unknown)"
+        ),
+        LockedVersion::Several(vs) => format!(
+            "{base}; the repository locks more than one version of {package} ({}), \
+             so no {class} default is applied",
+            vs.join(", ")
+        ),
     }
 }
 
@@ -1665,6 +1728,95 @@ mod humanize_tests {
             "requests.get has no timeout or deadline — not at the call, not on a client or \
              session it is built from, and not anywhere up the call chain, and requests applies \
              no default of its own; it can hang indefinitely"
+        );
+    }
+
+    fn not_measured(package: &str, locked: LockedVersion) -> LibraryDefault {
+        LibraryDefault::NotMeasured {
+            package: package.into(),
+            locked,
+        }
+    }
+
+    /// A default measured for another version is not shown: the sentence is
+    /// the unknown one, and names the package and version it found.
+    #[test]
+    fn a_default_not_measured_for_the_locked_version_names_what_was_found() {
+        let unknown =
+            humanize_bound_reason("sdk.Client", "create", COMPLETE, DefaultBound::Unknown);
+        let s = humanize_bound_reason(
+            "sdk.Client",
+            "create",
+            COMPLETE,
+            not_measured("sdk", LockedVersion::One("3.1.1".into())),
+        );
+        assert_eq!(
+            s,
+            format!(
+                "{unknown}; the sdk.Client default is not measured for this version (sdk 3.1.1)"
+            )
+        );
+        assert!(!s.contains("falls back"), "{s}");
+
+        let s = humanize_bound_reason(
+            "sdk.Client",
+            "create",
+            COMPLETE,
+            not_measured("sdk", LockedVersion::Unknown),
+        );
+        assert!(
+            s.ends_with("not measured for this version (sdk, version unknown)"),
+            "{s}"
+        );
+
+        let s = humanize_bound_reason(
+            "subprocess",
+            "run",
+            COMPLETE,
+            not_measured("std", LockedVersion::One("3.13".into())),
+        );
+        assert!(
+            s.ends_with("not measured for this version (the standard library 3.13)"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn two_locked_versions_apply_neither_default() {
+        let s = humanize_bound_reason(
+            "sdk.Client",
+            "create",
+            COMPLETE,
+            not_measured(
+                "sdk",
+                LockedVersion::Several(vec!["3.1.0".into(), "3.2.0".into()]),
+            ),
+        );
+        assert!(
+            s.ends_with(
+                "the repository locks more than one version of sdk (3.1.0, 3.2.0), \
+                 so no sdk.Client default is applied"
+            ),
+            "{s}"
+        );
+        assert!(
+            !s.contains("falls back") && !s.contains("indefinitely"),
+            "{s}"
+        );
+    }
+
+    /// Only the sentence about a call with no bound speaks of the default.
+    #[test]
+    fn other_reasons_ignore_the_version() {
+        let reason = "no bound found and the search was truncated";
+        assert_eq!(
+            humanize_bound_reason(
+                "sdk.Client",
+                "create",
+                reason,
+                not_measured("sdk", LockedVersion::Unknown)
+            ),
+            humanize_bound_reason("sdk.Client", "create", reason, DefaultBound::Unknown)
         );
     }
 

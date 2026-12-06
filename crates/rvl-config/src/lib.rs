@@ -43,6 +43,7 @@ pub mod github_actions;
 pub mod gitlab_ci;
 pub mod key_ledger;
 pub mod kubernetes;
+pub mod locked_versions;
 pub mod log_retention;
 pub mod loki;
 pub mod non_production;

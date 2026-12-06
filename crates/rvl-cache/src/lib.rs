@@ -24,7 +24,13 @@ use std::path::{Path, PathBuf};
 /// Highest envelope schema this binary can consume. Anything at or below is
 /// accepted (single bound: one check at install and load, no asymmetric
 /// range logic); anything above triggers the upgrade-hint path.
-pub const SUPPORTED_SCHEMA: u32 = 1;
+///
+/// Schema 2 gives an API spec's default bound per package and exact version
+/// (`rvl_spec::ApiSpec::default_bounds`). Schema 1 is still read exactly as
+/// before: the server moves to schema 2 only after a release that reads it has
+/// shipped, so every install keeps updating across the switch. Reading schema 1
+/// is removed in a later change, once the server serves schema 2.
+pub const SUPPORTED_SCHEMA: u32 = 2;
 
 /// Quarantined artifact pairs kept in `rejected/` (oldest pruned first) so a
 /// broken or hostile server cannot grow the directory without bound.

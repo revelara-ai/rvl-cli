@@ -612,36 +612,10 @@ fn url_ref_shape(req: &str) -> &'static str {
 
 fn requirements(cx: &Cx, contents: &str) -> Retrieved {
     let mut out = Retrieved::default();
-
-    // Join backslash continuations first: pip hash mode spreads one
-    // requirement (with its --hash options) over several physical lines.
-    let mut logical: Vec<String> = Vec::new();
-    let mut pending = String::new();
-    for raw in contents.lines() {
-        let piece = raw.trim();
-        if let Some(stripped) = piece.strip_suffix('\\') {
-            pending.push_str(stripped);
-            pending.push(' ');
-            continue;
-        }
-        pending.push_str(piece);
-        logical.push(std::mem::take(&mut pending));
-    }
-    if !pending.is_empty() {
-        logical.push(pending);
-    }
-
-    let mut shapes: Vec<&'static str> = Vec::new();
-    for line in &logical {
-        let line = match line.find(" #") {
-            Some(i) => line[..i].trim(),
-            None => line.trim(),
-        };
-        if line.is_empty() || line.starts_with('#') || line.starts_with('-') {
-            continue; // blank, comment, or an option line (-r, -e, --index-url, ...)
-        }
-        shapes.push(requirement_shape(line));
-    }
+    let shapes: Vec<&'static str> = requirement_lines(contents)
+        .iter()
+        .map(|line| requirement_shape(line))
+        .collect();
 
     if let Some(worst) = loosest(&shapes) {
         out.packets.push(cx.packet(
@@ -659,6 +633,40 @@ fn requirements(cx: &Cx, contents: &str) -> Retrieved {
     // A requirements file with no requirement lines (empty, comments, or
     // only includes) is valid and emits nothing.
     out
+}
+
+/// The requirement lines of a requirements file: backslash continuations
+/// joined, comments, blank lines and option lines (`-r`, `-e`,
+/// `--index-url`) left out. Shared with the locked-version reader, so a
+/// requirements file is split into requirements one way.
+pub(crate) fn requirement_lines(contents: &str) -> Vec<String> {
+    // Join backslash continuations first: pip hash mode spreads one
+    // requirement (with its --hash options) over several physical lines.
+    let mut logical: Vec<String> = Vec::new();
+    let mut pending = String::new();
+    for raw in contents.lines() {
+        let piece = raw.trim();
+        if let Some(stripped) = piece.strip_suffix('\\') {
+            pending.push_str(stripped);
+            pending.push(' ');
+            continue;
+        }
+        pending.push_str(piece);
+        logical.push(std::mem::take(&mut pending));
+    }
+    if !pending.is_empty() {
+        logical.push(pending);
+    }
+    logical
+        .iter()
+        .map(|line| match line.find(" #") {
+            Some(i) => line[..i].trim(),
+            None => line.trim(),
+        })
+        // blank, comment, or an option line (-r, -e, --index-url, ...)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with('-'))
+        .map(str::to_string)
+        .collect()
 }
 
 /// The pin shape of one requirements.txt line.
