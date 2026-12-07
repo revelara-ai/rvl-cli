@@ -7,6 +7,11 @@ use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Duration;
 
+/// A budget no test here runs out of.
+fn roomy() -> Budget {
+    Budget::new(Duration::from_secs(60), false)
+}
+
 fn site(path: &str, line: u32, ct: &str, method: &str) -> Site {
     Site {
         file_path: path.into(),
@@ -151,7 +156,7 @@ fn warm_scan_reuses_index_and_retrieves_only_changed() {
 
     let r = FakeRetriever::new(2);
     let scan = idx
-        .warm_scan(&[warm.clone(), cold.clone()], &r, &Budget::hook())
+        .warm_scan(&[warm.clone(), cold.clone()], &r, &roomy())
         .unwrap();
 
     assert_eq!(scan.reused_files, 1);
@@ -167,7 +172,7 @@ fn warm_scan_reuses_index_and_retrieves_only_changed() {
 
     // The freshly retrieved file is now indexed: a second pass reuses both.
     let scan2 = idx
-        .warm_scan(&[warm, cold], &FakeRetriever::new(2), &Budget::hook())
+        .warm_scan(&[warm, cold], &FakeRetriever::new(2), &roomy())
         .unwrap();
     assert_eq!(scan2.reused_files, 2);
     assert_eq!(scan2.retrieved_files, 0);
@@ -578,13 +583,13 @@ fn a_warm_scan_re_retrieves_a_stale_stamped_entry_and_heals_it() {
     let r = FakeRetriever::new(1);
 
     let first = idx
-        .warm_scan(std::slice::from_ref(&f), &r, &Budget::hook())
+        .warm_scan(std::slice::from_ref(&f), &r, &roomy())
         .unwrap();
     assert_eq!((first.reused_files, first.retrieved_files), (0, 1));
 
     // The re-retrieved entry carries the current stamp: the next pass is warm.
     let second = idx
-        .warm_scan(std::slice::from_ref(&f), &r, &Budget::hook())
+        .warm_scan(std::slice::from_ref(&f), &r, &roomy())
         .unwrap();
     assert_eq!((second.reused_files, second.retrieved_files), (1, 0));
     assert_eq!(idx.len().unwrap(), 1, "healed in place, not duplicated");

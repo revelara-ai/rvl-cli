@@ -348,11 +348,13 @@ helper and agent process a scan starts:
 
 | Limit | Flag | `.revelara.yaml` | Default |
 |---|---|---|---|
-| The whole scan's helpers and agent calls | `--scan-budget` | `scanner.timeout` | `30m` |
+| The whole scan's helpers and agent calls | `--scan-budget` | `scanner.timeout` | `30m`; `10s` under `--hook pre-commit`, `2m` under `--hook pre-push` |
 | Any one helper run | `--helper-timeout` | `scanner.helper_timeout` | `20m` |
 
 Values are seconds (`90`) or one unit (`90s`, `15m`, `1h`); `0` turns a limit
-off. The flag beats the config, which beats the default.
+off. The flag beats the config, which beats the default. The hook defaults
+keep a commit or push from waiting on a slow scan; set `scanner.timeout` to
+give a hook scan longer.
 
 Each helper and agent runs in its own process group. When a limit runs out,
 the whole group (the helper and anything it started) is killed and reaped,
@@ -363,10 +365,12 @@ and the language is reported degraded in COVERAGE:
 ```
 
 A helper not yet started when the budget runs out is not started, and is
-reported the same way. The scan fails open, like every other degraded lane;
-`--strict` turns it into exit `1`. An incremental scan reads its changed
-files under the same limits; it has no shorter cap of its own. The in-process lanes
-(config, secrets, structure) read files and are not bounded.
+reported the same way. A scan the budget cut never reports clean: the verdict
+line says `NOT CLEAN`, and `--out` sets `coverage.scan_budget_spent`. A full
+scan still exits `0`; an incremental scan, which the hooks run, exits `4`,
+because part of the change went unread. `--strict` turns either into exit
+`1`. An incremental scan reads its changed files under the same limits. The
+in-process lanes (config, secrets, structure) read files and are not bounded.
 
 The decision-model lane has its own limit, inside the scan budget:
 `scanner.decision_model_budget` (default `60s`, at most `60s` under a hook

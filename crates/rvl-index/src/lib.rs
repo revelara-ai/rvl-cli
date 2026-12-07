@@ -558,7 +558,8 @@ pub struct WarmScan {
     pub note: String,
 }
 
-/// Wall-clock budget for a hook-path scan.
+/// Wall-clock budget for a warm scan. The caller picks the cap: the scan
+/// budget defaults live with the scanner, not here.
 pub struct Budget {
     cap: Duration,
     strict: bool,
@@ -566,11 +567,6 @@ pub struct Budget {
 }
 
 impl Budget {
-    /// Default hook budget: 10s, fail-open.
-    pub fn hook() -> Self {
-        Self::new(Duration::from_secs(10), false)
-    }
-
     pub fn new(cap: Duration, strict: bool) -> Self {
         Self {
             cap,

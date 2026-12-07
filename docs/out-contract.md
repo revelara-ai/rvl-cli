@@ -54,6 +54,7 @@ The orchestrator uses it to:
     "parse_incomplete_files": 0,
     "dependency_trees_uninstalled": 0,
     "degraded_note": null,
+    "scan_budget_spent": false,
     "lang_status": [ { "lang": "go", "state": "scanned", "detail": "1240" } ],
     "by_language": [
       { "lang": "Go", "resolved": 1614, "total": 1780, "no_spec": 90,
@@ -176,6 +177,9 @@ The orchestrator uses it to:
     slot.
   - `degraded[]`: one row per degraded lane (`lang`, `abstained`,
     `not_installed`, `reason`); empty on a fully healthy scan.
+  - `scan_budget_spent`: true when the scan budget ran out while code was
+    still being read, so some code in scope went unread. An `--incremental`
+    scan then has `exit` `4` even when other sites were read. Additive.
   - `generated_skipped` and `test_files_skipped`: files the scan declined to
     read, so a consumer can tell "no sites in tests" from "tests were not
     looked at". The first counts banner-declared machine-generated files
@@ -478,7 +482,8 @@ The orchestrator uses it to:
   changes because of it.
 - `exit` duplicates the process exit code so a consumer holding only the file
   knows whether the gate fired (`0` clean, `3` blocking, `4` an
-  `--incremental` scan that read no code because its code went unread).
+  `--incremental` scan that read no code because its code went unread, or
+  whose scan budget ran out before it read all of it).
 
 ## Compatibility
 

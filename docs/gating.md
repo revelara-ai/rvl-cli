@@ -85,7 +85,7 @@ with `git stash --keep-index` and restore them with `git stash pop`.
 | `1` | Scan could not complete: no verifiable spec cache, a retriever error or a helper past its time limit under `--strict`, an IO failure. The scanner broke; your code was never judged. |
 | `2` | Usage error: unknown or invalid flag/argument. |
 | `3` | Scan completed and BLOCKING findings remain (`✗ blocked`). Fix them, or waive them in `.revelara.yaml`. |
-| `4` | An `--incremental` scan (the hooks run one) read no code site because the code it was asked about went unread: a helper failed, was killed, or emitted nothing. The verdict says `0 code sites scanned`; run `rvl scan .` to see which language and why. A change with no code to read exits `0`. |
+| `4` | An `--incremental` scan (the hooks run one) read no code site because the code it was asked about went unread: a helper failed, was killed, or emitted nothing. The verdict says `0 code sites scanned`; run `rvl scan .` to see which language and why. It also exits `4` when the scan budget ran out before it read all of the change; the verdict says the budget ran out. A change with no code to read exits `0`. |
 
 Blocked has its own code so a hook can tell "your code has a problem" (`3`)
 from "the scanner is broken" (`1`). A broken scanner must not be read as a

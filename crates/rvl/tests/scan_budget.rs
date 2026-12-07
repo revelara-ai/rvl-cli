@@ -190,3 +190,55 @@ fn a_malformed_budget_is_a_usage_error() {
         "nothing may run"
     );
 }
+
+/// The pre-commit gate with nothing set: the hook's own budget applies, the
+/// commit is not held for the 30m default, and a scan the budget cut is never
+/// clean: it exits 4 and its `--out` document says what went unread.
+#[test]
+fn a_pre_commit_scan_cut_by_its_default_budget_is_not_clean() {
+    let r = Repo::new();
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["config", "user.email", "t@example.com"],
+        &["config", "user.name", "Test"],
+        &["add", "main.go"],
+    ] {
+        let git = Command::new("git")
+            .arg("-C")
+            .arg(&r.root)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(git.status.success(), "git {args:?}: {}", combined(&git));
+    }
+    let out_doc = r.dir.path().join("out.json");
+    let (out, took) = r.scan(&[
+        "--incremental",
+        "--changed-only",
+        "--hook",
+        "pre-commit",
+        "--out",
+        out_doc.to_str().unwrap(),
+    ]);
+    let all = combined(&out);
+    assert!(
+        took >= Duration::from_secs(9) && took < Duration::from_secs(10) + MARGIN,
+        "the pre-commit default budget is 10s; took {took:?}:\n{all}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "a cut scan is never clean:\n{all}"
+    );
+    assert!(all.contains("NOT CLEAN"), "{all}");
+    assert!(!all.contains("commit clean"), "{all}");
+
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_doc).unwrap()).unwrap();
+    assert_eq!(doc["exit"], 4, "{doc:#}");
+    let coverage = &doc["coverage"];
+    assert_eq!(coverage["scan_budget_spent"], true, "{coverage:#}");
+    let note = coverage["degraded_note"].as_str().unwrap_or_default();
+    assert!(note.contains("scan budget of 10s"), "{coverage:#}");
+    r.assert_no_orphan();
+}
