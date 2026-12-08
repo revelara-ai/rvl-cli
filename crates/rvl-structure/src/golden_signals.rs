@@ -283,6 +283,7 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: "commit alert rules on the service's latency, traffic, errors and saturation \
               (a PrometheusRule, a Prometheus rule file, or your monitoring vendor's alert \
               resources)"
@@ -335,13 +336,18 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
     mk(
         Verdict::Violates,
         format!(
-            "the service emits metrics ({}) and is deployed to Kubernetes ({}), and no config \
-             file declares or mentions an alert",
-            g.metrics_sources.join(", "),
-            g.deploy_k8s.join(", ")
+            "the service emits metrics ({} source(s)) and is deployed to Kubernetes ({} \
+             file(s)), and no config file declares or mentions an alert",
+            g.metrics_sources.len(),
+            g.deploy_k8s.len()
         ),
         [g.metrics_sources.clone(), g.deploy_k8s.clone()].concat(),
     )
+    .with_detail(format!(
+        "metrics: {}; deployed by: {}",
+        g.metrics_sources.join(", "),
+        g.deploy_k8s.join(", ")
+    ))
 }
 
 #[cfg(test)]

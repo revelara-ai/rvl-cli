@@ -655,6 +655,46 @@ fn rc006_missing_owner_or_date_violates() {
     );
 }
 
+/// Many runbooks without an owner: the title counts them and the detail
+/// lists them, so the title stays short enough to upload however many
+/// there are.
+#[test]
+fn rc006_many_runbooks_without_an_owner_are_counted_in_the_title_and_listed_in_the_detail() {
+    let dir = tempfile::tempdir().unwrap();
+    runbook_repo(dir.path(), RUNBOOK_CURRENT);
+    let paths: Vec<String> = (0..23)
+        .map(|i| format!("docs/runbooks/service-{i:02}-incident-response-procedure.md"))
+        .collect();
+    for p in &paths {
+        write(
+            dir.path(),
+            p,
+            "---\nlast_reviewed: 2026-06-01\n---\nsteps\n",
+        );
+    }
+    let fs = eval_dir(dir.path());
+    let f = finding(&fs, "RC-006");
+    assert_eq!(f.verdict, Verdict::Violates, "{}", f.reason);
+    // The title the ladder row and the upload carry.
+    let title = format!("{} \u{2014} {}", f.control_name, f.reason);
+    assert!(
+        title.len() < rvl_core::MAX_FINDING_TITLE_BYTES,
+        "{} bytes: {title}",
+        title.len()
+    );
+    assert!(title.contains("no owner"), "{title}");
+    assert!(title.contains("(23)"), "{title}");
+    for p in &paths {
+        assert!(!f.reason.contains(p.as_str()), "{p} in the title: {title}");
+        assert!(
+            f.detail.contains(p.as_str()),
+            "{p} not in the detail: {}",
+            f.detail
+        );
+        assert!(f.evidence.contains(p), "{p} not in the evidence");
+    }
+}
+
 #[test]
 fn rc006_a_stale_review_is_an_advisory_note_never_a_violation() {
     let dir = tempfile::tempdir().unwrap();

@@ -15,6 +15,12 @@
 //!
 //! In-process lanes (config, content, structure) are not interruptible and are
 //! not bounded here: they read files, they do not wait on anything.
+//!
+//! Under a git hook the budget bounds the whole scan, not only its helpers: a
+//! step after retrieval that waits on something (an agent, a model) gets the
+//! time left and does not start once it is spent, and a hook scan that ends
+//! past its budget counts as cut by it, naming the step it ran over in (see
+//! [`Steps`] and [`over_budget`]).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -107,6 +113,7 @@ impl std::fmt::Display for Cause {
 /// The limits in force for one scan, started when the scan started.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
+    started: Instant,
     deadline: Option<(Instant, Cause)>,
     helper_timeout: Option<Duration>,
 }
@@ -114,8 +121,10 @@ pub struct Limits {
 impl Limits {
     /// Start the clock now.
     pub fn start(budget: Option<Duration>, helper_timeout: Option<Duration>) -> Limits {
+        let started = Instant::now();
         Limits {
-            deadline: budget.map(|b| (Instant::now() + b, Cause::ScanBudget(b))),
+            started,
+            deadline: budget.map(|b| (started + b, Cause::ScanBudget(b))),
             helper_timeout,
         }
     }
@@ -155,6 +164,18 @@ impl Limits {
             .map(|(d, _)| d.saturating_duration_since(Instant::now()))
     }
 
+    /// The length of the scan budget; `None` when there is none.
+    pub fn length(&self) -> Option<Duration> {
+        self.budget().map(|c| match c {
+            Cause::ScanBudget(d) | Cause::HelperTimeout(d) => d,
+        })
+    }
+
+    /// Wall time since the clock started.
+    pub fn elapsed(&self) -> Duration {
+        self.started.elapsed()
+    }
+
     /// The scan budget, when it has already run out.
     pub fn spent(&self) -> Option<Cause> {
         self.deadline
@@ -172,6 +193,65 @@ impl Limits {
             (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
             (a, b) => a.or(b),
         }
+    }
+}
+
+/// The end-of-scan rule: a hook scan whose wall time passed its budget ran
+/// over it, and counts as cut by it. Outside a hook the budget bounds the
+/// helpers only, so a scan that ran long is not cut by this rule.
+pub fn over_budget(hook: bool, budget: Option<Duration>, elapsed: Duration) -> bool {
+    hook && budget.is_some_and(|b| elapsed > b)
+}
+
+/// The steps of a scan after retrieval, timed against the scan budget, so a
+/// hook scan that runs past its budget names the step it ran over in: the
+/// first step to end with the budget spent.
+#[derive(Debug, Clone, Copy)]
+pub struct Steps {
+    limits: Limits,
+    hook: bool,
+    ran_over: Option<&'static str>,
+}
+
+impl Steps {
+    pub fn new(limits: Limits, hook: bool) -> Steps {
+        Steps {
+            limits,
+            hook,
+            ran_over: None,
+        }
+    }
+
+    /// `step` has ended: a step that cannot stop part way is only timed.
+    pub fn ended(&mut self, step: &'static str) {
+        if self.ran_over.is_none() && self.limits.spent().is_some() {
+            self.ran_over = Some(step);
+        }
+    }
+
+    /// Run a step that can stop between units of work, given the time left in
+    /// the scan budget (`None`: no budget). Under a hook, a budget already
+    /// spent stops it before it starts: `None`, and it is named as the step
+    /// that ran over. Outside a hook it always runs, as it always has.
+    pub fn run_bounded<T>(
+        &mut self,
+        step: &'static str,
+        f: impl FnOnce(Option<Duration>) -> T,
+    ) -> Option<T> {
+        if self.hook && self.limits.spent().is_some() {
+            self.ended(step);
+            return None;
+        }
+        let out = f(self.limits.remaining());
+        self.ended(step);
+        Some(out)
+    }
+
+    /// The step a hook scan ran over its budget in, when at wall time
+    /// `elapsed` it has: the end-of-scan rule. `None` outside a hook.
+    pub fn overran(&self, elapsed: Duration) -> Option<&'static str> {
+        over_budget(self.hook, self.limits.length(), elapsed)
+            .then(|| self.ran_over.unwrap_or("finishing the scan"))
     }
 }
 
@@ -350,6 +430,73 @@ mod tests {
         assert!(Limits::none().child_deadline().is_none());
         assert!(Limits::none().spent().is_none());
         assert!(Limits::start(Some(Duration::ZERO), None).spent().is_some());
+    }
+
+    #[test]
+    fn only_a_hook_scan_past_its_budget_ran_over() {
+        let ten = Some(Duration::from_secs(10));
+        let late = Duration::from_secs(29);
+        let early = Duration::from_secs(4);
+        assert!(over_budget(true, ten, late));
+        assert!(!over_budget(true, ten, early));
+        assert!(
+            !over_budget(false, ten, late),
+            "outside a hook nothing changes"
+        );
+        assert!(
+            !over_budget(true, None, late),
+            "no budget, nothing to run over"
+        );
+    }
+
+    const ONE: Duration = Duration::from_secs(1);
+
+    /// A step after retrieval given a budget already spent does not start,
+    /// and is the step the scan ran over in.
+    #[test]
+    fn a_step_given_a_spent_budget_stops_and_is_named() {
+        let spent = Limits::start(Some(Duration::ZERO), None);
+        let mut steps = Steps::new(spent, true);
+        let mut started = false;
+        let out = steps.run_bounded("agent adjudication", |_| started = true);
+        assert!(out.is_none());
+        assert!(
+            !started,
+            "a spent budget must stop the step before it starts"
+        );
+        assert_eq!(steps.overran(ONE), Some("agent adjudication"));
+
+        // Outside a hook the step runs as it always has, and nothing is cut.
+        let mut steps = Steps::new(spent, false);
+        assert_eq!(
+            steps.run_bounded("agent adjudication", |left| left),
+            Some(Some(Duration::ZERO))
+        );
+        assert_eq!(steps.overran(ONE), None);
+    }
+
+    /// The first step to end with the budget spent is the one named; a step
+    /// that ends inside the budget is not.
+    #[test]
+    fn the_step_named_is_the_first_to_end_past_the_budget() {
+        let hour = Limits::start(Some(Duration::from_secs(3600)), None);
+        let mut steps = Steps::new(hour, true);
+        steps.ended("resolving findings");
+        assert_eq!(
+            steps.run_bounded("the decision model", |left| left.is_some()),
+            Some(true)
+        );
+        assert_eq!(steps.overran(ONE), None, "inside the budget");
+        assert_eq!(
+            steps.overran(Duration::from_secs(3601)),
+            Some("finishing the scan"),
+            "past the budget after every step ended inside it"
+        );
+
+        let mut steps = Steps::new(Limits::start(Some(Duration::ZERO), None), true);
+        steps.ended("resolving findings");
+        steps.ended("the content lane");
+        assert_eq!(steps.overran(ONE), Some("resolving findings"));
     }
 
     #[test]

@@ -392,6 +392,7 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: "initialise an error tracker (Sentry, Bugsnag, Rollbar) in each service's entry \
               point and commit alert rules on new or spiking errors"
             .into(),
@@ -449,11 +450,12 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
     mk(
         Verdict::Violates,
         format!(
-            "a listening server in non-test code ({}) and {SEARCHED}",
-            e.listeners.join(", ")
+            "a listening server in non-test code ({} file(s)) and {SEARCHED}",
+            e.listeners.len()
         ),
         e.listeners.clone(),
     )
+    .with_detail(format!("listening servers: {}", e.listeners.join(", ")))
 }
 
 #[cfg(test)]

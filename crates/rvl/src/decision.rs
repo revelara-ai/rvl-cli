@@ -585,6 +585,7 @@ fn finding_of(d: &Decision) -> Option<ladder::Finding> {
         gate_exempt: false,
         factors: Vec::new(),
         provenance: Default::default(),
+        detail: String::new(),
     })
 }
 

@@ -410,8 +410,15 @@ fn engine_row(
     };
     let (li, im, score, prio) = engine_scale(key);
     let sites = x.get("site_count").map_or_else(|| "1".to_string(), py_str);
-    let mut narrative =
-        format!("{description}. Engine class {class} at {site} ({sites} sites). Fix: {fix}");
+    // The list a title counts rides in the narrative, never in the title.
+    let detail = x
+        .get("detail")
+        .and_then(Value::as_str)
+        .filter(|d| !d.is_empty())
+        .map_or_else(String::new, |d| format!(" {d}."));
+    let mut narrative = format!(
+        "{description}.{detail} Engine class {class} at {site} ({sites} sites). Fix: {fix}"
+    );
     if x.get("gate_exempt").is_some_and(truthy) {
         narrative.push_str(" (gate-exempt)");
     }

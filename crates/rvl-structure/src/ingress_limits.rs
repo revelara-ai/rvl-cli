@@ -407,6 +407,7 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: "limit requests per caller at the service or its ingress (a rate-limit middleware, \
               an ingress or gateway rate-limit setting) and cap requests in flight, rejecting \
               the excess with 429 or 503 before any work is done; make the limits configurable \
@@ -471,13 +472,18 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
     mk(
         Verdict::Violates,
         format!(
-            "the service starts a server ({}) and is deployed ({}), and no code or config file \
-             limits its request rate or sheds load",
-            g.entry_points.join(", "),
-            g.deploy.join(", ")
+            "the service starts a server ({} entry point(s)) and is deployed ({} file(s)), and \
+             no code or config file limits its request rate or sheds load",
+            g.entry_points.len(),
+            g.deploy.len()
         ),
         [g.entry_points.clone(), g.deploy.clone()].concat(),
     )
+    .with_detail(format!(
+        "entry points: {}; deployed by: {}",
+        g.entry_points.join(", "),
+        g.deploy.join(", ")
+    ))
 }
 
 #[cfg(test)]

@@ -29,6 +29,7 @@ fn f(id_seed: &str, sev: &str, disp: &str, crit: u32) -> Finding {
         gate_exempt: false,
         factors: Vec::new(),
         provenance: Default::default(),
+        detail: String::new(),
     }
 }
 
@@ -128,6 +129,7 @@ fn cov() -> Coverage {
         degraded_note: None,
         unread_fails: false,
         budget_cut: false,
+        budget_ran_over: None,
         lang_status: Vec::new(),
         retrieval: Vec::new(),
     }
@@ -194,6 +196,7 @@ fn ladder_groups_by_severity_with_blocked_footer() {
         degraded_note: None,
         unread_fails: false,
         budget_cut: false,
+        budget_ran_over: None,
         lang_status: Vec::new(),
         retrieval: Vec::new(),
     };
@@ -265,6 +268,7 @@ fn suppressed_finding_is_hidden_and_counted_in_footer() {
             degraded_note: None,
             unread_fails: false,
             budget_cut: false,
+            budget_ran_over: None,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -319,6 +323,7 @@ fn zero_suppressed_omits_the_suppressed_footer_clause() {
             degraded_note: None,
             unread_fails: false,
             budget_cut: false,
+            budget_ran_over: None,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -364,6 +369,7 @@ fn ladder_with_no_blocking_says_commit_clean() {
             degraded_note: None,
             unread_fails: false,
             budget_cut: false,
+            budget_ran_over: None,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -405,6 +411,7 @@ fn no_color_mode_emits_no_ansi_escapes() {
             degraded_note: None,
             unread_fails: false,
             budget_cut: false,
+            budget_ran_over: None,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -445,6 +452,7 @@ fn no_color_mode_emits_no_ansi_escapes() {
             degraded_note: None,
             unread_fails: false,
             budget_cut: false,
+            budget_ran_over: None,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -490,6 +498,7 @@ fn hook_ladder_shows_counts_not_named_incidents() {
             degraded_note: None,
             unread_fails: false,
             budget_cut: false,
+            budget_ran_over: None,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -635,6 +644,7 @@ fn config_coverage_renders_resolution_abstain_levers_and_sightings() {
             degraded_note: None,
             unread_fails: false,
             budget_cut: false,
+            budget_ran_over: None,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -686,6 +696,7 @@ fn empty_config_coverage_renders_nothing_extra() {
                 degraded_note: None,
                 unread_fails: false,
                 budget_cut: false,
+                budget_ran_over: None,
                 lang_status: Vec::new(),
                 retrieval: Vec::new(),
             },
@@ -1690,6 +1701,19 @@ fn explain_lists_the_control_factor_codes() {
     assert!(out.contains("  factors: CF-0007, CF-0021\n"), "{out}");
     let out = render_explain(&f("cf4", "medium", "surface", 0), &[], false);
     assert!(!out.contains("factors"), "{out}");
+}
+
+#[test]
+fn explain_prints_the_detail_a_title_counts() {
+    let mut with = f("dt1", "low", "surface", 0);
+    with.detail = "no owner: docs/runbooks/a.md, docs/runbooks/b.md".into();
+    let out = render_explain(&with, &[], false);
+    assert!(
+        out.contains("  detail: no owner: docs/runbooks/a.md, docs/runbooks/b.md\n"),
+        "{out}"
+    );
+    let out = render_explain(&f("dt2", "low", "surface", 0), &[], false);
+    assert!(!out.contains("detail"), "{out}");
 }
 
 // --- judgment provenance: explain only, display only ---

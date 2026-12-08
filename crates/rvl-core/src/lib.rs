@@ -30,6 +30,13 @@ pub mod semver;
 /// is what made the rename a 341-site sweep instead of a one-line change.
 pub const BIN: &str = "rvl";
 
+/// The longest finding title the server accepts, in bytes: it refuses a
+/// whole report upload when one title is longer. Counted in bytes, which is
+/// never fewer than characters. A title names the count and the problem; a
+/// list of paths, keys or names goes in the finding's detail, so a title
+/// never needs cutting to fit.
+pub const MAX_FINDING_TITLE_BYTES: usize = 500;
+
 /// The packet contract version this consumer understands. It MUST agree with
 /// the emitters' constants (goindex `PacketSchema`, pyindex `PACKET_SCHEMA`,
 /// tsindex `PACKET_SCHEMA`); each helper prints its version via

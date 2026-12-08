@@ -712,6 +712,7 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: "run a SAST step (semgrep ci, CodeQL analyze, gosec, bandit, snyk code test) in a \
               workflow triggered by pull_request or merge_group, without continue-on-error, so \
               a finding fails the check"
@@ -808,10 +809,13 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
         return mk(
             Verdict::Violates,
             format!(
-                "SAST runs only in workflows not triggered by pull_request or merge_group: {text}"
+                "SAST runs only in workflows not triggered by pull_request or merge_group ({} \
+                 step(s))",
+                all.len()
             ),
             files,
-        );
+        )
+        .with_detail(format!("SAST steps: {text}"));
     }
     let reachable: Vec<&SastStep> = all
         .into_iter()
@@ -827,10 +831,12 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
             Verdict::Violates,
             format!(
                 "every SAST step on the pull-request path continues on error, so a finding \
-                 never fails the check: {text}"
+                 never fails the check ({} step(s))",
+                reachable.len()
             ),
             files,
-        );
+        )
+        .with_detail(format!("SAST steps: {text}"));
     }
     let (text, files) = listed(&reachable);
     mk(
