@@ -204,9 +204,17 @@ impl PacketIndex {
                     }
                 }
             }
-            match redb::Database::create(path) {
+            let dir_before = path.parent().and_then(dir_identity);
+            match redb::Database::create(path)
+                .map_err(redb::Error::from)
+                .and_then(with_table)
+            {
                 Ok(db) => break db,
-                Err(e) if is_contended(&e) => {
+                // A cleared directory fails an open with whatever the
+                // platform reports for a file unlinked under it (macOS can
+                // say "Invalid argument"), so the directory is asked, not
+                // the error.
+                Err(e) if is_contended(&e) || dir_moved(path, dir_before) => {
                     if started.elapsed() + backoff >= timeout {
                         return Err(anyhow::Error::new(IndexBusy {
                             path: path.to_path_buf(),
@@ -218,7 +226,7 @@ impl PacketIndex {
                 }
                 // Once only: a second refusal after the delete is a real
                 // fault, and looping on it would never end.
-                Err(redb::DatabaseError::UpgradeRequired(_)) if !rebuilt_from_old_format => {
+                Err(redb::Error::UpgradeRequired(_)) if !rebuilt_from_old_format => {
                     match std::fs::remove_file(path) {
                         // Another process got there first: the file is gone
                         // either way.
@@ -237,12 +245,6 @@ impl PacketIndex {
                 }
             }
         };
-        // Materialize the table so reads on a fresh index do not error.
-        let tx = db.begin_write()?;
-        {
-            let _ = tx.open_table(ENTRIES)?;
-        }
-        tx.commit()?;
         Ok(Self {
             db,
             rebuilt_from_old_format,
@@ -255,13 +257,8 @@ impl PacketIndex {
     pub fn in_memory() -> anyhow::Result<Self> {
         let db =
             redb::Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
-        let tx = db.begin_write()?;
-        {
-            let _ = tx.open_table(ENTRIES)?;
-        }
-        tx.commit()?;
         Ok(Self {
-            db,
+            db: with_table(db)?,
             rebuilt_from_old_format: false,
         })
     }
@@ -495,16 +492,53 @@ impl From<Entry> for Indexed {
     }
 }
 
+/// Materialize the entries table so reads on a fresh index do not error.
+fn with_table(db: redb::Database) -> Result<redb::Database, redb::Error> {
+    let tx = db.begin_write()?;
+    {
+        let _ = tx.open_table(ENTRIES)?;
+    }
+    tx.commit()?;
+    Ok(db)
+}
+
 /// Is this open failure another process at work on the index rather than a
 /// fault in it? Either it holds redb's lock, or it is creating, replacing or
 /// clearing the index directory at this moment, so the file or its directory
 /// is briefly missing or in the way. Both pass, so both are waited out.
-fn is_contended(e: &redb::DatabaseError) -> bool {
+fn is_contended(e: &redb::Error) -> bool {
     match e {
-        redb::DatabaseError::DatabaseAlreadyOpen => true,
-        redb::DatabaseError::Storage(redb::StorageError::Io(io)) => is_setup_race(io),
+        redb::Error::DatabaseAlreadyOpen => true,
+        redb::Error::Io(io) => is_setup_race(io),
         _ => false,
     }
+}
+
+/// Did another process clear or replace the index directory during an open
+/// that started with the directory at `before`? Then the open's error says
+/// nothing about the index, and the next attempt meets the directory as it
+/// is now.
+fn dir_moved(path: &Path, before: Option<DirIdentity>) -> bool {
+    !path.exists() || path.parent().and_then(dir_identity) != before
+}
+
+#[cfg(unix)]
+type DirIdentity = (u64, u64);
+#[cfg(not(unix))]
+type DirIdentity = ();
+
+/// The identity of the directory at `dir`, which a remove and recreate
+/// changes though the path stays the same. `None` when it is not there.
+#[cfg(unix)]
+fn dir_identity(dir: &Path) -> Option<DirIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Without a stable file identity only absence is seen.
+#[cfg(not(unix))]
+fn dir_identity(dir: &Path) -> Option<DirIdentity> {
+    dir.exists().then_some(())
 }
 
 /// The errors a directory gives while another process creates, replaces or
@@ -593,6 +627,30 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         churn.join().unwrap();
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A directory removed and made again under the same path is a moved
+    /// directory, whatever error the open saw; one left alone is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_recreated_under_the_same_path_counts_as_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        let path = index_dir.join("packets.redb");
+        std::fs::create_dir_all(&index_dir).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        // Held so the recreated directory cannot reuse its inode.
+        let _old = std::fs::File::open(&index_dir).unwrap();
+        let before = dir_identity(&index_dir);
+        assert!(!dir_moved(&path, before));
+
+        std::fs::remove_dir_all(&index_dir).unwrap();
+        std::fs::create_dir_all(&index_dir).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        assert!(dir_moved(&path, before));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(dir_moved(&path, dir_identity(&index_dir)));
     }
 
     /// The in-memory index reuses nothing and leaves nothing on disk.
