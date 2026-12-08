@@ -3115,7 +3115,13 @@ fn live_go_pre_commit_blocks_only_the_tls_skip_a_change_introduces() {
         rows.sort();
         (out.status.code(), rows, format!("{stdout}\n{stderr}"))
     };
-    let hook = ["--changed-only", "--hook", "pre-commit"];
+    let hook = [
+        "--changed-only",
+        "--hook",
+        "pre-commit",
+        "--scan-budget",
+        "0",
+    ];
 
     // The same line at the base: the commit touches the file elsewhere.
     std::fs::write(root.join("tls.go"), format!("{base}\n// Reviewed.\n")).unwrap();
@@ -5030,7 +5036,14 @@ fn hook_scan_with_consent_runs_the_stub_agent_and_records_telemetry() {
             let _ = std::fs::remove_file(&path);
         }
         let out = bin()
-            .args(["scan", "--incremental", "--hook", "pre-commit"])
+            .args([
+                "scan",
+                "--incremental",
+                "--hook",
+                "pre-commit",
+                "--scan-budget",
+                "0",
+            ])
             .arg(&repo)
             .arg("--specs-file")
             .arg(&specs)
@@ -5096,7 +5109,14 @@ fn hook_scan_without_consent_stays_deterministic_only() {
     std::fs::create_dir_all(&home).unwrap();
 
     let out = bin()
-        .args(["scan", "--incremental", "--hook", "pre-commit"])
+        .args([
+            "scan",
+            "--incremental",
+            "--hook",
+            "pre-commit",
+            "--scan-budget",
+            "0",
+        ])
         .arg(&repo)
         .arg("--specs-file")
         .arg(&specs)
@@ -9061,6 +9081,8 @@ fn cold_index_gates_on_the_staged_file_only_not_the_whole_repo() {
             "--changed-only",
             "--hook",
             "pre-commit",
+            "--scan-budget",
+            "0",
             "--specs-file",
         ])
         .arg(&specs)
@@ -9110,6 +9132,8 @@ fn the_gate_verdict_is_identical_cold_and_warm() {
                 "--changed-only",
                 "--hook",
                 "pre-commit",
+                "--scan-budget",
+                "0",
                 "--specs-file",
             ])
             .arg(&specs)
@@ -9153,6 +9177,8 @@ fn an_unstaged_edit_cannot_block_a_pre_commit_scan() {
             "--changed-only",
             "--hook",
             "pre-commit",
+            "--scan-budget",
+            "0",
             "--specs-file",
         ])
         .arg(&specs)
@@ -9182,6 +9208,8 @@ fn pre_commit_gate(dir: &std::path::Path, root: &std::path::Path) -> std::proces
             "--changed-only",
             "--hook",
             "pre-commit",
+            "--scan-budget",
+            "0",
             "--specs-file",
         ])
         .arg(&specs)
@@ -9331,6 +9359,8 @@ fn pre_push_gates_on_the_pushed_range_not_the_working_tree() {
             "--changed-only",
             "--hook",
             "pre-push",
+            "--scan-budget",
+            "0",
             "--specs-file",
         ])
         .arg(&specs)
@@ -9389,6 +9419,8 @@ fn a_blocked_pre_commit_says_commit() {
             "--changed-only",
             "--hook",
             "pre-commit",
+            "--scan-budget",
+            "0",
             "--specs-file",
         ])
         .arg(&specs)
@@ -9811,6 +9843,8 @@ fn the_pre_commit_hook_is_unaffected_by_a_configured_base_ref() {
             "--changed-only",
             "--hook",
             "pre-commit",
+            "--scan-budget",
+            "0",
             "--specs-file",
         ])
         .arg(&specs)
