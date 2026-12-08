@@ -342,32 +342,17 @@ mod tests {
 
     fn spec_file(severity: &str) -> SpecFile {
         SpecFile {
-            config_keys: vec![
-                ConfigKeySpec {
-                    format: "github-actions".into(),
-                    key: "job.timeout-minutes".into(),
-                    expect: ConfigExpect::Present,
-                    confidence: 0.9,
-                    rationale: String::new(),
-                    control: "RC-013".into(),
-                    severity: severity.into(),
-                    fix: "set jobs.<id>.timeout-minutes".into(),
-                    gate: String::new(),
-                },
-                // A specced key whose value lives outside the repo (the
-                // GITHUB_TOKEN default) exercises the outside-repo lever.
-                ConfigKeySpec {
-                    format: "github-actions".into(),
-                    key: "job.permissions".into(),
-                    expect: ConfigExpect::Present,
-                    confidence: 0.9,
-                    rationale: String::new(),
-                    control: "RC-044".into(),
-                    severity: String::new(),
-                    fix: String::new(),
-                    gate: String::new(),
-                },
-            ],
+            config_keys: vec![ConfigKeySpec {
+                format: "github-actions".into(),
+                key: "job.timeout-minutes".into(),
+                expect: ConfigExpect::Present,
+                confidence: 0.9,
+                rationale: String::new(),
+                control: "RC-013".into(),
+                severity: severity.into(),
+                fix: "set jobs.<id>.timeout-minutes".into(),
+                gate: String::new(),
+            }],
             ..Default::default()
         }
     }
@@ -465,25 +450,12 @@ mod tests {
             .expect("a violating class");
         assert_eq!(f.disposition, "surface");
         assert_eq!(f.severity, "high");
-        // Coverage: timeout resolved (violates IS a conclusion), and since
-        // an earlier change the permissions packet resolves too -- `Present` asks
-        // about authorship, so an unauthored key decides rather than abstaining
-        // on an out-of-repo default it never needed. The unspecced packets
-        // (concurrency, continue-on-error) still abstain by their lever.
-        assert!(out.coverage.total >= 4, "coverage: {:?}", out.coverage);
-        assert!(out.coverage.resolved >= 2, "coverage: {:?}", out.coverage);
+        // Coverage: timeout resolved (violates IS a conclusion). The
+        // unspecced packets (concurrency, continue-on-error) abstain by their
+        // lever.
+        assert!(out.coverage.total >= 3, "coverage: {:?}", out.coverage);
+        assert!(out.coverage.resolved >= 1, "coverage: {:?}", out.coverage);
         assert!(out.coverage.abstain_no_spec >= 2);
-        let perms: Vec<_> = out
-            .findings
-            .iter()
-            .filter(|f| f.class_rule == "github-actions.job.permissions")
-            .collect();
-        assert_eq!(
-            perms.len(),
-            1,
-            "an unauthored permissions block is a finding, not an abstention: {:?}",
-            out.findings
-        );
     }
 
     /// This lane implements no gate, so a spec that names one, known or not,
@@ -507,27 +479,31 @@ mod tests {
     }
 
     // The outside-repo lever still exists and must still be reachable: a
-    // VALUE-BEARING expectation on the same unresolvable packet cannot decide,
-    // because it genuinely needs the value `Present` never wanted.
+    // VALUE-BEARING expectation on an unresolvable packet cannot decide,
+    // because it genuinely needs the value `Present` never wanted. A node
+    // pool with no node_locations takes its zones from the cluster.
     #[test]
     fn a_value_bearing_spec_still_abstains_on_an_out_of_repo_value() {
         let sf = SpecFile {
             config_keys: vec![ConfigKeySpec {
-                format: "github-actions".into(),
-                key: "job.permissions".into(),
-                expect: ConfigExpect::Equals {
-                    value: "contents: read".into(),
-                },
+                format: "terraform".into(),
+                key: "resource.google_container_node_pool.node_locations-count".into(),
+                expect: ConfigExpect::Equals { value: "3".into() },
                 confidence: 0.9,
                 rationale: String::new(),
-                control: "RC-044".into(),
+                control: "RC-017".into(),
                 severity: "medium".into(),
                 fix: String::new(),
                 gate: String::new(),
             }],
             ..Default::default()
         };
-        let dir = repo_with_workflow("on: push\njobs:\n  a:\n    runs-on: x\n");
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("main.tf"),
+            "resource \"google_container_node_pool\" \"p\" {\n  cluster = \"c\"\n}\n",
+        )
+        .unwrap();
         let out = run(dir.path(), &SpecCache::from_file(sf), "snap");
         assert!(
             out.coverage.abstain_outside_repo >= 1,
@@ -622,7 +598,7 @@ mod tests {
         let line = |needle: &str| text.lines().position(|l| l.contains(needle));
         assert!(
             text.contains(&format!(
-                "config keys: {} emitted \u{00b7} 2 specced \u{00b7} {} awaiting a spec \u{00b7} {} vocabulary only",
+                "config keys: {} emitted \u{00b7} 1 specced \u{00b7} {} awaiting a spec \u{00b7} {} vocabulary only",
                 q.emitted, q.mint_queue, q.vocabulary_only
             )),
             "{text}"

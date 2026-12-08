@@ -5142,7 +5142,7 @@ fn hook_scan_without_consent_stays_deterministic_only() {
 // --- G6 Argo/Flux family ---
 
 /// A repo with GitOps CRs only (no code lane): an Argo CD Application that
-/// auto-syncs a floating branch with no retry and no selfHeal, a Flux
+/// auto-syncs a floating branch with no selfHeal, a Flux
 /// GitRepository tracking a branch, and an Argo Experiment the family does not
 /// parse. Seed config-key specs cover the pin-shape and remediation keys.
 fn write_argo_flux_fixtures(dir: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -5178,7 +5178,6 @@ fn write_argo_flux_fixtures(dir: &std::path::Path) -> (std::path::PathBuf, std::
         "config_keys":[
             {"format":"argo-cd","key":"application.targetRevision.shape","expect":{"kind":"equals","value":"pinned"},"confidence":0.9,"control":"RC-050","severity":"medium","fix":"pin targetRevision to a tag or commit SHA","rationale":"HEAD/branch refs float"},
             {"format":"argo-cd","key":"application.syncPolicy.automated.selfHeal","expect":{"kind":"equals","value":"true"},"confidence":0.9,"control":"RC-036","severity":"medium","fix":"set syncPolicy.automated.selfHeal: true","rationale":"drift is not remediated by default"},
-            {"format":"argo-cd","key":"application.syncPolicy.retry","expect":{"kind":"pattern","name":"configured"},"confidence":0.9,"control":"RC-036","severity":"medium","fix":"set syncPolicy.retry (limit + backoff)","rationale":"an automated sync loop needs a bounded retry"},
             {"format":"flux","key":"gitrepository.ref.shape","expect":{"kind":"one_of","values":["commit","semver","tag"]},"confidence":0.9,"control":"RC-050","severity":"medium","fix":"track a tag, semver range, or commit instead of a branch","rationale":"branch refs float"}
         ]
     }"#).unwrap();
@@ -5212,12 +5211,6 @@ fn scan_runs_the_argo_flux_family_and_reports_its_findings() {
     assert!(
         stdout.contains("argo-cd application.syncPolicy.automated.selfHeal"),
         "selfHeal-off must surface: {stdout}"
-    );
-    // The issue's canonical decidable absence: automated sync, no retry —
-    // an as-authored-absent packet judged by the `configured` pattern.
-    assert!(
-        stdout.contains("argo-cd application.syncPolicy.retry"),
-        "missing retry must surface: {stdout}"
     );
     // The Flux source tracks a branch: shape-only fact vs the pin spec.
     assert!(

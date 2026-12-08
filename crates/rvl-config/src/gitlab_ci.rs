@@ -3,10 +3,8 @@
 //!
 //! Emits per-job facts:
 //!
-//!   * `job.timeout` — job-level, else the `default:` block (the provenance
-//!     chain records the fallthrough), else UNRESOLVABLE: the project-level
-//!     timeout is a GitLab setting no committed file can see.
-//!   * `job.retry` — job-level, else `default:`, else the documented `0`.
+//!   * `job.retry` — job-level, else the `default:` block (the provenance
+//!     chain records the fallthrough), else the documented `0`.
 //!   * `job.allow_failure` — explicit, else the documented default, which is
 //!     `true` for manual jobs (`when: manual`) and `false` otherwise.
 //!
@@ -142,38 +140,6 @@ impl ConfigRetriever for GitlabCi {
                     key: crate::key_ledger::declared("gitlab-ci", deploy_check::CLASS_KEY),
                     values: vec![class.to_string()],
                 });
-            }
-
-            // job.timeout: job > default block > project setting (outside repo).
-            match (get(job, "timeout"), dget("timeout")) {
-                (Some(v), _) => out.packets.push(packet(
-                    &unit,
-                    "job.timeout",
-                    Some(render_value(v)),
-                    Resolution::AsAuthored,
-                    vec![ProvenanceStep::new(rel_path, &jpath("timeout"), "explicit")],
-                )),
-                (None, Some(v)) => out.packets.push(packet(
-                    &unit,
-                    "job.timeout",
-                    Some(render_value(v)),
-                    Resolution::AsAuthored,
-                    vec![
-                        ProvenanceStep::new(rel_path, &jpath("timeout"), "absent"),
-                        ProvenanceStep::new(rel_path, "default.timeout", "default-block"),
-                    ],
-                )),
-                (None, None) => out.packets.push(packet(
-                    &unit,
-                    "job.timeout",
-                    None,
-                    Resolution::Unresolvable,
-                    vec![
-                        ProvenanceStep::new(rel_path, &jpath("timeout"), "absent"),
-                        ProvenanceStep::new(rel_path, "default.timeout", "absent"),
-                        ProvenanceStep::new("", "project CI timeout", "project-setting"),
-                    ],
-                )),
             }
 
             // job.retry: job > default block > documented 0.
@@ -380,34 +346,38 @@ mod tests {
     }
 
     #[test]
-    fn job_timeout_falls_through_the_default_block_with_a_chain() {
-        let got = packets("default:\n  timeout: 30m\nbuild:\n  script: make\n");
-        let p = find(&got, "job:build", "job.timeout");
-        assert_eq!(p.resolved_value.as_deref(), Some("30m"));
+    fn job_retry_falls_through_the_default_block_with_a_chain() {
+        let got = packets("default:\n  retry: 1\nbuild:\n  script: make\n");
+        let p = find(&got, "job:build", "job.retry");
+        assert_eq!(p.resolved_value.as_deref(), Some("1"));
         assert_eq!(p.resolution, Resolution::AsAuthored);
         assert_eq!(p.provenance.len(), 2);
         assert_eq!(p.provenance[0].role, "absent");
-        assert_eq!(p.provenance[1].key_path, "default.timeout");
+        assert_eq!(p.provenance[1].key_path, "default.retry");
         assert_eq!(p.provenance[1].role, "default-block");
     }
 
     #[test]
-    fn job_timeout_without_any_committed_setting_is_unresolvable() {
-        // The project-level timeout is a GitLab setting; the repo cannot know
-        // it, so the packet is unresolvable and the lane will abstain.
-        let got = packets("build:\n  script: make\n");
-        let p = find(&got, "job:build", "job.timeout");
-        assert_eq!(p.resolution, Resolution::Unresolvable);
-        assert_eq!(p.resolved_value, None);
-        assert_eq!(p.provenance.last().unwrap().role, "project-setting");
+    fn explicit_job_retry_wins_over_the_default_block() {
+        let got = packets("default:\n  retry: 1\nbuild:\n  script: make\n  retry: 2\n");
+        let p = find(&got, "job:build", "job.retry");
+        assert_eq!(p.resolved_value.as_deref(), Some("2"));
+        assert_eq!(p.provenance.len(), 1);
     }
 
     #[test]
-    fn explicit_job_timeout_wins_over_the_default_block() {
-        let got = packets("default:\n  timeout: 30m\nbuild:\n  script: make\n  timeout: 90m\n");
-        let p = find(&got, "job:build", "job.timeout");
-        assert_eq!(p.resolved_value.as_deref(), Some("90m"));
-        assert_eq!(p.provenance.len(), 1);
+    fn job_timeout_is_not_a_fact_of_its_own() {
+        for yaml in [
+            "default:\n  timeout: 30m\nbuild:\n  script: make\n  timeout: 90m\n",
+            "build:\n  script: make\n",
+        ] {
+            let got = packets(yaml);
+            assert!(
+                !got.packets.iter().any(|p| p.key == "job.timeout"),
+                "{:?}",
+                got.packets
+            );
+        }
     }
 
     #[test]

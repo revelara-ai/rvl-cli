@@ -73,11 +73,14 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("argo-cd", "application.ignoreDifferences"),
     judged("argo-cd", "application.project"),
     judged("argo-cd", "application.revisionHistoryLimit"),
-    judged("argo-cd", "application.syncPolicy.automated"),
+    vocabulary_only(
+        "argo-cd",
+        "application.syncPolicy.automated",
+        "a supporting fact for application.syncPolicy.automated.enabled, .prune and .selfHeal, which exist only where it is set; not judged on its own",
+    ),
     judged("argo-cd", "application.syncPolicy.automated.enabled"),
     judged("argo-cd", "application.syncPolicy.automated.prune"),
     judged("argo-cd", "application.syncPolicy.automated.selfHeal"),
-    judged("argo-cd", "application.syncPolicy.retry"),
     judged("argo-cd", "application.targetRevision.shape"),
     judged("argo-rollouts", "analysistemplate.metrics.count"),
     judged(
@@ -132,7 +135,6 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
         "job.deploy-class",
         "a guard predicate: what a deploy job deploys, a service or infrastructure",
     ),
-    judged("github-actions", "job.permissions"),
     judged("github-actions", "job.post-deploy-check"),
     vocabulary_only(
         "github-actions",
@@ -162,7 +164,6 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     ),
     judged("gitlab-ci", "job.post-deploy-check"),
     judged("gitlab-ci", "job.retry"),
-    judged("gitlab-ci", "job.timeout"),
     judged("kubernetes", "autoscaler.bounds-equal"),
     judged("kubernetes", "autoscaler.floor-of-one"),
     judged("kubernetes", "container.image-pull-policy"),
@@ -180,7 +181,11 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     judged("kubernetes", "container.resources.requests.cpu"),
     judged("kubernetes", "container.resources.requests.memory"),
     judged("kubernetes", "container.run-as-user-class"),
-    judged("kubernetes", "container.security-context"),
+    vocabulary_only(
+        "kubernetes",
+        "container.security-context",
+        "a supporting fact for container.run-as-user-class, the value half of the same block; not judged on its own",
+    ),
     judged("kubernetes", "container.startup-probe"),
     judged("kubernetes", "hpa.max-replicas"),
     judged("kubernetes", "hpa.min-replicas"),
@@ -225,7 +230,11 @@ pub const EMITTED_KEYS: &[EmittedKey] = &[
     ),
     judged("kubernetes", "workload.strategy.max-surge"),
     judged("kubernetes", "workload.strategy.max-unavailable"),
-    judged("kubernetes", "workload.strategy.type"),
+    vocabulary_only(
+        "kubernetes",
+        "workload.strategy.type",
+        "a supporting fact for workload.strategy.max-surge and .max-unavailable, which exist only for a RollingUpdate; not judged on its own",
+    ),
     judged("kyverno", "rule.validate.failureAction"),
     judged("loki", "limits_config.retention_period-effective"),
     judged("loki", "table_manager.retention_period-effective"),
@@ -730,9 +739,9 @@ mod tests {
         assert_eq!(q.emitted, EMITTED_KEYS.len());
         assert_eq!(q.keys.len(), q.emitted);
         assert_eq!(q.specced, 2);
-        // Three terraform raw-identity keys, twenty guard predicates, and the
-        // liveness probe path.
-        assert_eq!(q.vocabulary_only, 24);
+        // Three terraform raw-identity keys, twenty guard predicates, the
+        // liveness probe path, and three supporting facts.
+        assert_eq!(q.vocabulary_only, 27);
         assert_eq!(q.specced + q.mint_queue + q.vocabulary_only, q.emitted);
         let row = q.keys.iter().find(|r| r.key == "module.version-pin");
         assert!(
