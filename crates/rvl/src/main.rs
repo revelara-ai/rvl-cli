@@ -5766,8 +5766,7 @@ fn incremental_scan_pass(
         return Ok(IncrementalScan::no_source());
     }
 
-    let index =
-        progress.suspend(|| open_packet_index(index_dir, rvl_index::DEFAULT_OPEN_TIMEOUT))?;
+    let index = progress.suspend(|| open_pass_index(index_dir))?;
     let candidates = pass_candidates(&index, path, candidates, scope)?;
     let name = snapshot_name(path);
     let root = path.to_path_buf();
@@ -6038,6 +6037,22 @@ fn open_packet_index(
         );
     }
     Ok(index)
+}
+
+/// The index a scan pass reads. A busy one (another rvl process holds it: a
+/// scan, or the background reindex a cut hook scan starts) does not fail
+/// the scan: the pass reads without it, retrieving every candidate itself and
+/// recording nothing. That is slower, not less complete, so it is a note and
+/// not a degradation; a budget cut on the way is reported as any other.
+/// `rvl index ...` opens through [`open_packet_index`] and still fails busy.
+fn open_pass_index(index_dir: &Path) -> anyhow::Result<rvl_index::PacketIndex> {
+    match open_packet_index(index_dir, rvl_index::DEFAULT_OPEN_TIMEOUT) {
+        Err(e) if e.downcast_ref::<rvl_index::IndexBusy>().is_some() => {
+            eprintln!("note: index busy: reading without it; another {BIN} process (a scan or a reindex) holds it");
+            rvl_index::PacketIndex::in_memory()
+        }
+        opened => opened,
+    }
 }
 
 /// Seed the packet index from a full scan's stream, so the next

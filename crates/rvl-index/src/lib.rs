@@ -177,8 +177,11 @@ impl PacketIndex {
     /// nobody watching, and failing instantly because a status check held
     /// the lock for a few milliseconds throws away the whole reindex.
     ///
-    /// Only `DatabaseAlreadyOpen` is retried. A storage error will not
-    /// resolve itself, and retrying one for a minute only delays the report.
+    /// Only another process at work is retried: its lock, or the index
+    /// directory briefly missing or in the way while that process creates,
+    /// replaces or clears it (see `is_contended`). Either still there at
+    /// the timeout is [`IndexBusy`]. Any other storage error will not resolve
+    /// itself, and retrying one for a minute only delays the report.
     ///
     /// An index in an older on-disk format (one written by redb 2, which
     /// redb 4 refuses to open) is deleted and created afresh. The index is a
@@ -186,16 +189,39 @@ impl PacketIndex {
     /// refills it. The rebuild is recorded, never silent: see
     /// [`PacketIndex::rebuilt_from_old_format`].
     pub fn open_with_timeout(path: &Path, timeout: Duration) -> anyhow::Result<Self> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
         let started = Instant::now();
         let mut backoff = Duration::from_millis(25);
         let mut rebuilt_from_old_format = false;
         let db = loop {
-            match redb::Database::create(path) {
+            // Made again on every attempt: another process may be creating,
+            // replacing or clearing the directory while this one opens it.
+            if let Some(parent) = path.parent() {
+                if let Err(e) = std::fs::create_dir_all(parent) {
+                    if !is_setup_race(&e) {
+                        return Err(anyhow::Error::new(e)).with_context(|| {
+                            format!("creating packet index directory {}", parent.display())
+                        });
+                    }
+                }
+            }
+            let dir_before = path.parent().and_then(dir_identity);
+            match redb::Database::create(path)
+                .map_err(redb::Error::from)
+                .and_then(with_table)
+            {
                 Ok(db) => break db,
-                Err(redb::DatabaseError::DatabaseAlreadyOpen) => {
+                // Another process clearing the directory never takes away
+                // the right to write in it, so this is the directory as it
+                // stays: waiting would only delay the report.
+                Err(redb::Error::Io(e)) if is_not_writable(&e) => {
+                    return Err(anyhow::Error::new(e))
+                        .with_context(|| format!("creating packet index at {}", path.display()))
+                }
+                // A cleared directory fails an open with whatever the
+                // platform reports for a file unlinked under it (macOS can
+                // say "Invalid argument"), so the directory is asked, not
+                // the error.
+                Err(e) if is_contended(&e) || dir_moved(path, dir_before) => {
                     if started.elapsed() + backoff >= timeout {
                         return Err(anyhow::Error::new(IndexBusy {
                             path: path.to_path_buf(),
@@ -207,10 +233,17 @@ impl PacketIndex {
                 }
                 // Once only: a second refusal after the delete is a real
                 // fault, and looping on it would never end.
-                Err(redb::DatabaseError::UpgradeRequired(_)) if !rebuilt_from_old_format => {
-                    std::fs::remove_file(path).with_context(|| {
-                        format!("removing old-format packet index at {}", path.display())
-                    })?;
+                Err(redb::Error::UpgradeRequired(_)) if !rebuilt_from_old_format => {
+                    match std::fs::remove_file(path) {
+                        // Another process got there first: the file is gone
+                        // either way.
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(anyhow::Error::new(e)).with_context(|| {
+                                format!("removing old-format packet index at {}", path.display())
+                            });
+                        }
+                        _ => {}
+                    }
                     rebuilt_from_old_format = true;
                 }
                 Err(e) => {
@@ -219,15 +252,21 @@ impl PacketIndex {
                 }
             }
         };
-        // Materialize the table so reads on a fresh index do not error.
-        let tx = db.begin_write()?;
-        {
-            let _ = tx.open_table(ENTRIES)?;
-        }
-        tx.commit()?;
         Ok(Self {
             db,
             rebuilt_from_old_format,
+        })
+    }
+
+    /// An empty index that lives in memory and is gone when dropped. For a
+    /// pass that cannot have the real one: it reuses nothing, so every file
+    /// is retrieved, and what it records is never written to disk.
+    pub fn in_memory() -> anyhow::Result<Self> {
+        let db =
+            redb::Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
+        Ok(Self {
+            db: with_table(db)?,
+            rebuilt_from_old_format: false,
         })
     }
 
@@ -460,6 +499,76 @@ impl From<Entry> for Indexed {
     }
 }
 
+/// Materialize the entries table so reads on a fresh index do not error.
+fn with_table(db: redb::Database) -> Result<redb::Database, redb::Error> {
+    let tx = db.begin_write()?;
+    {
+        let _ = tx.open_table(ENTRIES)?;
+    }
+    tx.commit()?;
+    Ok(db)
+}
+
+/// Is this open failure another process at work on the index rather than a
+/// fault in it? Either it holds redb's lock, or it is creating, replacing or
+/// clearing the index directory at this moment, so the file or its directory
+/// is briefly missing or in the way. Both pass, so both are waited out.
+fn is_contended(e: &redb::Error) -> bool {
+    match e {
+        redb::Error::DatabaseAlreadyOpen => true,
+        redb::Error::Io(io) => is_setup_race(io),
+        _ => false,
+    }
+}
+
+/// Did another process clear or replace the index directory during an open
+/// that started with the directory at `before`? Then the open's error says
+/// nothing about the index, and the next attempt meets the directory as it
+/// is now. The identity alone can miss it: a directory removed and made
+/// again may get the same inode back, so a missing index file counts too.
+fn dir_moved(path: &Path, before: Option<DirIdentity>) -> bool {
+    !path.exists() || path.parent().and_then(dir_identity) != before
+}
+
+#[cfg(unix)]
+type DirIdentity = (u64, u64);
+#[cfg(not(unix))]
+type DirIdentity = ();
+
+/// The identity of the directory at `dir`, which a remove and recreate
+/// changes though the path stays the same. `None` when it is not there.
+#[cfg(unix)]
+fn dir_identity(dir: &Path) -> Option<DirIdentity> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(dir).ok().map(|m| (m.dev(), m.ino()))
+}
+
+/// Without a stable file identity only absence is seen.
+#[cfg(not(unix))]
+fn dir_identity(dir: &Path) -> Option<DirIdentity> {
+    dir.exists().then_some(())
+}
+
+/// The errors of a directory the index cannot be written to, which no other
+/// process at work on the index causes.
+fn is_not_writable(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
+}
+
+/// The errors a directory gives while another process creates, replaces or
+/// clears it.
+fn is_setup_race(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::NotFound | ErrorKind::AlreadyExists | ErrorKind::DirectoryNotEmpty
+    )
+}
+
 /// Index key for a path. Absolute where possible so the same file is not
 /// indexed twice under different relative spellings.
 fn key_of(file: &Path) -> String {
@@ -504,6 +613,113 @@ mod tests {
         assert_eq!(
             idx.plan_reload_with(files, |_| true).unchanged,
             vec![tu.clone()]
+        );
+    }
+
+    /// Another process clearing and recreating the index directory while
+    /// this one opens it: every open ends with the index or with
+    /// `IndexBusy`, never with the directory's own error.
+    #[test]
+    fn an_index_directory_cleared_mid_open_is_waited_out_never_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        let path = index_dir.join("packets.redb");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let churn = {
+            let (stop, index_dir) = (std::sync::Arc::clone(&stop), index_dir.clone());
+            std::thread::spawn(move || {
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let _ = std::fs::remove_dir_all(&index_dir);
+                    let _ = std::fs::create_dir_all(&index_dir);
+                }
+            })
+        };
+        let mut failures = Vec::new();
+        for _ in 0..100 {
+            if let Err(e) = PacketIndex::open_with_timeout(&path, Duration::from_secs(2)) {
+                if e.downcast_ref::<IndexBusy>().is_none() {
+                    failures.push(format!("{e:#}"));
+                }
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        churn.join().unwrap();
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// A directory removed and made again under the same path is a moved
+    /// directory, whatever error the open saw; one left alone is not.
+    #[cfg(unix)]
+    #[test]
+    fn a_directory_recreated_under_the_same_path_counts_as_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        let path = index_dir.join("packets.redb");
+        std::fs::create_dir_all(&index_dir).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        // Held so the recreated directory cannot reuse its inode.
+        let _old = std::fs::File::open(&index_dir).unwrap();
+        let before = dir_identity(&index_dir);
+        assert!(!dir_moved(&path, before));
+
+        std::fs::remove_dir_all(&index_dir).unwrap();
+        std::fs::create_dir_all(&index_dir).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        assert!(dir_moved(&path, before));
+
+        std::fs::remove_file(&path).unwrap();
+        assert!(dir_moved(&path, dir_identity(&index_dir)));
+
+        std::fs::remove_dir_all(&index_dir).unwrap();
+        assert!(dir_moved(&path, before));
+    }
+
+    /// An index directory nobody else touches, where the index cannot be
+    /// created, is that error at once: not `IndexBusy` after the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_index_directory_is_an_error_not_a_busy_index() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        std::fs::create_dir_all(&index_dir).unwrap();
+        std::fs::set_permissions(&index_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes through a read-only mode, so there is no error to see.
+        if std::fs::write(index_dir.join("probe"), b"").is_ok() {
+            return;
+        }
+        let timeout = Duration::from_secs(5);
+        let started = Instant::now();
+        let opened = PacketIndex::open_with_timeout(&index_dir.join("packets.redb"), timeout);
+        let waited = started.elapsed();
+        std::fs::set_permissions(&index_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = opened
+            .err()
+            .expect("a read-only directory cannot hold a new index");
+        assert!(e.downcast_ref::<IndexBusy>().is_none(), "{e:#}");
+        assert!(waited < timeout / 2, "waited {waited:?} before: {e:#}");
+    }
+
+    /// The in-memory index reuses nothing and leaves nothing on disk.
+    #[test]
+    fn the_in_memory_index_starts_empty_and_writes_nowhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("main.go");
+        std::fs::write(&f, "package main\n").unwrap();
+        let h = hash_file(&f).unwrap();
+        let files = std::slice::from_ref(&f);
+
+        let idx = PacketIndex::in_memory().unwrap();
+        assert!(idx.is_empty().unwrap());
+        assert_eq!(idx.plan_reload(files).changed, vec![f.clone()]);
+        idx.put(&f, &h, &[]).unwrap();
+        drop(idx);
+
+        let names: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(names.len(), 1, "only the source file is on disk");
+        assert_eq!(
+            PacketIndex::in_memory().unwrap().plan_reload(files).changed,
+            vec![f.clone()]
         );
     }
 }
