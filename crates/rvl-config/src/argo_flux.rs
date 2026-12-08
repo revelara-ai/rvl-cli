@@ -28,9 +28,7 @@
 //!   * Application / ApplicationSet (`argoproj.io`, format `argo-cd`) —
 //!     `application.syncPolicy.automated` (presence), `.prune` / `.selfHeal`
 //!     (documented `false` defaults), `.enabled` (documented `true`: an
-//!     automated block switched off), `application.syncPolicy.retry`
-//!     (automated apps only: an unattended sync loop with no bounded retry
-//!     is the risk a spec judges), `application.targetRevision.shape`
+//!     automated block switched off), `application.targetRevision.shape`
 //!     (`pinned` | `floating`; HEAD/branch float, tag/SHA pin — the value is
 //!     the SHAPE, never the ref itself), `application.project`,
 //!     `application.ignoreDifferences`, `application.revisionHistoryLimit`
@@ -551,13 +549,6 @@ fn emit_application(e: &mut Emitter, spec: Option<&serde_yaml::Mapping>, base: &
                     Some(v) => e.authored(key, &key_path, v),
                     None => e.platform_default(key, &key_path, knob, default),
                 }
-            }
-            // Retry is judged where sync is automated: an unattended failure
-            // loop with no bounded retry is the risk. Manual-sync apps emit
-            // no retry packet.
-            match sync.and_then(|s| get(s, "retry")) {
-                Some(v) => e.authored("application.syncPolicy.retry", &jp("syncPolicy.retry"), v),
-                None => e.absent("application.syncPolicy.retry", &jp("syncPolicy.retry")),
             }
         }
         None => e.absent(
@@ -1313,7 +1304,7 @@ mod tests {
     }
 
     #[test]
-    fn automated_app_without_retry_emits_an_as_authored_absent_packet() {
+    fn automated_app_emits_its_presence_and_the_knob_defaults() {
         let got = packets(
             "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: guestbook\nspec:\n  destination:\n    server: https://kubernetes.default.svc\n  source:\n    repoURL: https://example.com/deploy.git\n  syncPolicy:\n    automated: {}\n",
         );
@@ -1324,20 +1315,6 @@ mod tests {
         );
         assert_eq!(auto.resolution, Resolution::AsAuthored);
         assert_eq!(auto.format, "argo-cd");
-
-        // The issue's canonical example: automated sync, no retry. The
-        // absence is authored — the CR is the whole intent — so the packet
-        // is AsAuthored("absent"), decidable by a `configured` spec.
-        let retry = find(
-            &got,
-            "application:guestbook",
-            "application.syncPolicy.retry",
-        );
-        assert_eq!(retry.resolved_value.as_deref(), Some(ABSENT_RENDERING));
-        assert_eq!(retry.resolution, Resolution::AsAuthored);
-        assert_eq!(retry.provenance.len(), 1);
-        assert_eq!(retry.provenance[0].key_path, "spec.syncPolicy.retry");
-        assert_eq!(retry.provenance[0].role, "absent");
 
         // The automated block's knobs default to the documented false.
         let self_heal = find(
@@ -1358,7 +1335,7 @@ mod tests {
     }
 
     #[test]
-    fn explicit_automated_knobs_and_retry_resolve_as_authored() {
+    fn explicit_automated_knobs_resolve_as_authored() {
         let got = packets(
             "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: g\nspec:\n  destination:\n    server: https://kubernetes.default.svc\n  source:\n    repoURL: https://example.com/deploy.git\n  syncPolicy:\n    automated:\n      prune: true\n      selfHeal: true\n    retry:\n      limit: 5\n",
         );
@@ -1372,26 +1349,21 @@ mod tests {
             .as_deref(),
             Some("true")
         );
-        let retry = find(&got, "application:g", "application.syncPolicy.retry");
-        assert_eq!(retry.resolved_value.as_deref(), Some(r#"{"limit":5}"#));
-        assert_eq!(retry.resolution, Resolution::AsAuthored);
+        assert!(
+            !got.packets.iter().any(|p| p.key.ends_with(".retry")),
+            "an authored retry is not a fact of its own: {:?}",
+            got.packets
+        );
     }
 
     #[test]
-    fn manual_sync_app_is_absent_automated_and_emits_no_retry_packet() {
+    fn manual_sync_app_is_absent_automated_and_emits_no_knob_packets() {
         let got = packets(
             "apiVersion: argoproj.io/v1alpha1\nkind: Application\nmetadata:\n  name: g\nspec:\n  destination:\n    server: https://kubernetes.default.svc\n  source:\n    repoURL: https://example.com/deploy.git\n  project: team-a\n",
         );
         let auto = find(&got, "application:g", "application.syncPolicy.automated");
         assert_eq!(auto.resolved_value.as_deref(), Some(ABSENT_RENDERING));
         assert_eq!(auto.resolution, Resolution::AsAuthored);
-        assert!(
-            !got.packets
-                .iter()
-                .any(|p| p.key == "application.syncPolicy.retry"),
-            "retry is judged only where sync is automated: {:?}",
-            got.packets
-        );
         assert!(
             !got.packets
                 .iter()
@@ -1464,10 +1436,14 @@ mod tests {
             p.provenance[0].key_path,
             "spec.template.spec.source.targetRevision"
         );
-        let retry = find(&got, "applicationset:fleet", "application.syncPolicy.retry");
+        let auto = find(
+            &got,
+            "applicationset:fleet",
+            "application.syncPolicy.automated",
+        );
         assert_eq!(
-            retry.provenance[0].key_path,
-            "spec.template.spec.syncPolicy.retry"
+            auto.provenance[0].key_path,
+            "spec.template.spec.syncPolicy.automated"
         );
     }
 

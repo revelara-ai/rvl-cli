@@ -3,15 +3,11 @@
 //! cleanest case (item 2).
 //!
 //! Emits FACTS about the keys the G6 control set cares about (change
-//! management RC-013/014, supply chain RC-045, least privilege RC-044):
+//! management RC-013/014, supply chain RC-045):
 //!
 //!   * `job.timeout-minutes` — explicit, else the documented 360-minute
 //!     platform default.
 //!   * `job.continue-on-error` — explicit, else the documented `false`.
-//!   * `job.permissions` — job-level, else inherited from the workflow-level
-//!     `permissions:` (the provenance chain records the inheritance), else
-//!     UNRESOLVABLE: the GITHUB_TOKEN default is an org/repo setting no
-//!     committed file can see.
 //!   * `workflow.concurrency` — explicit, else the documented "none".
 //!   * `step.uses.ref` — the version reference of every external
 //!     `owner/repo@ref` action (the pinning control's evidence). Local
@@ -290,8 +286,6 @@ fn retrieve_in(
     // Some(any job publishes), or None once any job's steps are out of sight.
     let mut wf_publishes = Some(false);
 
-    // Workflow-level facts consulted by the per-job resolution below.
-    let wf_permissions = get(root, "permissions");
     let wf_concurrency = get(root, "concurrency");
 
     // workflow.concurrency: explicit, else the documented default (no
@@ -447,44 +441,6 @@ fn retrieve_in(
                 vec![
                     ProvenanceStep::new(rel_path, &jpath("continue-on-error"), "absent"),
                     ProvenanceStep::new("", "continue-on-error", "platform-default"),
-                ],
-            )),
-        }
-
-        // job.permissions: job-level overrides workflow-level; with neither,
-        // the GITHUB_TOKEN default is an org/repo setting — unresolvable from
-        // the repo, and said so rather than guessed.
-        match (get(job, "permissions"), wf_permissions) {
-            (Some(v), _) => out.packets.push(packet(
-                &unit,
-                "job.permissions",
-                Some(render_value(v)),
-                Resolution::AsAuthored,
-                vec![ProvenanceStep::new(
-                    rel_path,
-                    &jpath("permissions"),
-                    "explicit",
-                )],
-            )),
-            (None, Some(v)) => out.packets.push(packet(
-                &unit,
-                "job.permissions",
-                Some(render_value(v)),
-                Resolution::AsAuthored,
-                vec![
-                    ProvenanceStep::new(rel_path, &jpath("permissions"), "absent"),
-                    ProvenanceStep::new(rel_path, "permissions", "inherited"),
-                ],
-            )),
-            (None, None) => out.packets.push(packet(
-                &unit,
-                "job.permissions",
-                None,
-                Resolution::Unresolvable,
-                vec![
-                    ProvenanceStep::new(rel_path, &jpath("permissions"), "absent"),
-                    ProvenanceStep::new(rel_path, "permissions", "absent"),
-                    ProvenanceStep::new("", "GITHUB_TOKEN default permissions", "repo-setting"),
                 ],
             )),
         }
@@ -852,38 +808,18 @@ mod tests {
     }
 
     #[test]
-    fn job_permissions_inherit_from_workflow_with_a_two_step_chain() {
-        let got = packets(
-            "on: push\npermissions:\n  contents: read\njobs:\n  build:\n    runs-on: ubuntu-latest\n",
-        );
-        let p = find(&got, "job:build", "job.permissions");
-        assert_eq!(p.resolution, Resolution::AsAuthored);
-        assert_eq!(p.resolved_value.as_deref(), Some(r#"{"contents":"read"}"#));
-        assert_eq!(p.provenance.len(), 2);
-        assert_eq!(p.provenance[0].role, "absent", "job level consulted first");
-        assert_eq!(p.provenance[1].key_path, "permissions");
-        assert_eq!(p.provenance[1].role, "inherited");
-    }
-
-    #[test]
-    fn job_level_permissions_override_workflow_level() {
-        let got = packets(
+    fn permissions_are_not_a_fact_of_their_own() {
+        for yaml in [
             "on: push\npermissions: read-all\njobs:\n  build:\n    runs-on: ubuntu-latest\n    permissions: write-all\n",
-        );
-        let p = find(&got, "job:build", "job.permissions");
-        assert_eq!(p.resolved_value.as_deref(), Some("write-all"));
-        assert_eq!(p.provenance.len(), 1, "job level decided; no chain");
-    }
-
-    #[test]
-    fn absent_permissions_everywhere_is_unresolvable_not_guessed() {
-        // The GITHUB_TOKEN default is an org/repo setting. Nothing in the
-        // repo can resolve it, so the packet says so and the lane abstains.
-        let got = packets("on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n");
-        let p = find(&got, "job:build", "job.permissions");
-        assert_eq!(p.resolution, Resolution::Unresolvable);
-        assert_eq!(p.resolved_value, None);
-        assert_eq!(p.provenance.last().unwrap().role, "repo-setting");
+            "on: push\njobs:\n  build:\n    runs-on: ubuntu-latest\n",
+        ] {
+            let got = packets(yaml);
+            assert!(
+                !got.packets.iter().any(|p| p.key.contains("permissions")),
+                "{:?}",
+                got.packets
+            );
+        }
     }
 
     #[test]

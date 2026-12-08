@@ -1208,8 +1208,8 @@ fn emit_doc(doc: &Value, set: &RenderedSet, em: &mut Emitter) {
             "none",
         );
 
-        // The security context above is judged for presence. This is the
-        // value half: a context that is present and still asks for UID 0.
+        // The security context above is its presence. This is the value
+        // half: a context that is present and still asks for UID 0.
         match run_as_user_class(doc, &cpath, &prefix) {
             Ok((class, Some(path))) => {
                 em.derived(&cunit, RUN_AS_USER_CLASS_KEY, &path, &path, class);
