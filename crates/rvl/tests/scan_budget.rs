@@ -28,37 +28,80 @@ impl Repo {
     /// a grandchild's, one line per run, then waits on the grandchild for a
     /// minute.
     fn new() -> Repo {
+        Repo::with(
+            "package main\n\nfunc main() {}\n",
+            "echo $$ >> {d}/leader\nsleep 60 &\necho $! >> {d}/grandchild\nwait\n",
+            r#"{"apis":[],"configs":[]}"#,
+        )
+    }
+
+    /// A Go-only repo whose retriever is a stub that answers at once with
+    /// one unbounded `http.Client.Do` in `main.go`, under a spec that finds
+    /// it.
+    fn with_finding() -> Repo {
+        Repo::with(
+            "package main\n\nimport \"net/http\"\n\nfunc fetch(req *http.Request) (*http.Response, error) {\n\tc := &http.Client{}\n\treturn c.Do(req)\n}\n",
+            concat!(
+                "echo '{\"snapshot_id\":\"stub\",\"file_path\":\"main.go\",\"line_number\":7,",
+                "\"func\":\"Do\",\"client_type\":\"net/http.Client\",\"snippet\":\"c.Do(req)\",",
+                "\"lang\":\"go\",\"client_construction\":[{\"file\":\"main.go\",\"line\":6,",
+                "\"symbol\":\"net/http.Client\",\"source\":\"http.Client{}\"}]}'\n",
+                "echo '{\"packet_schema\":2,\"kind\":\"repo_config\",\"snapshot_id\":\"stub\",\"constructions\":[]}'\n",
+            ),
+            concat!(
+                r#"{"apis":[{"type":"net/http.Client","method":"Do","site_count":1,"blocking":"yes","#,
+                r#""bounded_by":["client_config"],"confidence":0.95,"rationale":"Do blocks"}],"#,
+                r#""configs":[{"type":"net/http.Client","bounds":"whole_call","scope":"this_client","#,
+                r#""confidence":1,"fields":["Timeout"],"rationale":"Timeout bounds the call"}]}"#,
+            ),
+        )
+    }
+
+    /// A repo of one `main.go`, a retriever stub that runs `body` (with
+    /// `{d}` naming the scratch directory) and the specs `specs`.
+    fn with(main_go: &str, body: &str, specs: &str) -> Repo {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(root.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
-        std::fs::write(dir.path().join("specs.json"), r#"{"apis":[],"configs":[]}"#).unwrap();
+        std::fs::write(root.join("main.go"), main_go).unwrap();
+        std::fs::write(dir.path().join("specs.json"), specs).unwrap();
         let stub = dir.path().join("goindex-stub");
         rvl_testgate::write_executable(
             &stub,
             &format!(
-                "#!/bin/sh\ncase \"$*\" in *packet-schema*) echo 2; exit 0;; esac\necho $$ >> {d}/leader\nsleep 60 &\necho $! >> {d}/grandchild\nwait\n",
-                d = dir.path().display()
+                "#!/bin/sh\ncase \"$*\" in *packet-schema*) echo 2; exit 0;; esac\n{}",
+                body.replace("{d}", &dir.path().display().to_string())
             ),
         );
         Repo { dir, root, stub }
     }
 
-    fn scan(&self, args: &[&str]) -> (Output, Duration) {
-        let start = Instant::now();
-        let out = Command::new(env!("CARGO_BIN_EXE_rvl"))
+    /// Hold the packet index, as a background reindex does while it works.
+    fn hold_index(&self) -> rvl_index::PacketIndex {
+        rvl_index::PacketIndex::open(&self.dir.path().join("index").join("packets.redb"))
+            .expect("the test opens the index first")
+    }
+
+    /// Run `rvl <args>` in the repo with the scan's environment.
+    fn rvl(&self, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_rvl"))
             .current_dir(&self.root)
             .env("HOME", self.dir.path().join("home"))
             .env("RVL_CACHE_DIR", self.dir.path().join("cache"))
             .env("RVL_INDEX_DIR", self.dir.path().join("index"))
             .env("RVL_OFFLINE", "1")
             .env("RVL_GOINDEX", &self.stub)
-            .args(["scan", "."])
-            .arg("--specs-file")
-            .arg(self.dir.path().join("specs.json"))
             .args(args)
             .output()
-            .unwrap();
+            .unwrap()
+    }
+
+    fn scan(&self, args: &[&str]) -> (Output, Duration) {
+        let start = Instant::now();
+        let specs = self.dir.path().join("specs.json");
+        let mut argv = vec!["scan", ".", "--specs-file", specs.to_str().unwrap()];
+        argv.extend_from_slice(args);
+        let out = self.rvl(&argv);
         (out, start.elapsed())
     }
 
@@ -332,4 +375,44 @@ fn an_incremental_scan_cut_outside_a_hook_exits_4() {
         1,
         "only a hook scan starts a background reindex"
     );
+}
+
+/// A pre-commit scan over an index another rvl process holds reads without
+/// it: the commit is judged, not refused, and nothing says it is degraded.
+#[test]
+fn a_pre_commit_scan_over_a_held_index_reads_without_it() {
+    let r = Repo::with_finding();
+    r.stage();
+    let held = r.hold_index();
+    let (out, _) = r.scan(&["--incremental", "--changed-only", "--hook", "pre-commit"]);
+    let all = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert!(
+        all.contains("index busy: reading without it"),
+        "the scan says why it did not use the index:\n{all}"
+    );
+    assert!(all.contains("main.go:7"), "the change's finding:\n{all}");
+    assert!(all.contains("1 advisory"), "{all}");
+    assert!(
+        !all.contains("NOT CLEAN"),
+        "a busy index alone is not a cut:\n{all}"
+    );
+    drop(held);
+
+    // Nothing was recorded: the next pass still reads the file.
+    let (out, _) = r.scan(&["--incremental", "--changed-only", "--hook", "pre-commit"]);
+    let all = combined(&out);
+    assert!(all.contains("reused 0 files"), "{all}");
+    assert!(!all.contains("index busy"), "{all}");
+}
+
+/// `rvl index ...` exists to use the index, so a held one still fails it.
+#[test]
+fn a_reindex_over_a_held_index_still_fails_busy() {
+    let r = Repo::with_finding();
+    let _held = r.hold_index();
+    let out = r.rvl(&["index", "reindex", "."]);
+    let all = combined(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(all.contains("index busy"), "{all}");
 }
