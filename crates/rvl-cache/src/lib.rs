@@ -558,6 +558,10 @@ fn read_sig(resp: ureq::http::Response<ureq::Body>) -> anyhow::Result<String> {
         .read_to_string()?)
 }
 
+/// Path of the spec-cache routes on the Revelara API. The version names the
+/// cache schema this build reads; the tier fetchers append their suffix.
+const SPEC_CACHE_PATH: &str = "/api/v2/scanner/spec-cache";
+
 /// HTTP fetcher against the Revelara API: hash-conditional GET on the
 /// artifact, then the detached signature. Org-key auth via bearer token.
 pub struct HttpFetcher {
@@ -567,10 +571,7 @@ pub struct HttpFetcher {
 
 impl Fetcher for HttpFetcher {
     fn fetch(&self, current_hash: Option<&str>) -> anyhow::Result<Fetched> {
-        let url = format!(
-            "{}/api/v1/scanner/spec-cache",
-            self.base_url.trim_end_matches('/')
-        );
+        let url = format!("{}{SPEC_CACHE_PATH}", self.base_url.trim_end_matches('/'));
         let auth = format!("Bearer {}", self.org_key);
         let agent = http_agent();
         let mut req = agent.get(&url).header("Authorization", &auth);
@@ -620,7 +621,7 @@ pub struct OssHttpFetcher {
 impl Fetcher for OssHttpFetcher {
     fn fetch(&self, current_hash: Option<&str>) -> anyhow::Result<Fetched> {
         let url = format!(
-            "{}/api/v1/scanner/spec-cache/oss",
+            "{}{SPEC_CACHE_PATH}/oss",
             self.base_url.trim_end_matches('/')
         );
         let agent = http_agent();
