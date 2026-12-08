@@ -5305,23 +5305,33 @@ enum Budgeted<T> {
     Failed(anyhow::Error),
 }
 
-/// Run `f` on a worker thread and wait at most `cap`. On timeout the worker is
-/// left to finish and exit on its own (the process is short-lived); we never
-/// block past the cap. Sync by design: no async runtime, like the rest of the
-/// binary.
+/// Run `f` on a worker thread and wait at most `cap`. On timeout every helper
+/// the worker started is killed and reaped (within `child::CANCEL_REAP_BOUND`)
+/// before this returns, and the worker starts no more, so nothing the pass
+/// ran outlives the step even when rvl exits right after it. The worker
+/// thread itself is left to finish on its own. Sync by design: no async
+/// runtime, like the rest of the binary.
 fn run_with_budget<T, F>(cap: std::time::Duration, f: F) -> Budgeted<T>
 where
     T: Send + 'static,
     F: FnOnce() -> anyhow::Result<T> + Send + 'static,
 {
     let (tx, rx) = std::sync::mpsc::channel();
+    let scope = child::Scope::new();
+    let worker_scope = scope.clone();
     std::thread::spawn(move || {
+        let _entered = worker_scope.enter();
         let _ = tx.send(f());
     });
     match rx.recv_timeout(cap) {
         Ok(Ok(v)) => Budgeted::Done(v),
         Ok(Err(e)) => Budgeted::Failed(e),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Budgeted::TimedOut,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // Past the bound a group is only killed, not yet reaped; the scan
+            // goes on rather than hang on a machine too loaded to reap it.
+            scope.cancel(child::CANCEL_REAP_BOUND);
+            Budgeted::TimedOut
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Budgeted::Failed(anyhow::anyhow!("retrieval worker exited without a result"))
         }
@@ -11736,6 +11746,33 @@ mod tests {
             Ok(0u32)
         });
         assert!(matches!(slow, Budgeted::TimedOut), "the wall cap must fire");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_budget_cut_leaves_no_helper_running_when_retrieval_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let script = format!("echo $$ > {}; exec sleep 60", pidfile.display());
+        // No deadline of its own: only the budget's cancel can stop it.
+        let cut = run_with_budget(std::time::Duration::from_secs(2), move || {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.arg("-c").arg(&script);
+            child::run(&mut cmd, None)?;
+            Ok(())
+        });
+        assert!(matches!(cut, Budgeted::TimedOut), "the budget must cut it");
+        let leader: i32 = std::fs::read_to_string(&pidfile)
+            .expect("the helper started within the budget")
+            .trim()
+            .parse()
+            .unwrap();
+        // The group's leader is reaped, so its group is gone: no wait here.
+        // SAFETY: plain syscalls; signal 0 only checks.
+        let (leader_alive, group_alive) =
+            unsafe { (libc::kill(leader, 0) == 0, libc::killpg(leader, 0) == 0) };
+        assert!(!leader_alive, "the helper {leader} outlived the cut");
+        assert!(!group_alive, "the helper's group {leader} outlived the cut");
     }
 
     #[test]

@@ -17,9 +17,14 @@
 //!   group is live rvl forwards `SIGINT`/`SIGTERM`/`SIGHUP` to it as a kill
 //!   before dying of the signal itself. Without that, interrupting a scan
 //!   would leave its helpers running.
+//! * A [`Scope`] entered on a thread owns every group [`run`] starts there.
+//!   Cancelling it kills them all, refuses new ones, and waits until each is
+//!   reaped, so the budget that cancels a pass can stop waiting on the pass
+//!   without leaving its helpers behind.
 
 use std::io::Read;
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// How a bounded child ended.
@@ -34,7 +39,11 @@ pub enum Ran {
 /// Run `cmd` to completion, or until `deadline`. stdin is closed; stdout and
 /// stderr are captured, the same as `Command::output()`. `None` waits forever,
 /// still in its own process group.
+///
+/// Inside a cancelled [`Scope`] nothing starts and the call reports
+/// `TimedOut`, as it does for a child the cancel killed.
 pub fn run(cmd: &mut Command, deadline: Option<Instant>) -> std::io::Result<Ran> {
+    let scope = Scope::current();
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -44,7 +53,13 @@ pub fn run(cmd: &mut Command, deadline: Option<Instant>) -> std::io::Result<Ran>
         cmd.process_group(0);
         signals::install();
     }
-    let mut child = cmd.spawn()?;
+    let (mut child, mut tracked) = match &scope {
+        Some(s) => match s.spawn(cmd)? {
+            Some((child, tracked)) => (child, Some(tracked)),
+            None => return Ok(Ran::TimedOut),
+        },
+        None => (cmd.spawn()?, None),
+    };
     #[cfg(unix)]
     let _live = signals::Live::register(child.id());
     let (tx, rx) = std::sync::mpsc::channel();
@@ -56,7 +71,7 @@ pub fn run(cmd: &mut Command, deadline: Option<Instant>) -> std::io::Result<Ran>
             break Some(status);
         }
         let now = Instant::now();
-        if deadline.is_some_and(|d| now >= d) {
+        if deadline.is_some_and(|d| now >= d) || scope.as_ref().is_some_and(Scope::cancelled) {
             break None;
         }
         let left = deadline.map_or(pause, |d| d - now);
@@ -68,12 +83,21 @@ pub fn run(cmd: &mut Command, deadline: Option<Instant>) -> std::io::Result<Ran>
     // with none alive there is nothing to hit but a pid the kernel would have
     // to recycle as a new group leader within microseconds.
     kill_group(&mut child);
+    // A leader the cancel killed may have been reaped as an exit above; what
+    // it printed is not an answer.
+    let status = status.filter(|_| !scope.as_ref().is_some_and(Scope::cancelled));
     let Some(status) = status else {
-        child.wait()?;
+        let reaped = child.wait();
+        // Reaped (or beyond reaping): the scope may stop waiting on it.
+        drop(tracked.take());
+        reaped?;
         // The readers end on their own once the group's pipes close; nobody
         // needs what they hold.
         return Ok(Ran::TimedOut);
     };
+    // The leader is reaped and its group killed; the reads below wait only on
+    // pipes, which no cancel needs to wait for.
+    drop(tracked.take());
     let mut streams = [Vec::new(), Vec::new()];
     for _ in 0..streams.len() {
         let got = match deadline {
@@ -98,6 +122,122 @@ pub fn run(cmd: &mut Command, deadline: Option<Instant>) -> std::io::Result<Ran>
     }))
 }
 
+/// How long [`Scope::cancel`] waits for the groups it killed to be reaped.
+/// A killed leader is reaped on the next poll of [`run`], 50 ms at most, so
+/// this is reached only by a machine too loaded to schedule the poll.
+pub const CANCEL_REAP_BOUND: Duration = Duration::from_secs(5);
+
+/// The process groups [`run`] started on the threads that entered this scope.
+/// Cloning shares it.
+#[derive(Clone, Default)]
+pub struct Scope(Arc<ScopeState>);
+
+#[derive(Default)]
+struct ScopeState {
+    groups: Mutex<Groups>,
+    reaped: Condvar,
+}
+
+#[derive(Default)]
+struct Groups {
+    cancelled: bool,
+    /// Group ids started and not yet reaped.
+    live: Vec<u32>,
+}
+
+thread_local! {
+    static CURRENT: std::cell::RefCell<Option<Scope>> = const { std::cell::RefCell::new(None) };
+}
+
+impl Scope {
+    pub fn new() -> Scope {
+        Scope::default()
+    }
+
+    /// Make this the scope of every [`run`] on the calling thread until the
+    /// guard drops.
+    pub fn enter(&self) -> Entered {
+        let previous = CURRENT.with(|c| c.replace(Some(self.clone())));
+        Entered(previous)
+    }
+
+    fn current() -> Option<Scope> {
+        CURRENT.with(|c| c.borrow().clone())
+    }
+
+    fn groups(&self) -> std::sync::MutexGuard<'_, Groups> {
+        // A panic while holding the lock leaves the list itself intact.
+        self.0.groups.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.groups().cancelled
+    }
+
+    /// Start `cmd` and record its group, or start nothing once cancelled.
+    /// The lock is held across the spawn, so a cancel either sees the new
+    /// group and kills it or comes first and stops it starting.
+    fn spawn(&self, cmd: &mut Command) -> std::io::Result<Option<(Child, Tracked)>> {
+        let mut g = self.groups();
+        if g.cancelled {
+            return Ok(None);
+        }
+        let child = cmd.spawn()?;
+        g.live.push(child.id());
+        let tracked = Tracked {
+            scope: self.clone(),
+            pgid: child.id(),
+        };
+        Ok(Some((child, tracked)))
+    }
+
+    /// Kill every live group, refuse new ones, and wait up to `bound` for each
+    /// to be reaped. True when none is left.
+    pub fn cancel(&self, bound: Duration) -> bool {
+        let until = Instant::now() + bound;
+        let mut g = self.groups();
+        g.cancelled = true;
+        for &pgid in &g.live {
+            kill_pgid(pgid);
+        }
+        while !g.live.is_empty() {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return false;
+            }
+            g = match self.0.reaped.wait_timeout(g, left) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        true
+    }
+}
+
+/// Restores the thread's previous scope on drop.
+pub struct Entered(Option<Scope>);
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        CURRENT.with(|c| *c.borrow_mut() = previous);
+    }
+}
+
+/// A group the scope waits on, released once it is reaped.
+struct Tracked {
+    scope: Scope,
+    pgid: u32,
+}
+
+impl Drop for Tracked {
+    fn drop(&mut self) {
+        let mut g = self.scope.groups();
+        g.live.retain(|&p| p != self.pgid);
+        self.scope.0.reaped.notify_all();
+    }
+}
+
 /// Read one pipe to its end on a thread, sending the bytes tagged with `slot`.
 fn drain<R: Read + Send + 'static>(
     pipe: Option<R>,
@@ -115,16 +255,28 @@ fn drain<R: Read + Send + 'static>(
 
 #[cfg(unix)]
 fn kill_group(child: &mut std::process::Child) {
-    // SAFETY: plain syscall. The group id is the child's pid.
-    unsafe {
-        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
-    }
+    kill_pgid(child.id());
 }
 
 #[cfg(not(unix))]
 fn kill_group(child: &mut std::process::Child) {
     let _ = child.kill();
 }
+
+/// Kill a whole group by id. The group id is its leader's pid; the leader is
+/// not yet reaped, so the id cannot have been reused.
+#[cfg(unix)]
+fn kill_pgid(pgid: u32) {
+    // SAFETY: plain syscall.
+    unsafe {
+        libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+/// Without process groups the cancel cannot reach the child from here; the
+/// child's own poll sees the cancel and kills it.
+#[cfg(not(unix))]
+fn kill_pgid(_pgid: u32) {}
 
 /// Killing live groups when rvl itself is interrupted.
 #[cfg(unix)]
@@ -268,6 +420,51 @@ mod tests {
             gone(grandchild),
             "the grandchild {grandchild} outlived the kill"
         );
+    }
+
+    #[test]
+    fn a_cancelled_scope_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let scope = Scope::new();
+        assert!(scope.cancel(CANCEL_REAP_BOUND), "nothing live to wait on");
+        let _entered = scope.enter();
+        let got = run(&mut sh(&format!("touch {}", marker.display())), None).unwrap();
+        assert!(matches!(got, Ran::TimedOut), "{got:?}");
+        assert!(!marker.exists(), "a cancelled scope started a child");
+    }
+
+    #[test]
+    fn a_cancel_kills_and_reaps_a_running_child_before_it_returns() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let scope = Scope::new();
+        let worker_scope = scope.clone();
+        let script = format!("echo $$ > {}; exec sleep 60", pidfile.display());
+        let worker = std::thread::spawn(move || {
+            let _entered = worker_scope.enter();
+            run(&mut sh(&script), None).unwrap()
+        });
+        let until = Instant::now() + Duration::from_secs(10);
+        while std::fs::read_to_string(&pidfile).map_or(true, |s| !s.ends_with('\n')) {
+            assert!(Instant::now() < until, "the child never started");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let leader: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(scope.cancel(CANCEL_REAP_BOUND), "the child was not reaped");
+        // Reaped, not just signalled: the pid names no process at all.
+        // SAFETY: plain syscall; signal 0 only checks.
+        let alive = unsafe { libc::kill(leader, 0) } == 0;
+        assert!(
+            !alive,
+            "the leader {leader} is still a process after the cancel"
+        );
+        let got = worker.join().unwrap();
+        assert!(matches!(got, Ran::TimedOut), "{got:?}");
     }
 
     #[test]
