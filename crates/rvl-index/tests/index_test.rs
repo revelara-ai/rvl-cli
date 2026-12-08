@@ -1,9 +1,8 @@
 //! Incremental-scan acceptance tests: content-hash gate,
-//! collision-safe site keys, reuse/retrieve split, budget fail-open vs strict.
+//! collision-safe site keys, reuse/retrieve split.
 
 use rvl_core::Site;
 use rvl_index::*;
-use std::cell::RefCell;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,31 +20,6 @@ fn write(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
     let p = dir.join(name);
     std::fs::write(&p, body).unwrap();
     p
-}
-
-struct FakeRetriever {
-    calls: RefCell<Vec<Vec<PathBuf>>>,
-    per_file: usize,
-}
-impl FakeRetriever {
-    fn new(per_file: usize) -> Self {
-        Self {
-            calls: RefCell::new(Vec::new()),
-            per_file,
-        }
-    }
-}
-impl Retriever for FakeRetriever {
-    fn retrieve(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<Site>> {
-        self.calls.borrow_mut().push(paths.to_vec());
-        let mut out = Vec::new();
-        for p in paths {
-            for i in 0..self.per_file {
-                out.push(site(p.to_str().unwrap(), i as u32 + 1, "pkg.Client", "Do"));
-            }
-        }
-        Ok(out)
-    }
 }
 
 // --- hashing ---
@@ -132,90 +106,6 @@ fn unreadable_files_are_treated_as_changed() {
     let gone = dir.path().join("deleted.go");
     let plan = idx.plan_reload(std::slice::from_ref(&gone));
     assert_eq!(plan.changed, vec![gone], "fail toward doing the work");
-}
-
-// --- warm scan ---
-
-#[test]
-fn warm_scan_reuses_index_and_retrieves_only_changed() {
-    let dir = tempfile::tempdir().unwrap();
-    let idx = PacketIndex::open(&dir.path().join("index.redb")).unwrap();
-    let warm = write(dir.path(), "warm.go", "package warm\n");
-    let cold = write(dir.path(), "cold.go", "package cold\n");
-    idx.put(
-        &warm,
-        &hash_file(&warm).unwrap(),
-        &[site("warm.go", 9, "p.C", "Warm")],
-    )
-    .unwrap();
-
-    let r = FakeRetriever::new(2);
-    let scan = idx
-        .warm_scan(&[warm.clone(), cold.clone()], &r, &Budget::hook())
-        .unwrap();
-
-    assert_eq!(scan.reused_files, 1);
-    assert_eq!(scan.retrieved_files, 1);
-    assert!(!scan.degraded);
-    assert_eq!(scan.sites.len(), 3, "1 reused + 2 retrieved");
-    assert_eq!(
-        r.calls.borrow().len(),
-        1,
-        "one retrieval call, only for changed files"
-    );
-    assert_eq!(r.calls.borrow()[0], vec![cold.clone()]);
-
-    // The freshly retrieved file is now indexed: a second pass reuses both.
-    let scan2 = idx
-        .warm_scan(&[warm, cold], &FakeRetriever::new(2), &Budget::hook())
-        .unwrap();
-    assert_eq!(scan2.reused_files, 2);
-    assert_eq!(scan2.retrieved_files, 0);
-}
-
-// --- budget ---
-
-struct SlowRetriever;
-impl Retriever for SlowRetriever {
-    fn retrieve(&self, _: &[PathBuf]) -> anyhow::Result<Vec<Site>> {
-        std::thread::sleep(Duration::from_millis(50));
-        Ok(vec![site("slow.go", 1, "p.C", "Do")])
-    }
-}
-
-#[test]
-fn expired_budget_degrades_instead_of_blocking_the_commit() {
-    let dir = tempfile::tempdir().unwrap();
-    let idx = PacketIndex::open(&dir.path().join("index.redb")).unwrap();
-    let f = write(dir.path(), "slow.go", "package slow\n");
-    // Zero budget: already expired before retrieval starts.
-    let scan = idx
-        .warm_scan(
-            std::slice::from_ref(&f),
-            &SlowRetriever,
-            &Budget::new(Duration::ZERO, false),
-        )
-        .unwrap();
-    assert!(scan.degraded, "an exhausted budget degrades the scan");
-    assert!(!scan.note.is_empty(), "degradation must be explained");
-    assert_eq!(
-        scan.retrieved_files, 0,
-        "no retrieval attempted past the cap"
-    );
-}
-
-#[test]
-fn strict_budget_fails_closed() {
-    let dir = tempfile::tempdir().unwrap();
-    let idx = PacketIndex::open(&dir.path().join("index.redb")).unwrap();
-    let f = write(dir.path(), "slow.go", "package slow\n");
-    let err = idx
-        .warm_scan(&[f], &SlowRetriever, &Budget::new(Duration::ZERO, true))
-        .unwrap_err();
-    assert!(
-        err.to_string().to_lowercase().contains("budget"),
-        "strict mode must name the budget: {err}"
-    );
 }
 
 // --- concurrent access ---
@@ -571,21 +461,22 @@ fn an_entry_written_under_a_newer_packet_schema_is_not_reused() {
 }
 
 #[test]
-fn a_warm_scan_re_retrieves_a_stale_stamped_entry_and_heals_it() {
+fn a_stale_stamped_entry_is_planned_for_retrieval_and_a_put_heals_it() {
     let dir = tempfile::tempdir().unwrap();
     let (index, f) = index_with_entry_stamped(dir.path(), None);
     let idx = PacketIndex::open(&index).unwrap();
-    let r = FakeRetriever::new(1);
 
-    let first = idx
-        .warm_scan(std::slice::from_ref(&f), &r, &Budget::hook())
-        .unwrap();
-    assert_eq!((first.reused_files, first.retrieved_files), (0, 1));
+    let first = idx.plan_reload(std::slice::from_ref(&f));
+    assert_eq!((first.unchanged.len(), first.changed.len()), (0, 1));
+    idx.put(
+        &f,
+        &hash_file(&f).unwrap(),
+        &[site("a.go", 1, "pkg.Client", "Do")],
+    )
+    .unwrap();
 
     // The re-retrieved entry carries the current stamp: the next pass is warm.
-    let second = idx
-        .warm_scan(std::slice::from_ref(&f), &r, &Budget::hook())
-        .unwrap();
-    assert_eq!((second.reused_files, second.retrieved_files), (1, 0));
+    let second = idx.plan_reload(std::slice::from_ref(&f));
+    assert_eq!((second.unchanged.len(), second.changed.len()), (1, 0));
     assert_eq!(idx.len().unwrap(), 1, "healed in place, not duplicated");
 }

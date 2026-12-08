@@ -50,7 +50,8 @@ use std::process::ExitCode;
 ///   and `rvl_data::Failure::usage`.)
 /// * `3` — the scan completed and BLOCKING findings remain: fix or suppress
 ///   them. This is the gate firing.
-/// * `4` — an `--incremental` scan read no code site: see [`EXIT_UNREAD`].
+/// * `4` — an `--incremental` scan read no code site, or the scan budget cut
+///   it short outside a hook: see [`EXIT_UNREAD`].
 ///
 /// "Blocked" gets its own code instead of reusing `1` because a hook must be
 /// able to distinguish "your code has a problem" from "the scanner is broken",
@@ -61,7 +62,13 @@ const EXIT_BLOCKED: u8 = 3;
 
 /// `4`: an `--incremental` scan read NO code site because the code it was
 /// asked about went unread: a helper failed, was killed, or emitted nothing,
-/// or the scan budget ran out. Not `3`, because nothing was judged, and not
+/// or the scan budget ran out. Also when the scan budget ran out with only
+/// part of the change read: part of a change has no verdict on the change.
+/// Not under `--hook`, where a budget cut fails open (`0`, or `3` over what
+/// was read): the installed hook stops the commit on any nonzero exit, and the
+/// hook budget exists so a commit never waits on the scan. A helper that
+/// failed for another reason still exits `4` there.
+/// Not `3`, because nothing was judged, and not
 /// `1`, because the other lanes did run and report. A change with no code to
 /// read (docs, config, code without call sites) is not this case and exits
 /// `0`. A full scan keeps failing open here; `--strict` still turns any
@@ -161,7 +168,8 @@ enum Cmd {
         /// Wall-clock budget for the scan's helpers and agent calls together
         /// (e.g. 90, 90s, 15m, 1h; 0 for none). A helper still running when
         /// it runs out is killed with its process group and its language is
-        /// reported degraded; `--strict` makes that exit 1. Default 30m, or
+        /// reported degraded; `--strict` makes that exit 1. Default 30m, 10s
+        /// under `--hook pre-commit` and 2m under `--hook pre-push`, or
         /// `scanner.timeout` in `.revelara.yaml`. Not `--timeout`, which is
         /// the submission-mode HTTP timeout.
         #[arg(long, value_name = "DURATION", value_parser = budget::parse_limit)]
@@ -4642,10 +4650,12 @@ fn run_scan(
             // The full path takes no `--hook`.
             render::GatedOperation::Commit,
             false,
+            false,
         );
     }
     progress::step(&progress, "Retrieving call sites");
     let stream = resolve_packet_stream(retrieved, path, strict, include_tests, &limits)?;
+    let budget_cut = retrieval_cut_by_budget(&limits, !stream.degraded.is_empty());
     // The index is built with the test-path skip in place (see the
     // `--include-tests` guard in `run`), so a scan that lifted it does not
     // seed one.
@@ -4725,7 +4735,15 @@ fn run_scan(
         stream.dependencies_uninstalled.clone(),
         render::GatedOperation::Commit,
         false,
+        budget_cut,
     )
+}
+
+/// Did the scan budget cut retrieval short? Asked as soon as retrieval
+/// returns, so a budget the later lanes spend does not count: it is spent
+/// now, and retrieval reported something it did not read.
+fn retrieval_cut_by_budget(limits: &budget::Limits, degraded: bool) -> bool {
+    degraded && limits.spent().is_some()
 }
 
 /// Judge `waivers` against each site of each ladder row, not against the row's
@@ -4917,6 +4935,8 @@ fn render_scan_output(
     // An incremental pass: no code read because the code went unread exits
     // EXIT_UNREAD instead of failing open.
     unread_fails: bool,
+    // The scan budget ran out while code was still being read.
+    budget_cut: bool,
 ) -> anyhow::Result<ExitCode> {
     // Resolved = the scanner reached a conclusion (bounded/unbounded blocking,
     // or non-blocking). The rest abstain; bucket them by the lever that closes
@@ -4935,6 +4955,7 @@ fn render_scan_output(
         dependencies_uninstalled,
         degraded_note,
         unread_fails,
+        budget_cut,
         lang_status,
         retrievers,
         retrieval,
@@ -5313,7 +5334,8 @@ fn resolve_budgeted(
     outcome: Budgeted<(Vec<rvl_core::Site>, rvl_core::RepoConfig)>,
     strict: bool,
     changed_len: usize,
-    cap: std::time::Duration,
+    // The limit that cut the pass, named in what a timeout reports.
+    budget: Option<budget::Cause>,
 ) -> anyhow::Result<RetrieveResult> {
     match outcome {
         Budgeted::Done((sites, repo_cfg)) => Ok(RetrieveResult {
@@ -5326,18 +5348,18 @@ fn resolve_budgeted(
             dependencies_uninstalled: Vec::new(),
         }),
         Budgeted::TimedOut => {
+            let budget = budget.map_or_else(|| "the scan budget".to_string(), |c| c.to_string());
             if strict {
                 anyhow::bail!(
-                    "wall budget of {:?} exhausted retrieving {changed_len} changed file(s); \
-                     --strict refuses a partial answer",
-                    cap
+                    "{budget} ran out retrieving {changed_len} changed file(s); \
+                     --strict refuses a partial answer"
                 );
             }
             Ok(RetrieveResult {
                 sites: Vec::new(),
                 repo_cfg: rvl_core::RepoConfig::default(),
                 degraded_note: Some(format!(
-                    "retrieval capped at {cap:?}: {changed_len} changed file(s) not re-scanned; \
+                    "retrieval capped by {budget}: {changed_len} changed file(s) not re-scanned; \
                      results cover the reused portion only"
                 )),
                 // A whole-pass degradation already blocks re-indexing outright.
@@ -5425,6 +5447,10 @@ struct IncrementalScan {
     /// nothing to retrieve — but the caller must SAY so, because a gate that
     /// prints an empty report reads as broken just like one that errors.
     no_supported_sources: bool,
+    /// Repo-relative files this pass asked a helper for and did not read: the
+    /// whole request when retrieval was cut, or the files of a language whose
+    /// helper degraded. Not indexed, so the next pass asks for them again.
+    unread_files: Vec<String>,
 }
 
 impl IncrementalScan {
@@ -5443,6 +5469,7 @@ impl IncrementalScan {
             parse_incomplete: Vec::new(),
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: true,
+            unread_files: Vec::new(),
         }
     }
 }
@@ -5538,6 +5565,12 @@ where
     // when NOT degraded: recording a file we did not actually retrieve would
     // make the next run skip it.
     let degraded = rr.degraded_note.is_some();
+    let unread_files: Vec<String> = plan
+        .changed
+        .iter()
+        .filter(|f| degraded || lang_of_path(f).is_some_and(|l| rr.degraded_langs.contains(&l)))
+        .map(|f| repo_relative(root, f))
+        .collect();
     let mut indexed = 0usize;
     let includes = includes_by_tu(&rr.repo_cfg);
     if !degraded {
@@ -5609,6 +5642,7 @@ where
         // This function is only reached with a candidate set in hand; the
         // no-source case short-circuits in `incremental_scan_pass`.
         no_supported_sources: false,
+        unread_files,
     })
 }
 
@@ -5712,7 +5746,7 @@ fn incremental_scan_pass(
         let changed_len = changed_owned.len();
         let cap = limits.remaining().unwrap_or(std::time::Duration::MAX);
         let outcome = run_with_budget(cap, move || retriever.retrieve_full(&changed_owned));
-        let mut rr = resolve_budgeted(outcome, strict, changed_len, cap)?;
+        let mut rr = resolve_budgeted(outcome, strict, changed_len, limits.budget())?;
         // Carry the per-language degradations into the re-indexing decision.
         // Read here rather than inside `retrieve_full` because
         // this is the last point that still owns the collector handle and the
@@ -6001,6 +6035,54 @@ fn seed_packet_index(index_dir: &Path, root: &Path, stream: &RetrievedStream) {
     }
 }
 
+/// Start `rvl <args>` detached and return its pid and log path without waiting
+/// for it: (on unix) in a new process group, so a terminal signal to the
+/// commit never kills it.
+///
+/// The child's output goes to a log file, never to /dev/null. Nobody is
+/// watching a detached warm, so discarding its stderr means a failed reindex
+/// looks exactly like a successful one: the parent has already moved on.
+fn spawn_detached(cache_dir: &Path, args: Vec<String>) -> anyhow::Result<(u32, PathBuf)> {
+    let log_path = detached_log_path(cache_dir);
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    rotate_detached_log(&log_path, DETACHED_LOG_CAP);
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("opening detached reindex log at {}", log_path.display()))?;
+    let log_err = log.try_clone()?;
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(log_err));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn()?;
+    Ok((child.id(), log_path))
+}
+
+/// The reindex a hook scan cut by its budget starts for the `unread` files
+/// (repo-relative), so the next commit over them reuses what it reads instead
+/// of being cut again. The same command `rvl index reindex --detach` runs.
+fn unread_reindex_argv(path: &Path, unread: &[String]) -> Vec<String> {
+    vec![
+        "index".into(),
+        "reindex".into(),
+        path.to_string_lossy().into_owned(),
+        "--files".into(),
+        unread.join(","),
+        "--detach".into(),
+    ]
+}
+
 /// `index init` / `index reindex`, both packet-stream and live modes.
 ///
 /// Live mode (no --retrieved) is the background warm a post-commit hook
@@ -6015,41 +6097,12 @@ fn run_index_build(
     detach: bool,
 ) -> anyhow::Result<ExitCode> {
     if detach {
-        // Respawn ourselves without --detach and (on unix) in a new process
-        // group, so the hook's shell never waits and a terminal signal to the
-        // commit never kills the warm.
-        //
-        // The child's output goes to a log file, never to /dev/null. Nobody
-        // is watching a detached warm, so discarding its stderr means a
-        // failed reindex looks exactly like a successful one: the parent has
-        // already printed "detached ..." and exited 0.
-        let log_path = detached_log_path(&cfg.cache_dir);
-        if let Some(parent) = log_path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-        rotate_detached_log(&log_path, DETACHED_LOG_CAP);
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .with_context(|| format!("opening detached reindex log at {}", log_path.display()))?;
-        let log_err = log.try_clone()?;
-        let exe = std::env::current_exe()?;
+        // Respawn ourselves without --detach, so the hook's shell never waits
+        // on the warm.
         let args = strip_detach_args(std::env::args().skip(1));
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::from(log))
-            .stderr(std::process::Stdio::from(log_err));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let child = cmd.spawn()?;
+        let (pid, log_path) = spawn_detached(&cfg.cache_dir, args)?;
         println!(
-            "detached (pid {}): reindex continues in the background, logging to {}",
-            child.id(),
+            "detached (pid {pid}): reindex continues in the background, logging to {}",
             log_path.display()
         );
         return Ok(ExitCode::SUCCESS);
@@ -6162,7 +6215,7 @@ fn run_index_build(
         root: root.clone(),
         name,
         // A hung helper must not outlive the warm: the default limits apply.
-        limits: budget::Limits::resolve(&root, None, None),
+        limits: budget::Limits::resolve(&root, None, None, None),
     };
     let scan = incremental_sites(&idx, &root, &candidates, |changed| {
         let (sites, repo_cfg) = retriever.retrieve_full(changed)?;
@@ -6294,6 +6347,7 @@ fn changed_mode(
 fn run_scan_incremental(
     store: &CacheStore,
     keyset: &Keyset,
+    cache_dir: &std::path::Path,
     index_dir: &std::path::Path,
     state_path: &std::path::Path,
     path: &std::path::Path,
@@ -6364,6 +6418,33 @@ fn run_scan_incremental(
     let scope = retrieval_scope(&resolved, changed_only);
     progress::step(&progress, "Retrieving call sites");
     let scan = incremental_scan_pass(index_dir, path, strict, &limits, scope.as_ref(), &progress)?;
+    let budget_cut = retrieval_cut_by_budget(
+        &limits,
+        scan.degraded_note.is_some() || !scan.lang_degraded.is_empty(),
+    );
+    // A HOOK FAILS OPEN WHEN ITS BUDGET CUTS IT. The installed hook runs the
+    // scan with `exec`, so any nonzero exit stops the commit, and a commit
+    // must not wait on a slow scan. The verdict line still says NOT CLEAN.
+    // The unread files are read in the background, so the next commit over
+    // them finds them indexed instead of being cut again.
+    let hook_cut = hook.is_some() && budget_cut;
+    if hook_cut && !scan.unread_files.is_empty() {
+        let argv = strip_detach_args(unread_reindex_argv(path, &scan.unread_files));
+        match spawn_detached(cache_dir, argv) {
+            Ok((_, log)) => progress.suspend(|| {
+                eprintln!(
+                    "incremental: reading {} unread file(s) in the background (log: {})",
+                    scan.unread_files.len(),
+                    log.display()
+                )
+            }),
+            // Failing to start the warm costs the next commit time, not this
+            // one its verdict.
+            Err(e) => progress.suspend(|| {
+                eprintln!("incremental: could not start the background reindex: {e:#}")
+            }),
+        }
+    }
 
     // SAY WHY THE LANGUAGE LANE IS EMPTY. A gate that prints an
     // empty report looks as broken as one that errors, so the no-source case
@@ -6606,7 +6687,8 @@ fn run_scan_incremental(
         scan.repo_cfg.retrieval.clone(),
         scan.dependencies_uninstalled.clone(),
         render::GatedOperation::from_hook(hook),
-        true,
+        !hook_cut,
+        budget_cut,
     )
 }
 
@@ -6659,7 +6741,7 @@ fn run_explain(
         path,
         false,
         false,
-        &budget::Limits::resolve(path, None, None),
+        &budget::Limits::resolve(path, None, None, None),
     )?;
     let (_findings, mut items, _sites, specs, server, ..) = resolve_findings(
         store,
@@ -6735,7 +6817,7 @@ fn run_suppress(
                     scan_path,
                     false,
                     false,
-                    &budget::Limits::resolve(scan_path, None, None),
+                    &budget::Limits::resolve(scan_path, None, None, None),
                 )?;
                 let (_findings, mut items, _sites, specs, server, ..) = resolve_findings(
                     store,
@@ -6829,7 +6911,7 @@ fn run_report(
             index_dir,
             path,
             false,
-            &budget::Limits::resolve(path, None, None),
+            &budget::Limits::resolve(path, None, None, None),
             None,
             &indicatif::ProgressBar::hidden(),
         )?;
@@ -6864,7 +6946,7 @@ fn run_report(
             path,
             false,
             false,
-            &budget::Limits::resolve(path, None, None),
+            &budget::Limits::resolve(path, None, None, None),
         )?;
         let (findings, _items, sites, ..) = resolve_findings(
             store,
@@ -8515,13 +8597,6 @@ fn run() -> anyhow::Result<ExitCode> {
         } => {
             autosync::set_pin(autosync::resolve_pin(spec_version));
             let path = path.unwrap_or_else(|| PathBuf::from("."));
-            // The clock starts here, before any lane runs. A replayed stream
-            // runs no helper, so it has nothing to bound.
-            let limits = if retrieved.is_some() {
-                budget::Limits::none()
-            } else {
-                budget::Limits::resolve(&path, scan_budget, helper_timeout)
-            };
             let tiers = tier_filter(oss_only, &cfg.org_key);
             // The base-ref chain, resolved once and used twice:
             // to pick the changed-set question below, and HERE to decide what
@@ -8553,6 +8628,15 @@ fn run() -> anyhow::Result<ExitCode> {
                 base_chain.is_configured(),
             )?;
             compat::set_never_block(never_block);
+            // The clock starts here, before any lane runs, and after the v1
+            // aliases resolve: `--staged` is a pre-commit scan and gets that
+            // hook's budget. A replayed stream runs no helper, so it has
+            // nothing to bound.
+            let limits = if retrieved.is_some() {
+                budget::Limits::none()
+            } else {
+                budget::Limits::resolve(&path, hook.as_deref(), scan_budget, helper_timeout)
+            };
             // `--blend` is a manual scan. On the hook path the consented lane
             // owns agent use, and a v1 shim must never grow an
             // agent call it did not ask for; refuse rather than pick one.
@@ -8602,6 +8686,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 run_scan_incremental(
                     &store,
                     &keyset,
+                    &cfg.cache_dir,
                     &cfg.index_dir,
                     &state_path,
                     &path,
@@ -11239,6 +11324,70 @@ mod tests {
         assert_eq!(calls2.get(), 0, "no helper run when nothing changed");
     }
 
+    /// A hook scan cut by its budget reindexes in the background exactly the
+    /// files it did not read: not the reused ones, and not a language whose
+    /// helper did read its files.
+    #[test]
+    fn a_cut_hook_scan_reindexes_exactly_the_unread_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+        let warm = dir.path().join("warm.go");
+        std::fs::write(&warm, "package warm\n").unwrap();
+        std::fs::write(dir.path().join("cold.go"), "package cold\n").unwrap();
+        std::fs::write(dir.path().join("lib.py"), "x = 1\n").unwrap();
+        idx.put(&warm, &rvl_index::hash_file(&warm).unwrap(), &[])
+            .unwrap();
+        let candidates = walk_source_files(dir.path());
+        let argv =
+            |scan: &IncrementalScan| unread_reindex_argv(Path::new("repo"), &scan.unread_files);
+
+        // The budget killed the Go helper; the Python one finished.
+        let lang_cut = incremental_sites(&idx, dir.path(), &candidates, |_| {
+            Ok(RetrieveResult {
+                degraded_langs: vec![Lang::Go],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            argv(&lang_cut),
+            vec!["index", "reindex", "repo", "--files", "cold.go", "--detach"]
+        );
+        assert_eq!(
+            strip_detach_args(argv(&lang_cut)),
+            vec!["index", "reindex", "repo", "--files", "cold.go"],
+            "the child runs the reindex itself, not another detach"
+        );
+
+        // The whole retrieval was cut: every file it asked for went unread.
+        std::fs::write(dir.path().join("lib.py"), "x = 2\n").unwrap();
+        let cut = incremental_sites(&idx, dir.path(), &candidates, |_| {
+            Ok(RetrieveResult {
+                degraded_note: Some("retrieval capped by the scan budget".into()),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            argv(&cut),
+            vec![
+                "index",
+                "reindex",
+                "repo",
+                "--files",
+                "cold.go,lib.py",
+                "--detach"
+            ]
+        );
+
+        // Nothing cut: nothing to reindex.
+        let read = incremental_sites(&idx, dir.path(), &candidates, |_| {
+            Ok(RetrieveResult::default())
+        })
+        .unwrap();
+        assert!(read.unread_files.is_empty(), "{:?}", read.unread_files);
+    }
+
     /// A fake cindex for the header tests: one site per changed TU, plus
     /// the site inside `api.h` and the include edge when the TU is `a.c`.
     fn fake_c_retrieve(root: &Path, changed: &[PathBuf]) -> RetrieveResult {
@@ -11545,14 +11694,15 @@ mod tests {
 
     #[test]
     fn budget_timeout_fails_open_but_strict_fails_closed() {
-        let cap = std::time::Duration::from_millis(10);
-        // Fail-open: a timeout degrades to the reused portion with a note.
+        let cap = Some(budget::Cause::ScanBudget(std::time::Duration::from_secs(
+            10,
+        )));
+        // Fail-open: a timeout degrades to the reused portion with a note
+        // that names the limit.
         let open = resolve_budgeted(Budgeted::TimedOut, false, 3, cap).unwrap();
         assert!(open.sites.is_empty());
-        assert!(
-            open.degraded_note.is_some(),
-            "degradation must be explained"
-        );
+        let note = open.degraded_note.expect("degradation must be explained");
+        assert!(note.contains("scan budget of 10s"), "{note}");
         // --strict: a timeout is an error naming the budget.
         let err = resolve_budgeted(Budgeted::TimedOut, true, 3, cap).unwrap_err();
         assert!(err.to_string().to_lowercase().contains("budget"));
@@ -11560,7 +11710,9 @@ mod tests {
 
     #[test]
     fn budget_retriever_error_fails_open_but_strict_propagates() {
-        let cap = std::time::Duration::from_secs(10);
+        let cap = Some(budget::Cause::ScanBudget(std::time::Duration::from_secs(
+            10,
+        )));
         let mk = || Budgeted::Failed(anyhow::anyhow!("helper missing"));
         // Fail-open: an error degrades, keeping the scan alive.
         let open = resolve_budgeted(mk(), false, 1, cap).unwrap();
@@ -11712,6 +11864,7 @@ mod tests {
             parse_incomplete: Vec::new(),
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: false,
+            unread_files: Vec::new(),
         }
     }
 

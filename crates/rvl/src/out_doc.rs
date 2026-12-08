@@ -328,6 +328,9 @@ pub struct OutCoverage {
     /// COVERAGE block.
     pub dependency_trees_uninstalled: usize,
     pub degraded_note: Option<String>,
+    /// The scan budget ran out while code was still being read, so some code
+    /// in scope went unread. Additive.
+    pub scan_budget_spent: bool,
     pub lang_status: Vec<OutLang>,
     /// Resolved and no-spec counts per language. Additive.
     pub by_language: Vec<OutLangCoverage>,
@@ -456,6 +459,7 @@ pub fn build(
                 .map(|d| d.count)
                 .sum(),
             degraded_note: coverage.degraded_note.clone(),
+            scan_budget_spent: coverage.budget_cut,
             lang_status: coverage
                 .lang_status
                 .iter()
