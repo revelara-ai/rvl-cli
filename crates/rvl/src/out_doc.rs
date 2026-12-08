@@ -185,6 +185,11 @@ pub struct OutFinding {
     /// display only: never read by `severity`, the gate or `exit`.
     #[serde(flatten)]
     pub provenance: rvl_triage::Provenance,
+    /// The paths, keys or names `description` counts: the uploaded
+    /// finding's narrative carries them, its title never. Additive; absent
+    /// when the row has no list.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub detail: String,
 }
 
 /// The subject of a finding, in the wire shape the server reads
@@ -407,6 +412,7 @@ pub fn build(
             gate_exempt: f.gate_exempt,
             factors: f.factors.clone(),
             provenance: f.provenance.clone(),
+            detail: f.detail.clone(),
         })
         .collect();
 
@@ -643,6 +649,7 @@ mod tests {
             gate_exempt: false,
             factors: Vec::new(),
             provenance: Default::default(),
+            detail: String::new(),
         };
         let blocked = render::blocking_count(std::slice::from_ref(&f)) > 0;
         let doc = build(
@@ -689,6 +696,7 @@ mod tests {
             gate_exempt: false,
             factors: Vec::new(),
             provenance: Default::default(),
+            detail: String::new(),
         };
         let doc = build(
             std::slice::from_ref(&f),
@@ -724,6 +732,7 @@ mod tests {
             gate_exempt: false,
             factors: Vec::new(),
             provenance: Default::default(),
+            detail: String::new(),
         }
     }
 

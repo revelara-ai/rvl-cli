@@ -531,6 +531,7 @@ pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
             reason
         },
         evidence,
+        detail: String::new(),
         fix: "keep Terraform state in a remote backend (a `backend` block for S3, GCS, azurerm \
               or similar, or a `cloud` block) and remove committed state files from the \
               repository"
@@ -559,11 +560,15 @@ pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
         return mk(
             Verdict::Violates,
             format!(
-                "Terraform state file committed: {}",
-                t.committed_state.join(", ")
+                "{} Terraform state file(s) committed",
+                t.committed_state.len()
             ),
             t.committed_state.clone(),
-        );
+        )
+        .with_detail(format!(
+            "Terraform state file committed: {}",
+            t.committed_state.join(", ")
+        ));
     }
     let dirs = |roots: &[&TerraformRoot]| -> Vec<String> {
         roots
@@ -643,12 +648,12 @@ pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
         Verdict::Violates,
         format!(
             "{} production Terraform root module(s), none with a remote backend, and no backend \
-             named anywhere in the repository: state is kept in local files ({})",
-            all.len(),
-            dirs(&all).join(", ")
+             named anywhere in the repository: state is kept in local files",
+            all.len()
         ),
         dirs(&all),
     )
+    .with_detail(format!("root modules: {}", dirs(&all).join(", ")))
 }
 
 /// A root directory as shown in a reason: `.` for the repository root.

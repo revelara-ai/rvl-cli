@@ -243,6 +243,7 @@ fn run_capped(
                 gate_exempt: c.gated,
                 factors: Vec::new(),
                 provenance: Default::default(),
+                detail: String::new(),
             }
         })
         .collect();

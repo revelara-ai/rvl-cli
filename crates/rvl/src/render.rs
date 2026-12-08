@@ -103,6 +103,31 @@ pub struct Finding {
     /// `classify` never reads it.
     #[serde(default, skip_serializing_if = "rvl_triage::Provenance::is_empty")]
     pub provenance: rvl_triage::Provenance,
+    /// The paths, keys or names `description` counts, for the explain view
+    /// and the uploaded finding's narrative. `description` is the uploaded
+    /// title, so a list never goes there: see
+    /// [`rvl_core::MAX_FINDING_TITLE_BYTES`]. Empty when there is no list;
+    /// defaulted so an older last-scan state still loads.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub detail: String,
+}
+
+/// A row's `description` is the title of the finding a scan uploads, and the
+/// server refuses the whole upload for one title over
+/// [`rvl_core::MAX_FINDING_TITLE_BYTES`]. A lane that builds one longer has
+/// put a list in it that belongs in the row's `detail`: debug builds stop
+/// here, so a new rule cannot ship one. Never cut to fit.
+pub fn debug_assert_titles_fit(findings: &[Finding]) {
+    for f in findings {
+        debug_assert!(
+            f.description.len() <= rvl_core::MAX_FINDING_TITLE_BYTES,
+            "{}: title of {} bytes is over {}; move its list to the detail: {}",
+            f.class_rule,
+            f.description.len(),
+            rvl_core::MAX_FINDING_TITLE_BYTES,
+            f.description
+        );
+    }
 }
 
 /// The git operation a blocking verdict stops. The verdict line
@@ -1324,6 +1349,9 @@ pub fn render_explain(f: &Finding, incidents: &[(String, bool, String)], color: 
         f.description
     );
     let _ = writeln!(o, "  {} {}", paint("-->", "36", color), f.site);
+    if !f.detail.is_empty() {
+        let _ = writeln!(o, "  {}: {}", paint("detail", "1", color), f.detail);
+    }
     if f.incident_count > 0 {
         let _ = writeln!(
             o,

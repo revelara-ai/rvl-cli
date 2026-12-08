@@ -174,7 +174,7 @@ fn finalize_maps_lens_and_engine_rows_to_the_submission_schema() {
             "coverage": {"resolved": 1, "total": 2, "abstain": 1},
             "findings": [
                 {"id": "E1", "class": "http.Client", "site": "internal/x.go:3", "control": "RC-019", "fix": "set timeout", "description": "No client timeout", "severity": "blocking", "site_count": 2},
-                {"id": "E2", "class": "retry", "site": "repo", "control": "RC-021", "fix": "add backoff", "description": "Retry without backoff", "severity": "advisory", "base_severity": "medium", "gate_exempt": true},
+                {"id": "E2", "class": "retry", "site": "repo", "control": "RC-021", "fix": "add backoff", "description": "Retry without backoff", "detail": "retry loops: a.go, b.go", "severity": "advisory", "base_severity": "medium", "gate_exempt": true},
                 {"id": "E3", "class": "x", "site": "internal/y.go:1", "control": "RC-019", "fix": "f", "description": "waived", "severity": "blocking", "suppressed": true},
             ],
         }),
@@ -305,7 +305,7 @@ LENS_DIGEST (2 findings, score desc; ref PRIO score category site [controls] tit
         engine[1],
         json!({
             "provenance": "engine", "title": "Retry without backoff",
-            "narrative": "Retry without backoff. Engine class retry at repo (1 sites). Fix: add backoff (gate-exempt)",
+            "narrative": "Retry without backoff. retry loops: a.go, b.go. Engine class retry at repo (1 sites). Fix: add backoff (gate-exempt)",
             "category": "availability", "control_codes": ["RC-021"],
             "likelihood": "medium", "impact": "medium", "risk_score": 45, "priority": "medium",
             "substantiation": [],

@@ -29,6 +29,7 @@ fn f(id_seed: &str, sev: &str, disp: &str, crit: u32) -> Finding {
         gate_exempt: false,
         factors: Vec::new(),
         provenance: Default::default(),
+        detail: String::new(),
     }
 }
 
@@ -1700,6 +1701,19 @@ fn explain_lists_the_control_factor_codes() {
     assert!(out.contains("  factors: CF-0007, CF-0021\n"), "{out}");
     let out = render_explain(&f("cf4", "medium", "surface", 0), &[], false);
     assert!(!out.contains("factors"), "{out}");
+}
+
+#[test]
+fn explain_prints_the_detail_a_title_counts() {
+    let mut with = f("dt1", "low", "surface", 0);
+    with.detail = "no owner: docs/runbooks/a.md, docs/runbooks/b.md".into();
+    let out = render_explain(&with, &[], false);
+    assert!(
+        out.contains("  detail: no owner: docs/runbooks/a.md, docs/runbooks/b.md\n"),
+        "{out}"
+    );
+    let out = render_explain(&f("dt2", "low", "surface", 0), &[], false);
+    assert!(!out.contains("detail"), "{out}");
 }
 
 // --- judgment provenance: explain only, display only ---

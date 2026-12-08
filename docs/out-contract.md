@@ -126,8 +126,10 @@ The orchestrator uses it to:
   the judgment's raw grade (`high` | `medium` | `low` | `""` for a
   not-yet-graded class). `description` is the human one-liner from the
   ladder, `site` the primary `path:line`, and `site_count` how many sites the
-  finding rolls up. `id` is the stable finding id that `explain`/`suppress`
-  resolve. A path waiver is judged for each site of a row: when it covers
+  finding rolls up. `detail`, present only on a row that has one, lists the
+  paths, keys or names its `description` counts; `description` itself
+  carries only the count and the problem. `id` is the stable finding id
+  that `explain`/`suppress` resolve. A path waiver is judged for each site of a row: when it covers
   some sites and not others, the row keeps its `id` and only the sites the
   waiver does not cover, and the covered sites are a second row of the same
   `class` with `severity: suppressed` and an `id` of its own.

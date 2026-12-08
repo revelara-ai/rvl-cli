@@ -471,6 +471,7 @@ pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: "add a synthetic check that requests the public endpoint from outside (a \
               blackbox exporter Probe, an uptime check of your monitoring provider, or a \
               hosted uptime monitor) and alerts when it fails"
@@ -521,15 +522,17 @@ pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
             vec![],
         );
     }
+    let detail = format!("public hosts: {}", endpoints.join(", "));
     mk(
         Verdict::Violates,
         format!(
-            "a public host is served from production config ({}), and no config file declares \
-             or mentions a synthetic or uptime check",
-            endpoints.join(", ")
+            "{} public host(s) served from production config, and no config file declares or \
+             mentions a synthetic or uptime check",
+            endpoints.len()
         ),
         endpoints,
     )
+    .with_detail(detail)
 }
 
 #[cfg(test)]
