@@ -5305,10 +5305,17 @@ enum Budgeted<T> {
     Failed(anyhow::Error),
 }
 
-/// Run `f` on a worker thread and wait at most `cap`. On timeout the worker is
-/// left to finish and exit on its own (the process is short-lived); we never
-/// block past the cap. Sync by design: no async runtime, like the rest of the
-/// binary.
+/// How long a timed-out [`run_with_budget`] still waits for its worker. The
+/// helper the worker runs has the same deadline and is killed with its process
+/// group the moment the worker notices it; an rvl that exits first (`--strict`
+/// bails right away) orphans the group instead.
+const BUDGET_KILL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Run `f` on a worker thread and wait at most `cap`, then at most
+/// [`BUDGET_KILL_GRACE`] for the worker to kill the helper it runs. Past that
+/// the worker is left to finish on its own (the process is short-lived). A
+/// worker that ends in the grace still counts as timed out: the budget ran
+/// out. Sync by design: no async runtime, like the rest of the binary.
 fn run_with_budget<T, F>(cap: std::time::Duration, f: F) -> Budgeted<T>
 where
     T: Send + 'static,
@@ -5321,7 +5328,10 @@ where
     match rx.recv_timeout(cap) {
         Ok(Ok(v)) => Budgeted::Done(v),
         Ok(Err(e)) => Budgeted::Failed(e),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Budgeted::TimedOut,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            let _ = rx.recv_timeout(BUDGET_KILL_GRACE);
+            Budgeted::TimedOut
+        }
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Budgeted::Failed(anyhow::anyhow!("retrieval worker exited without a result"))
         }
@@ -11736,6 +11746,24 @@ mod tests {
             Ok(0u32)
         });
         assert!(matches!(slow, Budgeted::TimedOut), "the wall cap must fire");
+    }
+
+    /// A timed-out budget still lets the worker finish killing its helper,
+    /// so `--strict`, which exits right away, leaves no helper running.
+    #[test]
+    fn a_timed_out_budget_waits_for_the_worker_to_kill_its_helper() {
+        let killed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_killed = killed.clone();
+        let out = run_with_budget(std::time::Duration::from_millis(10), move || {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            worker_killed.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(0u32)
+        });
+        assert!(matches!(out, Budgeted::TimedOut), "the budget ran out");
+        assert!(
+            killed.load(std::sync::atomic::Ordering::SeqCst),
+            "returned before the worker killed its helper"
+        );
     }
 
     #[test]
