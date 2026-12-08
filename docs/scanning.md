@@ -375,6 +375,13 @@ unread. `--strict` turns each of these into exit `1`. An incremental scan
 reads its changed files under the same limits. The in-process lanes (config,
 secrets, structure) read files and are not bounded.
 
+Under `--hook`, the scan budget bounds the whole scan, not only reading the
+code. The agent and decision-model lanes get only the time left and do not
+start once it is spent. A hook scan that still ends past its budget counts as
+cut by it, exactly as above: `NOT CLEAN`, naming the part of the scan that ran
+over, `coverage.scan_budget_spent` in `--out`, and the same exit codes.
+Without `--hook`, the budget bounds the helpers and agent calls only.
+
 The decision-model lane has its own limit, inside the scan budget:
 `scanner.decision_model_budget` (default `60s`, at most `60s` under a hook
 and `--changed-only`). Its questions are asked site by site in scan order;
@@ -558,6 +565,9 @@ scanner:
       enabled: true
       budget_seconds: 30    # optional; defaults: pre-commit 30s, pre-push 120s
 ```
+
+The agent's budget is held inside what is left of the scan budget, so a hook
+scan never waits on the agent past its own limit.
 
 How this is built: rvl shells out to an agent you already approved (Claude
 Code or Copilot on `PATH`, an `agent:` selection in

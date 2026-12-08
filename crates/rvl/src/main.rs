@@ -4483,7 +4483,8 @@ fn decision_lane(
     findings: &[rvl_propagate::Finding],
     sites: &[rvl_core::Site],
     specs: &rvl_spec::SpecCache,
-    limits: &budget::Limits,
+    // The time left in the scan budget; `None` when there is none.
+    left: Option<std::time::Duration>,
     held: bool,
     progress: &indicatif::ProgressBar,
 ) -> Option<decision::LaneOutput> {
@@ -4500,7 +4501,7 @@ fn decision_lane(
             "{why}: the decision model loads only with the commercial tier"
         )));
     }
-    let budget = model_budget(&cfg, held, limits.remaining());
+    let budget = model_budget(&cfg, held, left);
     Some(decision::run(
         &cfg,
         path,
@@ -4512,6 +4513,47 @@ fn decision_lane(
         budget,
         progress,
     ))
+}
+
+/// The decision-model lane when a hook scan's budget ran out before it
+/// started: reported as not run, when the repo turned it on.
+fn decision_lane_not_started(
+    path: &Path,
+    progress: &indicatif::ProgressBar,
+) -> Option<decision::LaneOutput> {
+    progress.suspend(|| decision::enabled(path))?;
+    Some(decision::not_run(
+        "the scan budget ran out before the decision model started".to_string(),
+    ))
+}
+
+/// The end-of-scan rule at wall time `elapsed`: a hook scan past its budget
+/// counts as cut by it, exactly as a cut retrieval does. Returns whether the
+/// scan was cut and, when it read its code and still ran over, the step it ran
+/// over in. A cut retrieval names itself in COVERAGE, so it names no step.
+fn end_of_scan(
+    steps: &budget::Steps,
+    retrieval_cut: bool,
+    elapsed: std::time::Duration,
+) -> (bool, Option<&'static str>) {
+    let overran = steps.overran(elapsed).filter(|_| !retrieval_cut);
+    (retrieval_cut || overran.is_some(), overran)
+}
+
+/// `--strict` refuses a hook scan that ran past its budget, as it refuses one
+/// whose retrieval the budget cut.
+fn refuse_overrun(
+    strict: bool,
+    limits: &budget::Limits,
+    overran: Option<&str>,
+) -> anyhow::Result<()> {
+    if let (true, Some(step)) = (strict, overran) {
+        let budget = limits
+            .budget()
+            .map_or_else(|| "the scan budget".to_string(), |c| c.to_string());
+        anyhow::bail!("{budget} ran out in {step}; --strict refuses a partial answer");
+    }
+    Ok(())
 }
 
 /// The decision model's budget: `scanner.decision_model_budget`, held to the
@@ -4546,6 +4588,8 @@ fn run_scan(
     strict: bool,
     include_tests: bool,
     blend: bool,
+    // Run under `--hook`: the scan budget bounds the whole scan.
+    hook: bool,
     limits: budget::Limits,
 ) -> anyhow::Result<ExitCode> {
     let start = std::time::Instant::now();
@@ -4651,11 +4695,14 @@ fn run_scan(
             render::GatedOperation::Commit,
             false,
             false,
+            None,
         );
     }
     progress::step(&progress, "Retrieving call sites");
     let stream = resolve_packet_stream(retrieved, path, strict, include_tests, &limits)?;
     let budget_cut = retrieval_cut_by_budget(&limits, !stream.degraded.is_empty());
+    let mut steps = budget::Steps::new(limits, hook);
+    steps.ended("retrieving call sites");
     // The index is built with the test-path skip in place (see the
     // `--include-tests` guard in `run`), so a scan that lifted it does not
     // seed one.
@@ -4675,6 +4722,7 @@ fn run_scan(
             true,
             &progress,
         )?;
+    steps.ended("resolving findings");
     items.extend(citems);
     progress::step(&progress, "Running structure and config lanes");
     // Structure + server-entry lanes join the ladder at the same seam: both
@@ -4686,9 +4734,14 @@ fn run_scan(
     // The G6 config lane: same repo, same specs, per-format retrievers.
     let lane = config_lane::run(path, &specs, &snapshot_name(path));
     structure.extend(server_to_findings(&server, &lane.liveness_probes));
-    let model = decision_lane(
-        store, keyset, tiers, path, &findings, &sites, &specs, &limits, false, &progress,
-    );
+    steps.ended("the structure and config lanes");
+    let model = steps
+        .run_bounded("the decision model", |left| {
+            decision_lane(
+                store, keyset, tiers, path, &findings, &sites, &specs, left, false, &progress,
+            )
+        })
+        .unwrap_or_else(|| decision_lane_not_started(path, &progress));
     let blended = blend.then(|| {
         progress::step(&progress, "Blending");
         blend::run(
@@ -4701,6 +4754,8 @@ fn run_scan(
             &limits,
         )
     });
+    let (budget_cut, overran) = end_of_scan(&steps, budget_cut, limits.elapsed());
+    refuse_overrun(strict, &limits, overran)?;
     progress.finish_and_clear();
     render_scan_output(
         state_path,
@@ -4736,6 +4791,7 @@ fn run_scan(
         render::GatedOperation::Commit,
         false,
         budget_cut,
+        overran,
     )
 }
 
@@ -4935,8 +4991,11 @@ fn render_scan_output(
     // An incremental pass: no code read because the code went unread exits
     // EXIT_UNREAD instead of failing open.
     unread_fails: bool,
-    // The scan budget ran out while code was still being read.
+    // The scan budget ran out while code was still being read, or a hook scan
+    // ran past it.
     budget_cut: bool,
+    // The step a hook scan ran past its budget in, when it read its code.
+    budget_ran_over: Option<&str>,
 ) -> anyhow::Result<ExitCode> {
     // Resolved = the scanner reached a conclusion (bounded/unbounded blocking,
     // or non-blocking). The rest abstain; bucket them by the lever that closes
@@ -4956,6 +5015,7 @@ fn render_scan_output(
         degraded_note,
         unread_fails,
         budget_cut,
+        budget_ran_over: budget_ran_over.map(str::to_string),
         lang_status,
         retrievers,
         retrieval,
@@ -6438,6 +6498,10 @@ fn run_scan_incremental(
     // The unread files are read in the background, so the next commit over
     // them finds them indexed instead of being cut again.
     let hook_cut = hook.is_some() && budget_cut;
+    // From here the budget bounds a hook scan's every step, not only its
+    // retrieval: see `budget::Steps`.
+    let mut steps = budget::Steps::new(limits, hook.is_some());
+    steps.ended("retrieving call sites");
     if hook_cut && !scan.unread_files.is_empty() {
         let argv = strip_detach_args(unread_reindex_argv(path, &scan.unread_files));
         match spawn_detached(cache_dir, argv) {
@@ -6562,6 +6626,7 @@ fn run_scan_incremental(
             added.as_ref(),
             &progress,
         )?;
+    steps.ended("resolving findings");
     // The content lane is cheap (one regex pass over the tree) and its rules
     // change with the binary, not the sources, so it runs FULL on every warm
     // scan rather than riding the packet index.
@@ -6576,6 +6641,7 @@ fn run_scan_incremental(
         });
     }
     items.extend(content);
+    steps.ended("the content lane");
     progress::step(&progress, "Running structure and config lanes");
     // Incremental scans own the live tree, so the structure lane inventories
     // it directly (one bounded walk; there is no packet stream to ride). The
@@ -6615,38 +6681,50 @@ fn run_scan_incremental(
             }
         }
     }
+    steps.ended("the structure and config lanes");
     // Hook-mode agent adjudication: runs AFTER the deterministic
     // pipeline is fully assembled, under its own consent + budget, over the
     // delta-scoped undecided sites only. Every failure path fails open; the
-    // deterministic result above is never at risk.
+    // deterministic result above is never at risk. Its budget is held inside
+    // what is left of the scan budget, and it does not start once that is
+    // spent.
     // It prints as it goes, so the status line stands aside while it runs.
     let hook_agent = hook.and_then(|h| {
-        progress.suspend(|| {
-            agent::run_hook_adjudication(
-                h,
+        steps
+            .run_bounded("agent adjudication", |left| {
+                progress.suspend(|| {
+                    agent::run_hook_adjudication(
+                        h,
+                        path,
+                        &changed_files,
+                        &findings,
+                        &sites,
+                        &judgments,
+                        &agent::telemetry_path_from_state(state_path),
+                        env!("CARGO_PKG_VERSION"),
+                        stdout_color(color),
+                        left,
+                    )
+                })
+            })
+            .flatten()
+    });
+    let model = steps
+        .run_bounded("the decision model", |left| {
+            decision_lane(
+                store,
+                keyset,
+                tiers,
                 path,
-                &changed_files,
                 &findings,
                 &sites,
-                &judgments,
-                &agent::telemetry_path_from_state(state_path),
-                env!("CARGO_PKG_VERSION"),
-                stdout_color(color),
+                &specs,
+                left,
+                hook.is_some() || changed_only,
+                &progress,
             )
         })
-    });
-    let model = decision_lane(
-        store,
-        keyset,
-        tiers,
-        path,
-        &findings,
-        &sites,
-        &specs,
-        &limits,
-        hook.is_some() || changed_only,
-        &progress,
-    );
+        .unwrap_or_else(|| decision_lane_not_started(path, &progress));
     // `--blend`: the same residue, whole repo, or the
     // changed set under --changed-only so the agent never sees files the
     // report is not about.
@@ -6662,6 +6740,12 @@ fn run_scan_incremental(
             &limits,
         )
     });
+    // A HOOK SCAN THAT RAN PAST ITS BUDGET IS CUT BY IT, even when its code
+    // was all read: it fails open like a cut retrieval, never reads as clean,
+    // and names the step it ran over in.
+    let (budget_cut, overran) = end_of_scan(&steps, budget_cut, limits.elapsed());
+    refuse_overrun(strict, &limits, overran)?;
+    let hook_cut = hook.is_some() && budget_cut;
     progress.finish_and_clear();
     render_scan_output(
         state_path,
@@ -6699,6 +6783,7 @@ fn run_scan_incremental(
         render::GatedOperation::from_hook(hook),
         !hook_cut,
         budget_cut,
+        overran,
     )
 }
 
@@ -8737,6 +8822,7 @@ fn run() -> anyhow::Result<ExitCode> {
                     strict,
                     include_tests,
                     blend,
+                    hook.is_some(),
                     limits,
                 )
             };
@@ -9185,6 +9271,72 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(model_budget(&short, true, None), secs(20), "lower is kept");
+    }
+
+    /// The end-of-scan rule at an injected wall time: a hook scan past its
+    /// budget is cut by it, its `--out` document says the budget was spent and
+    /// its verdict line is not clean; inside the budget, or without a hook,
+    /// the result is the normal one.
+    #[test]
+    fn a_hook_scan_past_its_budget_is_cut_and_never_clean() {
+        use std::time::Duration;
+        let ten = budget::Limits::start(Some(Duration::from_secs(10)), None);
+        let end = |hook: bool, elapsed: u64| {
+            let mut steps = budget::Steps::new(ten, hook);
+            steps.ended("retrieving call sites");
+            let (cut, overran) = end_of_scan(&steps, false, Duration::from_secs(elapsed));
+            // As the incremental path renders it.
+            let coverage = render::Coverage {
+                resolved: 1,
+                total: 1,
+                unread_fails: !(hook && cut),
+                budget_cut: cut,
+                budget_ran_over: overran.map(str::to_string),
+                ..Default::default()
+            };
+            let doc = out_doc::build(&[], &coverage, None, &[], &[], &[], None, None, None, 0);
+            let doc = serde_json::to_value(doc).unwrap();
+            let text = render::render_ladder(&[], coverage, None, "0.1s", false);
+            (
+                cut,
+                overran,
+                doc["coverage"]["scan_budget_spent"].clone(),
+                text,
+            )
+        };
+
+        let (cut, overran, spent, text) = end(true, 29);
+        assert!(cut);
+        assert!(overran.is_some());
+        assert_eq!(spent, true);
+        assert!(text.contains("NOT CLEAN"), "{text}");
+        assert!(text.contains("ran past its budget in"), "{text}");
+        assert!(!text.contains("commit clean"), "{text}");
+
+        for (hook, elapsed) in [(true, 4), (false, 29)] {
+            let (cut, overran, spent, text) = end(hook, elapsed);
+            assert!(!cut, "hook {hook}, {elapsed}s");
+            assert_eq!(overran, None);
+            assert_eq!(spent, false);
+            assert!(text.contains("commit clean"), "{text}");
+        }
+
+        // A cut retrieval names itself; the rule adds no step to it.
+        let steps = budget::Steps::new(ten, true);
+        assert_eq!(
+            end_of_scan(&steps, true, Duration::from_secs(29)),
+            (true, None)
+        );
+    }
+
+    /// `--strict` refuses a hook scan that ran over, and only one that did.
+    #[test]
+    fn strict_refuses_a_hook_scan_that_ran_over() {
+        let ten = budget::Limits::start(Some(std::time::Duration::from_secs(10)), None);
+        let err = refuse_overrun(true, &ten, Some("agent adjudication")).unwrap_err();
+        assert!(err.to_string().contains("in agent adjudication"), "{err}");
+        assert!(refuse_overrun(false, &ten, Some("agent adjudication")).is_ok());
+        assert!(refuse_overrun(true, &ten, None).is_ok());
     }
 
     // --- the detached reindex log stays bounded ---
