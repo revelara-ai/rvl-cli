@@ -23,6 +23,25 @@ use std::time::{Duration, Instant};
 /// scan from hanging CI, not to hurry a large repository.
 pub const DEFAULT_SCAN_BUDGET: Duration = Duration::from_secs(30 * 60);
 
+/// The default scan budget under `--hook pre-commit`: a commit must never wait
+/// on a slow scan. Fail-open like the rest: a cut retrieval is reported, not
+/// fatal, unless `--strict`.
+pub const PRE_COMMIT_SCAN_BUDGET: Duration = Duration::from_secs(10);
+
+/// The default scan budget under `--hook pre-push`: a push carries more change
+/// than a commit, and is made less often.
+pub const PRE_PUSH_SCAN_BUDGET: Duration = Duration::from_secs(120);
+
+/// The default scan budget for a scan run under `hook`, when neither the flag
+/// nor `.revelara.yaml` sets one. The hook names match `changed::Mode`.
+pub fn default_scan_budget(hook: Option<&str>) -> Duration {
+    match hook {
+        Some(h) if h.eq_ignore_ascii_case("pre-commit") => PRE_COMMIT_SCAN_BUDGET,
+        Some(h) if h.eq_ignore_ascii_case("pre-push") => PRE_PUSH_SCAN_BUDGET,
+        _ => DEFAULT_SCAN_BUDGET,
+    }
+}
+
 /// The default timeout for one helper run.
 pub const DEFAULT_HELPER_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
@@ -106,17 +125,28 @@ impl Limits {
         Limits::start(None, None)
     }
 
-    /// Resolve both limits for a scan of `root` and start the clock: the flag,
-    /// then `.revelara.yaml`, then the default.
-    pub fn resolve(root: &Path, budget: Option<Limit>, helper_timeout: Option<Limit>) -> Limits {
+    /// Resolve both limits for a scan of `root` run under `hook` and start the
+    /// clock: the flag, then `.revelara.yaml`, then the default, which for the
+    /// scan budget depends on the hook.
+    pub fn resolve(
+        root: &Path,
+        hook: Option<&str>,
+        budget: Option<Limit>,
+        helper_timeout: Option<Limit>,
+    ) -> Limits {
         let yaml = YamlLimits::load(root);
         let pick = |flag: Option<Limit>, yaml: Option<Limit>, default| {
             flag.or(yaml).map_or(Some(default), |l| l.0)
         };
         Limits::start(
-            pick(budget, yaml.budget, DEFAULT_SCAN_BUDGET),
+            pick(budget, yaml.budget, default_scan_budget(hook)),
             pick(helper_timeout, yaml.helper_timeout, DEFAULT_HELPER_TIMEOUT),
         )
+    }
+
+    /// The scan budget, as a degradation names it; `None` when there is none.
+    pub fn budget(&self) -> Option<Cause> {
+        self.deadline.map(|(_, c)| c)
     }
 
     /// Time left in the scan budget; `None` when there is no budget.
@@ -218,7 +248,7 @@ mod tests {
     #[test]
     fn the_flag_beats_the_yaml_which_beats_the_default() {
         let dir = tempfile::tempdir().unwrap();
-        let l = Limits::resolve(dir.path(), None, None);
+        let l = Limits::resolve(dir.path(), None, None, None);
         assert_eq!(l.helper_timeout, Some(DEFAULT_HELPER_TIMEOUT));
         assert!(matches!(l.deadline, Some((_, Cause::ScanBudget(d))) if d == DEFAULT_SCAN_BUDGET));
 
@@ -227,12 +257,70 @@ mod tests {
             "scanner:\n  timeout: 10m\n  helper_timeout: 0\n",
         )
         .unwrap();
-        let l = Limits::resolve(dir.path(), None, None);
+        let l = Limits::resolve(dir.path(), None, None, None);
         assert_eq!(l.helper_timeout, None, "0 in the yaml turns the limit off");
         assert!(matches!(l.deadline, Some((_, Cause::ScanBudget(d))) if d.as_secs() == 600));
 
-        let l = Limits::resolve(dir.path(), Some(Limit(Some(Duration::from_secs(5)))), None);
+        let l = Limits::resolve(
+            dir.path(),
+            None,
+            Some(Limit(Some(Duration::from_secs(5)))),
+            None,
+        );
         assert!(matches!(l.deadline, Some((_, Cause::ScanBudget(d))) if d.as_secs() == 5));
+    }
+
+    fn budget_of(l: &Limits) -> Option<Duration> {
+        l.deadline.map(|(_, c)| match c {
+            Cause::ScanBudget(d) | Cause::HelperTimeout(d) => d,
+        })
+    }
+
+    #[test]
+    fn a_hook_gets_a_short_default_and_a_setting_still_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let resolve = |hook, flag| budget_of(&Limits::resolve(dir.path(), hook, flag, None));
+        assert_eq!(
+            resolve(Some("pre-commit"), None),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(
+            resolve(Some("pre-push"), None),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(resolve(None, None), Some(DEFAULT_SCAN_BUDGET));
+
+        let five = Some(Limit(Some(Duration::from_secs(5))));
+        for hook in [Some("pre-commit"), Some("pre-push"), None] {
+            assert_eq!(
+                resolve(hook, five),
+                Some(Duration::from_secs(5)),
+                "{hook:?}"
+            );
+            assert_eq!(
+                resolve(hook, Some(Limit(None))),
+                None,
+                "{hook:?}: 0 is no limit"
+            );
+        }
+
+        std::fs::write(
+            dir.path().join(".revelara.yaml"),
+            "scanner:\n  timeout: 10m\n",
+        )
+        .unwrap();
+        for hook in [Some("pre-commit"), Some("pre-push"), None] {
+            assert_eq!(
+                resolve(hook, None),
+                Some(Duration::from_secs(600)),
+                "{hook:?}"
+            );
+            assert_eq!(
+                resolve(hook, five),
+                Some(Duration::from_secs(5)),
+                "{hook:?}"
+            );
+        }
     }
 
     #[test]
@@ -243,7 +331,7 @@ mod tests {
             "scanner:\n  timeout: soon\n",
         )
         .unwrap();
-        let l = Limits::resolve(dir.path(), None, None);
+        let l = Limits::resolve(dir.path(), None, None, None);
         assert!(matches!(l.deadline, Some((_, Cause::ScanBudget(d))) if d == DEFAULT_SCAN_BUDGET));
     }
 

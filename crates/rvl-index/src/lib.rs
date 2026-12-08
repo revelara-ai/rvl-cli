@@ -436,84 +436,6 @@ impl PacketIndex {
         }
         plan
     }
-
-    /// The warm path: reuse indexed packets, retrieve the rest, merge, and
-    /// update the index with what was freshly retrieved.
-    pub fn warm_scan(
-        &self,
-        files: &[PathBuf],
-        retriever: &dyn Retriever,
-        budget: &Budget,
-    ) -> anyhow::Result<WarmScan> {
-        let plan = self.plan_reload(files);
-        let mut sites = Vec::new();
-        for f in &plan.unchanged {
-            if let Ok(h) = hash_file(f) {
-                if let Some(cached) = self.get(f, &h)? {
-                    sites.extend(cached);
-                }
-            }
-        }
-        let reused_files = plan.unchanged.len();
-
-        if plan.changed.is_empty() {
-            return Ok(WarmScan {
-                sites,
-                reused_files,
-                retrieved_files: 0,
-                degraded: false,
-                note: String::new(),
-            });
-        }
-        if budget.expired() {
-            // Out of time before doing the expensive part.
-            if budget.is_strict() {
-                anyhow::bail!(
-                    "wall budget exhausted before retrieving {} changed file(s); \
-                     --strict refuses a partial answer",
-                    plan.changed.len()
-                );
-            }
-            return Ok(WarmScan {
-                sites,
-                reused_files,
-                retrieved_files: 0,
-                degraded: true,
-                note: format!(
-                    "wall budget exhausted: {} changed file(s) not re-scanned; \
-                     results cover the indexed portion only",
-                    plan.changed.len()
-                ),
-            });
-        }
-
-        let fresh = retriever.retrieve(&plan.changed)?;
-        // Index what came back, per originating file, so the next pass is warm.
-        let mut by_file: std::collections::BTreeMap<&str, Vec<Site>> =
-            std::collections::BTreeMap::new();
-        for s in &fresh {
-            by_file
-                .entry(s.file_path.as_str())
-                .or_default()
-                .push(s.clone());
-        }
-        for f in &plan.changed {
-            let key = f.to_string_lossy().to_string();
-            let for_file = by_file.remove(key.as_str()).unwrap_or_default();
-            if let Ok(h) = hash_file(f) {
-                self.put(f, &h, &for_file)?;
-            }
-        }
-        let retrieved_files = plan.changed.len();
-        sites.extend(fresh);
-        Ok(WarmScan {
-            sites,
-            reused_files,
-            retrieved_files,
-            degraded: false,
-            note: String::new(),
-        })
-    }
 }
 
 /// One indexed file, as [`PacketIndex::lookup`] returns it.
@@ -545,52 +467,6 @@ fn key_of(file: &Path) -> String {
         .unwrap_or_else(|_| file.to_path_buf())
         .to_string_lossy()
         .to_string()
-}
-
-#[derive(Debug)]
-pub struct WarmScan {
-    pub sites: Vec<Site>,
-    pub reused_files: usize,
-    pub retrieved_files: usize,
-    /// True when the budget expired before retrieval finished.
-    pub degraded: bool,
-    /// Human-readable note when degraded (empty otherwise).
-    pub note: String,
-}
-
-/// Wall-clock budget for a hook-path scan.
-pub struct Budget {
-    cap: Duration,
-    strict: bool,
-    start: Instant,
-}
-
-impl Budget {
-    /// Default hook budget: 10s, fail-open.
-    pub fn hook() -> Self {
-        Self::new(Duration::from_secs(10), false)
-    }
-
-    pub fn new(cap: Duration, strict: bool) -> Self {
-        Self {
-            cap,
-            strict,
-            start: Instant::now(),
-        }
-    }
-
-    pub fn strict(mut self, strict: bool) -> Self {
-        self.strict = strict;
-        self
-    }
-
-    pub fn expired(&self) -> bool {
-        self.start.elapsed() >= self.cap
-    }
-
-    pub fn is_strict(&self) -> bool {
-        self.strict
-    }
 }
 
 #[cfg(test)]

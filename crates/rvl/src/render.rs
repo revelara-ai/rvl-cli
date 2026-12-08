@@ -228,6 +228,12 @@ pub struct Coverage {
     /// path, which the git hooks run: its verdict is about the change, so a
     /// change nobody read has no verdict. The full scan leaves it off.
     pub unread_fails: bool,
+    /// The scan budget ran out while code was still being read: a helper was
+    /// killed or never started, or the incremental retrieval was cut. Some of
+    /// the code in scope went unread, so the verdict is never "clean", and on
+    /// a pass with `unread_fails` the exit is nonzero even when other sites
+    /// were read.
+    pub budget_cut: bool,
     /// Languages that contributed no packets at all. Distinct
     /// from the abstain buckets above, which count SITES the scanner reached
     /// and could not decide. These are languages it never got to look at, so
@@ -683,7 +689,7 @@ impl Coverage {
     /// it. The footer and the process exit code both read this, so they
     /// cannot disagree.
     pub fn unread_exit(&self) -> bool {
-        self.unread_fails && self.nothing_scanned()
+        self.unread_fails && (self.nothing_scanned() || self.budget_cut)
     }
 }
 
@@ -1110,7 +1116,7 @@ pub fn render_ladder(
     if blocking.is_empty() {
         let mut foot = format!(
             "{} {} advisory",
-            if nothing_scanned || cov.blend_incomplete.is_some() {
+            if nothing_scanned || cov.budget_cut || cov.blend_incomplete.is_some() {
                 paint("\u{26a0}", "33", color)
             } else {
                 paint("\u{2713}", "32", color)
@@ -1120,7 +1126,25 @@ pub fn render_ladder(
         if suppressed > 0 {
             let _ = write!(foot, " \u{00b7} {suppressed} suppressed");
         }
-        if cov.unread_exit() {
+        if cov.unread_exit() && cov.budget_cut && !nothing_scanned {
+            // Some of the change was read before the budget ran out, the rest
+            // was not: no verdict on the change, so the same exit as reading
+            // none of it.
+            let _ = writeln!(
+                o,
+                "{foot} \u{00b7} {}",
+                paint(
+                    &format!(
+                        "NOT CLEAN \u{2014} the scan budget ran out before the changed code was \
+                         all read (see COVERAGE); raise --scan-budget or scanner.timeout, \
+                         then {} again",
+                        cov.operation.as_str()
+                    ),
+                    "33",
+                    color
+                )
+            );
+        } else if cov.unread_exit() {
             // The incremental gate does not fail open over code it never
             // read: the run exits nonzero (EXIT_UNREAD) and names the step
             // that shows which language went unread and why.
@@ -1131,6 +1155,23 @@ pub fn render_ladder(
                     &format!(
                         "NOT CLEAN \u{2014} 0 code sites scanned: the changed code went unread \
                          (see COVERAGE); run `{BIN} scan .` to see why, then {} again",
+                        cov.operation.as_str()
+                    ),
+                    "33",
+                    color
+                )
+            );
+        } else if cov.budget_cut {
+            // A full scan, or a hook scan, fails open when the budget runs
+            // out, but code went unread and the verdict line must not vouch
+            // for it. Ahead of `nothing_scanned`: the budget is the reason.
+            let _ = writeln!(
+                o,
+                "{foot} \u{00b7} {}",
+                paint(
+                    &format!(
+                        "NOT CLEAN \u{2014} the scan budget ran out before all code was read \
+                         (see COVERAGE); {} allowed, rvl fails open",
                         cov.operation.as_str()
                     ),
                     "33",
@@ -1872,5 +1913,45 @@ mod humanize_tests {
         assert_eq!(humanize_seconds(1.5), "1.5s");
         assert_eq!(humanize_seconds(600.0), "600s (10m)");
         assert_eq!(humanize_seconds(90.0), "90s");
+    }
+}
+
+#[cfg(test)]
+mod budget_cut_tests {
+    use super::*;
+
+    fn partly_read(unread_fails: bool) -> Coverage {
+        Coverage {
+            resolved: 3,
+            total: 3,
+            degraded_note: Some("go: timed out".into()),
+            budget_cut: true,
+            unread_fails,
+            ..Default::default()
+        }
+    }
+
+    /// Sites were read before the budget ran out, the rest were not: the
+    /// incremental gate exits nonzero and the verdict line says why.
+    #[test]
+    fn a_partly_read_incremental_pass_is_unread_and_not_clean() {
+        let cov = partly_read(true);
+        assert!(!cov.nothing_scanned());
+        assert!(cov.unread_exit());
+        let out = render_ladder(&[], cov, None, "0.1s", false);
+        assert!(out.contains("NOT CLEAN"), "{out}");
+        assert!(out.contains("scan budget ran out"), "{out}");
+        assert!(!out.contains("commit clean"), "{out}");
+    }
+
+    /// The full scan still fails open, but does not call the result clean.
+    #[test]
+    fn a_partly_read_full_scan_fails_open_and_is_not_clean() {
+        let cov = partly_read(false);
+        assert!(!cov.unread_exit());
+        let out = render_ladder(&[], cov, None, "0.1s", false);
+        assert!(out.contains("NOT CLEAN"), "{out}");
+        assert!(out.contains("rvl fails open"), "{out}");
+        assert!(!out.contains("commit clean"), "{out}");
     }
 }

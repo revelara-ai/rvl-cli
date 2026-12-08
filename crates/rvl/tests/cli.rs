@@ -5042,7 +5042,7 @@ fn hook_scan_with_consent_runs_the_stub_agent_and_records_telemetry() {
             .output()
             .expect("failed to run rvl");
         let stdout = String::from_utf8(out.stdout.clone()).unwrap();
-        if !stdout.contains("retrieval capped at") {
+        if !stdout.contains("retrieval capped") {
             break (out, stdout);
         }
         assert!(

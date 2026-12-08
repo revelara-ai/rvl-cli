@@ -19,7 +19,7 @@ serde = { workspace = true }
 # shipped the corrupted number. Go's map[string]any decode uses
 # strconv.ParseFloat, which is correctly rounded; this feature puts serde_json
 # on the same footing. Required for wire parity, not an optimization.
-serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+serde_json = { version = "1.0.157", features = ["raw_value", "float_roundtrip"] }
 serde_yaml = { workspace = true }
 sha2 = { workspace = true }
 ureq = { workspace = true }
