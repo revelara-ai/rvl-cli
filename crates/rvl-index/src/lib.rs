@@ -517,9 +517,11 @@ fn is_contended(e: &redb::Error) -> bool {
 /// Did another process clear or replace the index directory during an open
 /// that started with the directory at `before`? Then the open's error says
 /// nothing about the index, and the next attempt meets the directory as it
-/// is now.
+/// is now. A missing index file in a directory left alone is not this: the
+/// create failed for its own reason (the directory is not writable, say),
+/// and waiting will not change it.
 fn dir_moved(path: &Path, before: Option<DirIdentity>) -> bool {
-    !path.exists() || path.parent().and_then(dir_identity) != before
+    path.parent().and_then(dir_identity) != before
 }
 
 #[cfg(unix)]
@@ -650,7 +652,36 @@ mod tests {
         assert!(dir_moved(&path, before));
 
         std::fs::remove_file(&path).unwrap();
-        assert!(dir_moved(&path, dir_identity(&index_dir)));
+        assert!(!dir_moved(&path, dir_identity(&index_dir)));
+
+        std::fs::remove_dir_all(&index_dir).unwrap();
+        assert!(dir_moved(&path, before));
+    }
+
+    /// An index directory nobody else touches, where the index cannot be
+    /// created, is that error at once: not `IndexBusy` after the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_index_directory_is_an_error_not_a_busy_index() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().join("index");
+        std::fs::create_dir_all(&index_dir).unwrap();
+        std::fs::set_permissions(&index_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root writes through a read-only mode, so there is no error to see.
+        if std::fs::write(index_dir.join("probe"), b"").is_ok() {
+            return;
+        }
+        let timeout = Duration::from_secs(5);
+        let started = Instant::now();
+        let opened = PacketIndex::open_with_timeout(&index_dir.join("packets.redb"), timeout);
+        let waited = started.elapsed();
+        std::fs::set_permissions(&index_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = opened
+            .err()
+            .expect("a read-only directory cannot hold a new index");
+        assert!(e.downcast_ref::<IndexBusy>().is_none(), "{e:#}");
+        assert!(waited < timeout / 2, "waited {waited:?} before: {e:#}");
     }
 
     /// The in-memory index reuses nothing and leaves nothing on disk.
