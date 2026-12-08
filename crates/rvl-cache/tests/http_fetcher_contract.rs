@@ -108,10 +108,10 @@ fn fetchers_ignore_proxy_env_and_send_the_same_headers() {
     assert_eq!(
         paths,
         [
-            "/api/v1/scanner/spec-cache",
-            "/api/v1/scanner/spec-cache.sig",
-            "/api/v1/scanner/spec-cache/oss",
-            "/api/v1/scanner/spec-cache/oss.sig",
+            "/api/v2/scanner/spec-cache",
+            "/api/v2/scanner/spec-cache.sig",
+            "/api/v2/scanner/spec-cache/oss",
+            "/api/v2/scanner/spec-cache/oss.sig",
         ]
     );
     // Commercial: bearer auth on both requests, the hash only on the artifact.

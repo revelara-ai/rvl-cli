@@ -50,8 +50,8 @@ fn sync_names_a_404_as_never_published_for_both_tiers() {
     );
     assert!(!stderr.contains("fetch failed"), "{stderr}");
     for path in [
-        "/api/v1/scanner/spec-cache/oss",
-        "/api/v1/scanner/spec-cache:",
+        "/api/v2/scanner/spec-cache/oss",
+        "/api/v2/scanner/spec-cache:",
     ] {
         assert!(
             stderr.contains(&format!("{base}{path}")),

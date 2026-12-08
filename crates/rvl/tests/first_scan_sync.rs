@@ -42,8 +42,8 @@ fn serve(bytes: Vec<u8>, sig: String) -> String {
             let request = String::from_utf8_lossy(&buf[..n]);
             let path = request.split_whitespace().nth(1).unwrap_or_default();
             let (status, body): (&str, &[u8]) = match path {
-                "/api/v1/scanner/spec-cache/oss" => ("200 OK", &bytes),
-                "/api/v1/scanner/spec-cache/oss.sig" => ("200 OK", sig.as_bytes()),
+                "/api/v2/scanner/spec-cache/oss" => ("200 OK", &bytes),
+                "/api/v2/scanner/spec-cache/oss.sig" => ("200 OK", sig.as_bytes()),
                 _ => ("404 Not Found", b""),
             };
             let _ = write!(
