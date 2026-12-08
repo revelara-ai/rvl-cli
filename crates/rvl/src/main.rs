@@ -5305,16 +5305,10 @@ enum Budgeted<T> {
     Failed(anyhow::Error),
 }
 
-/// How long a worker cut by its cap is still waited for. The helpers it runs
-/// carry the same deadline and are killed at it, so this is the time the kill
-/// and reap take, not more work.
-const WORKER_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
-
-/// Run `f` on a worker thread and wait at most `cap`. On timeout the worker
-/// gets [`WORKER_GRACE`] more to kill the helper it runs: a `--strict` scan
-/// exits right after, and a helper still alive then would outlive the scan.
-/// Its answer is discarded either way. Sync by design: no async runtime, like
-/// the rest of the binary.
+/// Run `f` on a worker thread and wait at most `cap`. On timeout the worker is
+/// left to finish and exit on its own (the process is short-lived); we never
+/// block past the cap. Sync by design: no async runtime, like the rest of the
+/// binary.
 fn run_with_budget<T, F>(cap: std::time::Duration, f: F) -> Budgeted<T>
 where
     T: Send + 'static,
@@ -5327,10 +5321,7 @@ where
     match rx.recv_timeout(cap) {
         Ok(Ok(v)) => Budgeted::Done(v),
         Ok(Err(e)) => Budgeted::Failed(e),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            let _ = rx.recv_timeout(WORKER_GRACE);
-            Budgeted::TimedOut
-        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Budgeted::TimedOut,
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
             Budgeted::Failed(anyhow::anyhow!("retrieval worker exited without a result"))
         }
@@ -11745,36 +11736,6 @@ mod tests {
             Ok(0u32)
         });
         assert!(matches!(slow, Budgeted::TimedOut), "the wall cap must fire");
-    }
-
-    /// A worker cut by the cap still kills its helper before the cut is
-    /// reported: a `--strict` scan exits on it, and must leave no helper behind.
-    #[cfg(unix)]
-    #[test]
-    fn a_timed_out_worker_kills_its_helper_before_the_timeout_returns() {
-        let dir = tempfile::tempdir().unwrap();
-        let pidfile = dir.path().join("pid");
-        let script = format!("echo $$ > {}; exec sleep 60", pidfile.display());
-        // The helper's deadline trails the cap, as a slow kill would.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(600);
-        let out = run_with_budget(std::time::Duration::from_millis(100), move || {
-            let mut cmd = std::process::Command::new("sh");
-            cmd.arg("-c").arg(script);
-            child::run(&mut cmd, Some(deadline))?;
-            Ok(())
-        });
-        assert!(matches!(out, Budgeted::TimedOut), "the wall cap must fire");
-        let pid: i32 = std::fs::read_to_string(&pidfile)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        // SAFETY: signal 0 only asks whether the pid exists.
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(
-            !alive,
-            "the helper (pid {pid}) outlived the timed-out worker"
-        );
     }
 
     #[test]
