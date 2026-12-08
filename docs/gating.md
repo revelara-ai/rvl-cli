@@ -85,7 +85,7 @@ with `git stash --keep-index` and restore them with `git stash pop`.
 | `1` | Scan could not complete: no verifiable spec cache, a retriever error or a helper past its time limit under `--strict`, an IO failure. The scanner broke; your code was never judged. |
 | `2` | Usage error: unknown or invalid flag/argument. |
 | `3` | Scan completed and BLOCKING findings remain (`✗ blocked`). Fix them, or waive them in `.revelara.yaml`. |
-| `4` | An `--incremental` scan (the hooks run one) read no code site because the code it was asked about went unread: a helper failed, was killed, or emitted nothing. The verdict says `0 code sites scanned`; run `rvl scan .` to see which language and why. It also exits `4` when the scan budget ran out before it read all of the change; the verdict says the budget ran out. A change with no code to read exits `0`. |
+| `4` | An `--incremental` scan (the hooks run one) read no code site because the code it was asked about went unread: a helper failed, was killed, or emitted nothing. The verdict says `0 code sites scanned`; run `rvl scan .` to see which language and why. It also exits `4` when the scan budget ran out before it read all of the change; the verdict says the budget ran out. Under `--hook` a scan the budget cut does not exit `4`: it exits `0` (or `3` over what it read) and says `NOT CLEAN`. A change with no code to read exits `0`. |
 
 Blocked has its own code so a hook can tell "your code has a problem" (`3`)
 from "the scanner is broken" (`1`). A broken scanner must not be read as a
@@ -249,7 +249,8 @@ One case does not fail open: when the retrievers read no code at all. A full
 scan prints `NOT CLEAN — nothing was scanned (see COVERAGE)` and exits `0`.
 An `--incremental` scan, which is what the hooks run, prints
 `NOT CLEAN — 0 code sites scanned` with the next step and exits `4`, so the
-commit or push is refused rather than passed over code nobody read. A scan
+commit or push is refused rather than passed over code nobody read. The
+exception is a hook scan the scan budget cut short, described below. A scan
 whose change has no code site to read (docs, config, code with no call
 sites) is not this case: it exits `0` and prints
 `0 code sites scanned (none in scope)`. A scan prints `commit clean` only
@@ -269,13 +270,17 @@ an `--incremental` scan, `0` on a full one) and turns into exit `1` under
 `--strict`.
 
 A helper that hangs is a third way. Every helper and agent process runs
-under a time limit: `--scan-budget` (default `30m`, or `scanner.timeout` in
+under a time limit: `--scan-budget` (default `30m`, `10s` under
+`--hook pre-commit` and `2m` under `--hook pre-push`, or `scanner.timeout` in
 `.revelara.yaml`) for the scan's helpers and agent calls together, and
 `--helper-timeout` (default `20m`, or `scanner.helper_timeout`) for any one
 helper. When a limit runs out, the helper's process group is killed, the
-language is reported degraded in COVERAGE, and the scan fails open; under
-`--strict` it exits `1`, never `3`, so the `|| [ "$?" -eq 3 ]` recipe above
-still fails the job. Set a budget shorter than the job's own timeout, so a
+language is reported degraded in COVERAGE, and the verdict says `NOT CLEAN`.
+A hook scan the budget cut lets the commit or push go on (exit `0`, or `3`
+over blocking findings in what it read) and reads the files it missed in the
+background, so the next commit over them is faster. Under `--strict` a cut
+scan exits `1`, never `3`, so the `|| [ "$?" -eq 3 ]` recipe above still
+fails the job. Set a budget shorter than the job's own timeout, so a
 hung helper ends the job with an error naming it, instead of the runner
 killing the job with nothing said:
 

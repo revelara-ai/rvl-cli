@@ -1161,6 +1161,23 @@ pub fn render_ladder(
                     color
                 )
             );
+        } else if cov.budget_cut {
+            // A full scan, or a hook scan, fails open when the budget runs
+            // out, but code went unread and the verdict line must not vouch
+            // for it. Ahead of `nothing_scanned`: the budget is the reason.
+            let _ = writeln!(
+                o,
+                "{foot} \u{00b7} {}",
+                paint(
+                    &format!(
+                        "NOT CLEAN \u{2014} the scan budget ran out before all code was read \
+                         (see COVERAGE); {} allowed, rvl fails open",
+                        cov.operation.as_str()
+                    ),
+                    "33",
+                    color
+                )
+            );
         } else if nothing_scanned {
             // The exit code stays 0: a broken retriever is OUR defect and must
             // not block someone's commit (ruled an earlier change, and what
@@ -1172,19 +1189,6 @@ pub fn render_ladder(
                 paint(
                     "NOT CLEAN \u{2014} nothing was scanned (see COVERAGE); \
                      commit allowed, rvl fails open",
-                    "33",
-                    color
-                )
-            );
-        } else if cov.budget_cut {
-            // A full scan fails open per language, but a budget that ran out
-            // left code unread, and the verdict line must not vouch for it.
-            let _ = writeln!(
-                o,
-                "{foot} \u{00b7} {}",
-                paint(
-                    "NOT CLEAN \u{2014} the scan budget ran out before all code was read \
-                     (see COVERAGE); commit allowed, rvl fails open",
                     "33",
                     color
                 )

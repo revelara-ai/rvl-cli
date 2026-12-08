@@ -179,7 +179,9 @@ The orchestrator uses it to:
     `not_installed`, `reason`); empty on a fully healthy scan.
   - `scan_budget_spent`: true when the scan budget ran out while code was
     still being read, so some code in scope went unread. An `--incremental`
-    scan then has `exit` `4` even when other sites were read. Additive.
+    scan then has `exit` `4` even when other sites were read, except under
+    `--hook`, where it has `exit` `0`, or `3` over blocking findings in what
+    was read. Additive.
   - `generated_skipped` and `test_files_skipped`: files the scan declined to
     read, so a consumer can tell "no sites in tests" from "tests were not
     looked at". The first counts banner-declared machine-generated files

@@ -367,10 +367,13 @@ and the language is reported degraded in COVERAGE:
 A helper not yet started when the budget runs out is not started, and is
 reported the same way. A scan the budget cut never reports clean: the verdict
 line says `NOT CLEAN`, and `--out` sets `coverage.scan_budget_spent`. A full
-scan still exits `0`; an incremental scan, which the hooks run, exits `4`,
-because part of the change went unread. `--strict` turns either into exit
-`1`. An incremental scan reads its changed files under the same limits. The
-in-process lanes (config, secrets, structure) read files and are not bounded.
+scan still exits `0`. Under `--hook`, a cut scan lets the commit or push go
+on: it exits `0`, or `3` when what it did read has blocking findings, and
+reads the files it missed in the background, so the next commit over them is
+faster. Any other incremental scan exits `4`, because part of the change went
+unread. `--strict` turns each of these into exit `1`. An incremental scan
+reads its changed files under the same limits. The in-process lanes (config,
+secrets, structure) read files and are not bounded.
 
 The decision-model lane has its own limit, inside the scan budget:
 `scanner.decision_model_budget` (default `60s`, at most `60s` under a hook

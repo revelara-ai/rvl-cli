@@ -51,7 +51,7 @@ use std::process::ExitCode;
 /// * `3` — the scan completed and BLOCKING findings remain: fix or suppress
 ///   them. This is the gate firing.
 /// * `4` — an `--incremental` scan read no code site, or the scan budget cut
-///   it short: see [`EXIT_UNREAD`].
+///   it short outside a hook: see [`EXIT_UNREAD`].
 ///
 /// "Blocked" gets its own code instead of reusing `1` because a hook must be
 /// able to distinguish "your code has a problem" from "the scanner is broken",
@@ -64,6 +64,10 @@ const EXIT_BLOCKED: u8 = 3;
 /// asked about went unread: a helper failed, was killed, or emitted nothing,
 /// or the scan budget ran out. Also when the scan budget ran out with only
 /// part of the change read: part of a change has no verdict on the change.
+/// Not under `--hook`, where a budget cut fails open (`0`, or `3` over what
+/// was read): the installed hook stops the commit on any nonzero exit, and the
+/// hook budget exists so a commit never waits on the scan. A helper that
+/// failed for another reason still exits `4` there.
 /// Not `3`, because nothing was judged, and not
 /// `1`, because the other lanes did run and report. A change with no code to
 /// read (docs, config, code without call sites) is not this case and exits
@@ -5443,6 +5447,10 @@ struct IncrementalScan {
     /// nothing to retrieve — but the caller must SAY so, because a gate that
     /// prints an empty report reads as broken just like one that errors.
     no_supported_sources: bool,
+    /// Repo-relative files this pass asked a helper for and did not read: the
+    /// whole request when retrieval was cut, or the files of a language whose
+    /// helper degraded. Not indexed, so the next pass asks for them again.
+    unread_files: Vec<String>,
 }
 
 impl IncrementalScan {
@@ -5461,6 +5469,7 @@ impl IncrementalScan {
             parse_incomplete: Vec::new(),
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: true,
+            unread_files: Vec::new(),
         }
     }
 }
@@ -5556,6 +5565,12 @@ where
     // when NOT degraded: recording a file we did not actually retrieve would
     // make the next run skip it.
     let degraded = rr.degraded_note.is_some();
+    let unread_files: Vec<String> = plan
+        .changed
+        .iter()
+        .filter(|f| degraded || lang_of_path(f).is_some_and(|l| rr.degraded_langs.contains(&l)))
+        .map(|f| repo_relative(root, f))
+        .collect();
     let mut indexed = 0usize;
     let includes = includes_by_tu(&rr.repo_cfg);
     if !degraded {
@@ -5627,6 +5642,7 @@ where
         // This function is only reached with a candidate set in hand; the
         // no-source case short-circuits in `incremental_scan_pass`.
         no_supported_sources: false,
+        unread_files,
     })
 }
 
@@ -6019,6 +6035,54 @@ fn seed_packet_index(index_dir: &Path, root: &Path, stream: &RetrievedStream) {
     }
 }
 
+/// Start `rvl <args>` detached and return its pid and log path without waiting
+/// for it: (on unix) in a new process group, so a terminal signal to the
+/// commit never kills it.
+///
+/// The child's output goes to a log file, never to /dev/null. Nobody is
+/// watching a detached warm, so discarding its stderr means a failed reindex
+/// looks exactly like a successful one: the parent has already moved on.
+fn spawn_detached(cache_dir: &Path, args: Vec<String>) -> anyhow::Result<(u32, PathBuf)> {
+    let log_path = detached_log_path(cache_dir);
+    if let Some(parent) = log_path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    rotate_detached_log(&log_path, DETACHED_LOG_CAP);
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .with_context(|| format!("opening detached reindex log at {}", log_path.display()))?;
+    let log_err = log.try_clone()?;
+    let exe = std::env::current_exe()?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(log_err));
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let child = cmd.spawn()?;
+    Ok((child.id(), log_path))
+}
+
+/// The reindex a hook scan cut by its budget starts for the `unread` files
+/// (repo-relative), so the next commit over them reuses what it reads instead
+/// of being cut again. The same command `rvl index reindex --detach` runs.
+fn unread_reindex_argv(path: &Path, unread: &[String]) -> Vec<String> {
+    vec![
+        "index".into(),
+        "reindex".into(),
+        path.to_string_lossy().into_owned(),
+        "--files".into(),
+        unread.join(","),
+        "--detach".into(),
+    ]
+}
+
 /// `index init` / `index reindex`, both packet-stream and live modes.
 ///
 /// Live mode (no --retrieved) is the background warm a post-commit hook
@@ -6033,41 +6097,12 @@ fn run_index_build(
     detach: bool,
 ) -> anyhow::Result<ExitCode> {
     if detach {
-        // Respawn ourselves without --detach and (on unix) in a new process
-        // group, so the hook's shell never waits and a terminal signal to the
-        // commit never kills the warm.
-        //
-        // The child's output goes to a log file, never to /dev/null. Nobody
-        // is watching a detached warm, so discarding its stderr means a
-        // failed reindex looks exactly like a successful one: the parent has
-        // already printed "detached ..." and exited 0.
-        let log_path = detached_log_path(&cfg.cache_dir);
-        if let Some(parent) = log_path.parent() {
-            std::fs::create_dir_all(parent).ok();
-        }
-        rotate_detached_log(&log_path, DETACHED_LOG_CAP);
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&log_path)
-            .with_context(|| format!("opening detached reindex log at {}", log_path.display()))?;
-        let log_err = log.try_clone()?;
-        let exe = std::env::current_exe()?;
+        // Respawn ourselves without --detach, so the hook's shell never waits
+        // on the warm.
         let args = strip_detach_args(std::env::args().skip(1));
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(args)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::from(log))
-            .stderr(std::process::Stdio::from(log_err));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        let child = cmd.spawn()?;
+        let (pid, log_path) = spawn_detached(&cfg.cache_dir, args)?;
         println!(
-            "detached (pid {}): reindex continues in the background, logging to {}",
-            child.id(),
+            "detached (pid {pid}): reindex continues in the background, logging to {}",
             log_path.display()
         );
         return Ok(ExitCode::SUCCESS);
@@ -6312,6 +6347,7 @@ fn changed_mode(
 fn run_scan_incremental(
     store: &CacheStore,
     keyset: &Keyset,
+    cache_dir: &std::path::Path,
     index_dir: &std::path::Path,
     state_path: &std::path::Path,
     path: &std::path::Path,
@@ -6386,6 +6422,29 @@ fn run_scan_incremental(
         &limits,
         scan.degraded_note.is_some() || !scan.lang_degraded.is_empty(),
     );
+    // A HOOK FAILS OPEN WHEN ITS BUDGET CUTS IT. The installed hook runs the
+    // scan with `exec`, so any nonzero exit stops the commit, and a commit
+    // must not wait on a slow scan. The verdict line still says NOT CLEAN.
+    // The unread files are read in the background, so the next commit over
+    // them finds them indexed instead of being cut again.
+    let hook_cut = hook.is_some() && budget_cut;
+    if hook_cut && !scan.unread_files.is_empty() {
+        let argv = strip_detach_args(unread_reindex_argv(path, &scan.unread_files));
+        match spawn_detached(cache_dir, argv) {
+            Ok((_, log)) => progress.suspend(|| {
+                eprintln!(
+                    "incremental: reading {} unread file(s) in the background (log: {})",
+                    scan.unread_files.len(),
+                    log.display()
+                )
+            }),
+            // Failing to start the warm costs the next commit time, not this
+            // one its verdict.
+            Err(e) => progress.suspend(|| {
+                eprintln!("incremental: could not start the background reindex: {e:#}")
+            }),
+        }
+    }
 
     // SAY WHY THE LANGUAGE LANE IS EMPTY. A gate that prints an
     // empty report looks as broken as one that errors, so the no-source case
@@ -6628,7 +6687,7 @@ fn run_scan_incremental(
         scan.repo_cfg.retrieval.clone(),
         scan.dependencies_uninstalled.clone(),
         render::GatedOperation::from_hook(hook),
-        true,
+        !hook_cut,
         budget_cut,
     )
 }
@@ -8627,6 +8686,7 @@ fn run() -> anyhow::Result<ExitCode> {
                 run_scan_incremental(
                     &store,
                     &keyset,
+                    &cfg.cache_dir,
                     &cfg.index_dir,
                     &state_path,
                     &path,
@@ -11264,6 +11324,70 @@ mod tests {
         assert_eq!(calls2.get(), 0, "no helper run when nothing changed");
     }
 
+    /// A hook scan cut by its budget reindexes in the background exactly the
+    /// files it did not read: not the reused ones, and not a language whose
+    /// helper did read its files.
+    #[test]
+    fn a_cut_hook_scan_reindexes_exactly_the_unread_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+        let warm = dir.path().join("warm.go");
+        std::fs::write(&warm, "package warm\n").unwrap();
+        std::fs::write(dir.path().join("cold.go"), "package cold\n").unwrap();
+        std::fs::write(dir.path().join("lib.py"), "x = 1\n").unwrap();
+        idx.put(&warm, &rvl_index::hash_file(&warm).unwrap(), &[])
+            .unwrap();
+        let candidates = walk_source_files(dir.path());
+        let argv =
+            |scan: &IncrementalScan| unread_reindex_argv(Path::new("repo"), &scan.unread_files);
+
+        // The budget killed the Go helper; the Python one finished.
+        let lang_cut = incremental_sites(&idx, dir.path(), &candidates, |_| {
+            Ok(RetrieveResult {
+                degraded_langs: vec![Lang::Go],
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            argv(&lang_cut),
+            vec!["index", "reindex", "repo", "--files", "cold.go", "--detach"]
+        );
+        assert_eq!(
+            strip_detach_args(argv(&lang_cut)),
+            vec!["index", "reindex", "repo", "--files", "cold.go"],
+            "the child runs the reindex itself, not another detach"
+        );
+
+        // The whole retrieval was cut: every file it asked for went unread.
+        std::fs::write(dir.path().join("lib.py"), "x = 2\n").unwrap();
+        let cut = incremental_sites(&idx, dir.path(), &candidates, |_| {
+            Ok(RetrieveResult {
+                degraded_note: Some("retrieval capped by the scan budget".into()),
+                ..Default::default()
+            })
+        })
+        .unwrap();
+        assert_eq!(
+            argv(&cut),
+            vec![
+                "index",
+                "reindex",
+                "repo",
+                "--files",
+                "cold.go,lib.py",
+                "--detach"
+            ]
+        );
+
+        // Nothing cut: nothing to reindex.
+        let read = incremental_sites(&idx, dir.path(), &candidates, |_| {
+            Ok(RetrieveResult::default())
+        })
+        .unwrap();
+        assert!(read.unread_files.is_empty(), "{:?}", read.unread_files);
+    }
+
     /// A fake cindex for the header tests: one site per changed TU, plus
     /// the site inside `api.h` and the include edge when the TU is `a.c`.
     fn fake_c_retrieve(root: &Path, changed: &[PathBuf]) -> RetrieveResult {
@@ -11740,6 +11864,7 @@ mod tests {
             parse_incomplete: Vec::new(),
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: false,
+            unread_files: Vec::new(),
         }
     }
 
