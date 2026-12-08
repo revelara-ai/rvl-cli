@@ -379,6 +379,11 @@ pub struct StructureFinding {
     pub reason: String,
     /// Repo-relative evidence paths (shape only).
     pub evidence: Vec<String>,
+    /// What a violation's counts are made of: the paths, keys or names each
+    /// problem lists. A violation's `reason` is a finding's title, which
+    /// carries the count and the problem and never the list, so a long list
+    /// cannot make the title too long to upload. Empty when there is no list.
+    pub detail: String,
     /// Suggested fix (shown on violates).
     pub fix: String,
     /// Base severity when this control violates ("medium" | "low"; empty for
@@ -387,6 +392,14 @@ pub struct StructureFinding {
     /// True for weak, presence-only signals (RC-006): the verdict carries
     /// low confidence by construction.
     pub weak: bool,
+}
+
+impl StructureFinding {
+    /// This finding with `detail`: the lists its reason counts.
+    pub(crate) fn with_detail(mut self, detail: String) -> Self {
+        self.detail = detail;
+        self
+    }
 }
 
 /// Map structure facts to per-control verdicts, `today` the scan date as
@@ -501,6 +514,7 @@ fn eval_unit_tests(facts: &RepoStructure) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: fix.clone(),
         severity,
         weak: false,
@@ -536,6 +550,8 @@ fn eval_unit_tests(facts: &RepoStructure) -> StructureFinding {
                 vec![],
             );
         }
+        // The list stays in the title: it names ecosystems, of which there
+        // are a fixed few, never paths.
         return mk(Verdict::Violates, format!("no test files: {list}"), vec![]);
     }
     if tested {
@@ -582,6 +598,7 @@ fn eval_coverage(facts: &RepoStructure) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: fix.clone(),
         severity: "low",
         weak: false,
@@ -630,6 +647,7 @@ fn eval_contract(facts: &RepoStructure) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: fix.clone(),
         severity: "",
         weak: false,
@@ -672,6 +690,7 @@ fn eval_manifests(facts: &RepoStructure) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: fix.clone(),
         severity: "medium",
         weak: false,
@@ -718,9 +737,14 @@ fn eval_manifests(facts: &RepoStructure) -> StructureFinding {
     }
     if !missing_lock.is_empty() || !floating.is_empty() {
         let mut parts = Vec::new();
+        let mut lists = Vec::new();
         let mut evidence: Vec<String> = Vec::new();
         if !missing_lock.is_empty() {
             parts.push(format!(
+                "{} manifest(s) without a lockfile",
+                missing_lock.len()
+            ));
+            lists.push(format!(
                 "manifest(s) without a lockfile: {}",
                 missing_lock.join(", ")
             ));
@@ -728,6 +752,10 @@ fn eval_manifests(facts: &RepoStructure) -> StructureFinding {
         }
         if !floating.is_empty() {
             parts.push(format!(
+                "{} requirements file(s) with floating specs",
+                floating.len()
+            ));
+            lists.push(format!(
                 "floating requirement specs: {}",
                 floating.join(", ")
             ));
@@ -737,7 +765,7 @@ fn eval_manifests(facts: &RepoStructure) -> StructureFinding {
                     .map(|s| s.split(' ').next().unwrap_or(s).to_string()),
             );
         }
-        return mk(Verdict::Violates, parts.join("; "), evidence);
+        return mk(Verdict::Violates, parts.join("; "), evidence).with_detail(lists.join("; "));
     }
     if satisfied {
         return mk(
@@ -785,6 +813,7 @@ fn eval_runbooks(facts: &RepoStructure, today: &str) -> StructureFinding {
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: fix.clone(),
         severity: "",
         weak: true,
@@ -820,11 +849,15 @@ fn eval_runbook_currency(facts: &RepoStructure, today: &str) -> StructureFinding
     let no_date = paths(&|r| r.reviewed_on.is_none());
     let unowned = paths(&|r| !r.code_owned);
 
+    // Each problem with its count goes in the reason, and with its paths in
+    // the detail.
     let mut problems = Vec::new();
+    let mut lists = Vec::new();
     let mut evidence: Vec<String> = Vec::new();
     let mut flag = |what: String, list: &[&str]| {
         if !list.is_empty() {
-            problems.push(format!("{what}: {}", list.join(", ")));
+            problems.push(format!("{what} ({})", list.len()));
+            lists.push(format!("{what}: {}", list.join(", ")));
             evidence.extend(list.iter().map(|p| p.to_string()));
         }
     };
@@ -854,25 +887,33 @@ fn eval_runbook_currency(facts: &RepoStructure, today: &str) -> StructureFinding
     let reviewed = readable
         .iter()
         .any(|r| r.default_branch && r.requires_review);
+    let mut unread_list = String::new();
     let ruleset_note = if facts.rulesets.is_empty() {
         format!("no committed .github/rulesets/*.json; {FORGE_SCOPE}")
     } else if reviewed {
         format!("a committed ruleset requires review on the default branch; {FORGE_SCOPE}")
     } else if !unread.is_empty() {
-        format!(
-            "committed ruleset(s) not read as rulesets: {}; {FORGE_SCOPE}",
+        unread_list = format!(
+            "committed ruleset(s) not read as rulesets: {}",
             unread.join(", ")
+        );
+        format!(
+            "{} committed ruleset(s) not read as rulesets; {FORGE_SCOPE}",
+            unread.len()
         )
     } else {
         let list: Vec<&str> = readable.iter().map(|r| r.path.as_str()).collect();
-        problems.push(format!(
+        flag(
             "no committed ruleset is active on the default branch with a pull_request rule \
-             requiring code-owner review or an approval: {}",
-            list.join(", ")
-        ));
-        evidence.extend(list.iter().map(|p| p.to_string()));
+             requiring code-owner review or an approval"
+                .into(),
+            &list,
+        );
         FORGE_SCOPE.to_string()
     };
+    if !unread_list.is_empty() {
+        lists.push(unread_list);
+    }
 
     let mk = |verdict, reason: String, evidence| StructureFinding {
         control: "RC-006",
@@ -880,6 +921,7 @@ fn eval_runbook_currency(facts: &RepoStructure, today: &str) -> StructureFinding
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: "give each runbook YAML front matter with an owner and a last_reviewed date \
               (YYYY-MM-DD), own its path in CODEOWNERS, and require code-owner review on the \
               default branch"
@@ -898,7 +940,8 @@ fn eval_runbook_currency(facts: &RepoStructure, today: &str) -> StructureFinding
                 problems.join("; ")
             ),
             evidence,
-        );
+        )
+        .with_detail(lists.join("; "));
     }
     let mut reason = format!(
         "{n} runbook file(s) name an owner and a review date, and CODEOWNERS owns each; \
@@ -926,6 +969,7 @@ fn eval_runbook_currency(facts: &RepoStructure, today: &str) -> StructureFinding
         reason,
         facts.runbooks.iter().map(|r| r.path.clone()).collect(),
     )
+    .with_detail(lists.join("; "))
 }
 
 /// Convenience: inventory + a caller-supplied snapshot id.

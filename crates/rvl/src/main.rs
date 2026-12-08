@@ -1023,6 +1023,7 @@ fn triage_to_findings(
                 gate_exempt: it.gate_exempt,
                 factors: Vec::new(),
                 provenance: it.provenance.clone(),
+                detail: String::new(),
             }
         })
         .collect()
@@ -1113,6 +1114,7 @@ fn structure_to_findings(findings: &[rvl_structure::StructureFinding]) -> Vec<re
                 gate_exempt: false,
                 factors: Vec::new(),
                 provenance: Default::default(),
+                detail: f.detail.clone(),
             }
         })
         .collect()
@@ -1219,6 +1221,7 @@ fn server_to_findings(
                 gate_exempt: false,
                 factors: Vec::new(),
                 provenance: Default::default(),
+                detail: String::new(),
             }
         })
         .chain(liveness_handler_finding(&server.routes, probes))
@@ -1267,6 +1270,7 @@ fn liveness_handler_finding(
         gate_exempt: false,
         factors: Vec::new(),
         provenance: Default::default(),
+        detail: String::new(),
     })
 }
 
@@ -5097,6 +5101,7 @@ fn render_scan_output(
     }
 
     stamp_factors(&mut ladder_findings, specs);
+    render::debug_assert_titles_fit(&ladder_findings);
 
     // Persist the ladder so the printed `explain:`/`suppress:` hints resolve
     // verbatim, from any directory, without re-running this scan's inputs.
@@ -10560,6 +10565,7 @@ mod tests {
             verdict: rvl_core::Verdict::Violates,
             reason: "no test files: go (40 source files)".into(),
             evidence: vec![],
+            detail: "the list the reason counts".into(),
             fix: "add unit tests".into(),
             severity: "medium",
             weak: false,
@@ -10570,6 +10576,7 @@ mod tests {
             verdict: rvl_core::Verdict::Satisfies,
             reason: "runbook directory present".into(),
             evidence: vec!["docs/runbooks".into()],
+            detail: String::new(),
             fix: String::new(),
             severity: "",
             weak: true,
@@ -10578,6 +10585,10 @@ mod tests {
         assert_eq!(fs.len(), 1, "only violations surface in the ladder");
         let f = &fs[0];
         assert_eq!(f.control, "RC-033", "control code rides into the ladder");
+        assert_eq!(
+            f.detail, "the list the reason counts",
+            "the detail rides too"
+        );
         assert_eq!(
             f.class_rule, "repo_structure.RC-033",
             "waiver key lets suppress/.revelara.yaml target it"
@@ -12386,6 +12397,7 @@ mod tests {
             gate_exempt: false,
             factors: Vec::new(),
             provenance: Default::default(),
+            detail: String::new(),
         }
     }
 

@@ -667,6 +667,7 @@ pub fn gate_findings(
                 gate_exempt: false,
                 factors: Vec::new(),
                 provenance: Default::default(),
+                detail: String::new(),
             })
         })
         .collect()

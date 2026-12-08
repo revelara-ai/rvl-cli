@@ -436,13 +436,13 @@ fn out_of_scope(facts: &RepoStructure) -> Option<String> {
 }
 
 /// Why a repository defines policy as code, if it does: an admission policy
-/// object, a Rego file or a policy engine named.
+/// object, a Rego file or a policy engine named. Counts only: the paths are
+/// [`policy_detail`]'s.
 fn policy_present(p: &PolicyFacts) -> Option<String> {
     if p.admission_policy_objects > 0 {
         return Some(format!(
-            "{} admission policy object(s) ({})",
-            p.admission_policy_objects,
-            p.policy_paths.join(", ")
+            "{} admission policy object(s)",
+            p.admission_policy_objects
         ));
     }
     if p.rego_files > 0 {
@@ -450,6 +450,16 @@ fn policy_present(p: &PolicyFacts) -> Option<String> {
     }
     p.policy_engine_named
         .then(|| "a policy engine is named in the repository".to_string())
+}
+
+/// The paths a policy finding counts: its workloads, and its admission
+/// policy objects when there are any.
+fn policy_detail(p: &PolicyFacts) -> String {
+    let mut detail = format!("workloads: {}", p.workload_paths.join(", "));
+    if !p.policy_paths.is_empty() {
+        detail.push_str(&format!("; policies: {}", p.policy_paths.join(", ")));
+    }
+    detail
 }
 
 fn finding(
@@ -463,6 +473,7 @@ fn finding(
         verdict,
         reason,
         evidence,
+        detail: String::new(),
         fix: fix.to_string(),
         severity: "medium",
         weak: false,
@@ -489,17 +500,19 @@ pub(crate) fn evaluate_policy_as_code(facts: &RepoStructure) -> StructureFinding
             Verdict::Abstain,
             format!("{present}; whether it enforces is not read"),
             p.policy_paths.clone(),
-        );
+        )
+        .with_detail(policy_detail(p));
     }
     mk(
         Verdict::Violates,
         format!(
-            "no-policy: the repository delivers Kubernetes workloads ({}) and defines no \
-             admission policy object, no Rego file and names no policy engine",
-            p.workload_paths.join(", ")
+            "no-policy: the repository delivers Kubernetes workloads ({} file(s)) and defines \
+             no admission policy object, no Rego file and names no policy engine",
+            p.workload_paths.len()
         ),
         p.workload_paths.clone(),
     )
+    .with_detail(policy_detail(p))
 }
 
 /// RC-045 from the facts, for a repository with environment or cluster
@@ -543,33 +556,35 @@ pub(crate) fn evaluate_approved_registry(facts: &RepoStructure) -> StructureFind
     if let Some(why) = chart_only(p) {
         return mk(Verdict::Abstain, why, p.workload_paths.clone());
     }
-    let workloads = p.workload_paths.join(", ");
+    let workloads = p.workload_paths.len();
     let Some(present) = policy_present(p) else {
         return mk(
             Verdict::Violates,
             format!(
-                "no-policy: the repository delivers Kubernetes workloads \
-                 ({workloads}) and defines no admission policy, so no policy restricts image \
-                 registries"
+                "no-policy: the repository delivers Kubernetes workloads ({workloads} file(s)) \
+                 and defines no admission policy, so no policy restricts image registries"
             ),
             p.workload_paths.clone(),
-        );
+        )
+        .with_detail(policy_detail(p));
     };
     if p.registry_allowlist_vocabulary {
         return mk(
             Verdict::Abstain,
             format!("{present}, and a file names an image or registry allow-list; whether it is enforced is not read"),
             p.policy_paths.clone(),
-        );
+        )
+        .with_detail(policy_detail(p));
     }
     mk(
         Verdict::Violates,
         format!(
             "no-registry-policy: {present}, and no policy or file names an image \
-             or registry allow-list for the workloads ({workloads})"
+             or registry allow-list for the workloads ({workloads} file(s))"
         ),
         [p.workload_paths.clone(), p.policy_paths.clone()].concat(),
     )
+    .with_detail(policy_detail(p))
 }
 
 #[cfg(test)]
