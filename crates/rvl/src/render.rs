@@ -234,6 +234,10 @@ pub struct Coverage {
     /// a pass with `unread_fails` the exit is nonzero even when other sites
     /// were read.
     pub budget_cut: bool,
+    /// The step a hook scan ran past its budget in, when the code was all
+    /// read but the scan still took longer than its budget. Sets `budget_cut`
+    /// too, so the verdict is never "clean"; this names the step.
+    pub budget_ran_over: Option<String>,
     /// Languages that contributed no packets at all. Distinct
     /// from the abstain buckets above, which count SITES the scanner reached
     /// and could not decide. These are languages it never got to look at, so
@@ -1161,6 +1165,22 @@ pub fn render_ladder(
                     color
                 )
             );
+        } else if let (true, Some(step)) = (cov.budget_cut, &cov.budget_ran_over) {
+            // A hook scan that read its code but ran past its budget after:
+            // it fails open like a cut one, and names the step that ran over.
+            let _ = writeln!(
+                o,
+                "{foot} \u{00b7} {}",
+                paint(
+                    &format!(
+                        "NOT CLEAN \u{2014} the scan ran past its budget in {step} (raise \
+                         --scan-budget or scanner.timeout); {} allowed, rvl fails open",
+                        cov.operation.as_str()
+                    ),
+                    "33",
+                    color
+                )
+            );
         } else if cov.budget_cut {
             // A full scan, or a hook scan, fails open when the budget runs
             // out, but code went unread and the verdict line must not vouch
@@ -1941,6 +1961,24 @@ mod budget_cut_tests {
         let out = render_ladder(&[], cov, None, "0.1s", false);
         assert!(out.contains("NOT CLEAN"), "{out}");
         assert!(out.contains("scan budget ran out"), "{out}");
+        assert!(!out.contains("commit clean"), "{out}");
+    }
+
+    /// A hook scan that read its code and then ran past its budget fails open,
+    /// is not clean, and names the step that ran over.
+    #[test]
+    fn a_hook_scan_past_its_budget_names_the_step() {
+        let cov = Coverage {
+            resolved: 3,
+            total: 3,
+            budget_cut: true,
+            budget_ran_over: Some("agent adjudication".into()),
+            ..Default::default()
+        };
+        assert!(!cov.unread_exit());
+        let out = render_ladder(&[], cov, None, "0.1s", false);
+        assert!(out.contains("NOT CLEAN"), "{out}");
+        assert!(out.contains("in agent adjudication"), "{out}");
         assert!(!out.contains("commit clean"), "{out}");
     }
 

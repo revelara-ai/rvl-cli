@@ -926,6 +926,9 @@ pub fn run_hook_adjudication(
     telemetry_file: &Path,
     scanner_version: &str,
     color: bool,
+    // The time left in the scan budget, which the agent's own budget must not
+    // outlast; `None` when there is no scan budget.
+    left: Option<Duration>,
 ) -> Option<HookOutput> {
     let Some(hook) = Hook::parse(hook_arg) else {
         eprintln!("warning: unknown --hook value '{hook_arg}' (expected pre-commit|pre-push); agent adjudication skipped");
@@ -934,7 +937,7 @@ pub fn run_hook_adjudication(
     let repo = RepoAgentConfig::load(repo_root);
     let env_no_agent = std::env::var("RVL_NO_AGENT").ok().as_deref() == Some("1");
     let budget = match consent(hook, &repo, load_org_force_deny(), env_no_agent) {
-        Consent::Enabled { budget } => budget,
+        Consent::Enabled { budget } => left.map_or(budget, |l| budget.min(l)),
         // Consent is OFF by default; a disabled lane stays quiet so hooks
         // never chat on every commit.
         Consent::Disabled { .. } => return None,
