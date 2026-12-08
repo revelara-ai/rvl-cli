@@ -210,6 +210,13 @@ impl PacketIndex {
                 .and_then(with_table)
             {
                 Ok(db) => break db,
+                // Another process clearing the directory never takes away
+                // the right to write in it, so this is the directory as it
+                // stays: waiting would only delay the report.
+                Err(redb::Error::Io(e)) if is_not_writable(&e) => {
+                    return Err(anyhow::Error::new(e))
+                        .with_context(|| format!("creating packet index at {}", path.display()))
+                }
                 // A cleared directory fails an open with whatever the
                 // platform reports for a file unlinked under it (macOS can
                 // say "Invalid argument"), so the directory is asked, not
@@ -517,11 +524,10 @@ fn is_contended(e: &redb::Error) -> bool {
 /// Did another process clear or replace the index directory during an open
 /// that started with the directory at `before`? Then the open's error says
 /// nothing about the index, and the next attempt meets the directory as it
-/// is now. A missing index file in a directory left alone is not this: the
-/// create failed for its own reason (the directory is not writable, say),
-/// and waiting will not change it.
+/// is now. The identity alone can miss it: a directory removed and made
+/// again may get the same inode back, so a missing index file counts too.
 fn dir_moved(path: &Path, before: Option<DirIdentity>) -> bool {
-    path.parent().and_then(dir_identity) != before
+    !path.exists() || path.parent().and_then(dir_identity) != before
 }
 
 #[cfg(unix)]
@@ -541,6 +547,16 @@ fn dir_identity(dir: &Path) -> Option<DirIdentity> {
 #[cfg(not(unix))]
 fn dir_identity(dir: &Path) -> Option<DirIdentity> {
     dir.exists().then_some(())
+}
+
+/// The errors of a directory the index cannot be written to, which no other
+/// process at work on the index causes.
+fn is_not_writable(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind;
+    matches!(
+        e.kind(),
+        ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem
+    )
 }
 
 /// The errors a directory gives while another process creates, replaces or
@@ -652,7 +668,7 @@ mod tests {
         assert!(dir_moved(&path, before));
 
         std::fs::remove_file(&path).unwrap();
-        assert!(!dir_moved(&path, dir_identity(&index_dir)));
+        assert!(dir_moved(&path, dir_identity(&index_dir)));
 
         std::fs::remove_dir_all(&index_dir).unwrap();
         assert!(dir_moved(&path, before));
