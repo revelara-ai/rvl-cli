@@ -167,6 +167,31 @@ class TestRetrievedPackets(unittest.TestCase):
             any("OpenAI(" in s for s in ctor_sources),
             "construction of the chained client must be retrievable")
 
+    def test_mistral_chat_calls_resolve(self):
+        # `client = Mistral(...)` then `client.chat.complete(...)` and the
+        # awaited `_async` forms: each must emit a resolved site.
+        records = _retrieve_records()
+        for func in ("complete", "complete_async", "stream_async"):
+            sites = [
+                r for r in records
+                if r["client_type"] == "mistralai.Mistral.chat"
+                and r["func"] == func
+                and r["provenance"]["client_type_resolved"] is True
+            ]
+            self.assertTrue(
+                sites, "expected a resolved mistralai.Mistral.chat.{} site"
+                .format(func))
+
+    def test_unresolved_complete_emits_no_site(self):
+        # `job.complete()` on a parameter is not a client call: `complete`
+        # is a common method name, so only a resolved receiver may emit.
+        records = _retrieve_records()
+        stray = [
+            r for r in records
+            if r["func"] == "complete" and r["symbol"] == "finish"
+        ]
+        self.assertEqual(stray, [])
+
     def test_a_local_receiver_carries_only_its_own_functions_construction(self):
         # An assignment inside a function binds a LOCAL, so a same-named
         # variable constructed in another function never reaches this call.

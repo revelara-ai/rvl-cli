@@ -115,8 +115,10 @@ WEAK_IO_METHODS = frozenset({
     # every ORM and factory), so they ride the weak set: only a receiver that
     # RESOLVED to a constructed client emits. openai/anthropic
     # (...completions.create / messages.create), google.genai
-    # (generate_content), bedrock (invoke_model / converse).
+    # (generate_content), bedrock (invoke_model / converse), mistralai
+    # (chat.complete / chat.stream and their _async forms).
     "create", "stream", "generate_content", "invoke_model", "converse",
+    "complete", "complete_async", "stream_async",
 })
 
 
