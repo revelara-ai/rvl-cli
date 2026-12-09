@@ -39,6 +39,8 @@ const path = require('path');
 // be carried for every target. rvl points NODE_PATH at the
 // scanned repository, so a project with its own `node_modules` needs nothing;
 // anything else gets ONE command rather than a raw module-resolution stack.
+// rvl names the directory that command installs into (RVL_TS_INSTALL_DIR):
+// one that outlives this versioned copy of the script, and is on NODE_PATH.
 //
 // Exit 4 is rvl's HELPER_EXIT_PREREQ_MISSING: "not set up yet", which
 // degrades this language and scans the rest of the repo, as distinct from
@@ -54,7 +56,7 @@ function missingTypeScript(detail) {
     'tsindex: ' + detail + '\n' +
     '  (searched from ' + __dirname + ', NODE_PATH=' + (process.env.NODE_PATH || '') + ')\n' +
     'tsindex: install a compatible compiler with: npm install --no-audit --no-fund --prefix ' +
-    __dirname + ' "typescript@' + TS_REQUIREMENT + '"\n'
+    (process.env.RVL_TS_INSTALL_DIR || __dirname) + ' "typescript@' + TS_REQUIREMENT + '"\n'
   );
   process.exit(4);
 }
