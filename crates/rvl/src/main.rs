@@ -12648,10 +12648,12 @@ mod tests {
             .unwrap()
             .expect_err("a compiler without the API is refused");
         assert_eq!(kind, DegradeKind::NotInstalled, "{reason}");
+        // Temp dirs can sit behind a symlink (macOS), so compare real paths.
+        let loaded =
+            std::fs::read_to_string(&marker).expect("the subdirectory's typescript was loaded");
         assert!(
-            std::fs::read_to_string(&marker)
-                .expect("the subdirectory's typescript was loaded")
-                .starts_with(&stub.display().to_string()),
+            std::fs::canonicalize(loaded.trim())
+                .is_ok_and(|path| path.starts_with(std::fs::canonicalize(&stub).unwrap())),
             "tsindex must load the compiler from frontend/node_modules"
         );
         assert!(

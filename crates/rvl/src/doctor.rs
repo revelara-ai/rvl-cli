@@ -1154,8 +1154,11 @@ mod tests {
         std::env::remove_var(embedded_helpers::HELPER_DIR_ENV);
 
         assert_eq!(found.status, Status::Pass, "{}", found.detail);
+        // Temp dirs can sit behind a symlink (macOS), so compare real paths.
+        let at = found.detail.split_once(" at ").map(|(_, path)| path);
         assert!(
-            found.detail.contains(&pkg.display().to_string()),
+            at.and_then(|path| std::fs::canonicalize(path).ok())
+                .is_some_and(|path| path.starts_with(std::fs::canonicalize(&pkg).unwrap())),
             "{}",
             found.detail
         );
