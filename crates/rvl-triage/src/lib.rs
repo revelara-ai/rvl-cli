@@ -106,7 +106,8 @@ pub struct TriagedItem {
     pub disposition: String,
     pub severity: String,
     pub fix: String,
-    /// Control reference carried from the class judgment (e.g. "RC-043").
+    /// Control reference carried from the class judgment (e.g. "RC-043"),
+    /// or the lane's own for an unjudged class: see [`triage_checking`].
     pub control: String,
     /// Provenance carried from the class judgment, the way `control` is.
     pub provenance: Provenance,
@@ -252,6 +253,23 @@ pub fn triage(
     out
 }
 
+/// [`triage`] for a lane whose every violation checks one control: an
+/// unjudged class names `control` rather than none, so it can still be counted
+/// and tied to causal factors. A judged class keeps its judgment's control.
+/// Disposition and severity are untouched: unjudged stays advisory.
+pub fn triage_checking(
+    sites: &[Site],
+    verdicts: &[(String, Verdict, String)],
+    judgments: &[ClassJudgment],
+    control: &str,
+) -> Vec<TriagedItem> {
+    let mut items = triage(sites, verdicts, judgments);
+    for t in items.iter_mut().filter(|t| t.disposition == "unjudged") {
+        t.control = control.to_string();
+    }
+    items
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -376,6 +394,33 @@ mod tests {
 
         // 3. and low_value removes it
         assert!(triage(&s, &v, &judgment("low_value")).is_empty());
+    }
+
+    #[test]
+    fn triage_checking_names_the_control_of_an_unjudged_class_only() {
+        let s = vec![
+            site("a/f.go", 1, "db.Pool", "Query"),
+            site("a/g.go", 2, "pgx.Tx", "Exec"),
+        ];
+        let v: Vec<_> = s
+            .iter()
+            .map(|x| (x.site_key(), Verdict::Violates, "no bound".to_string()))
+            .collect();
+        let j = vec![ClassJudgment {
+            api: "pgx.Tx.Exec".into(),
+            scope: "runtime".into(),
+            verdict: "surface".into(),
+            severity: "high".into(),
+            fix: String::new(),
+            control: "RC-043".into(),
+            provenance: Provenance::default(),
+        }];
+        let items = triage_checking(&s, &v, &j, "RC-019");
+        let of = |m: &str| items.iter().find(|t| t.class.method == m).unwrap();
+        assert_eq!(of("Query").control, "RC-019");
+        assert_eq!(of("Query").disposition, "unjudged");
+        assert_eq!(of("Query").severity, "", "unjudged stays unrated");
+        assert_eq!(of("Exec").control, "RC-043", "the judgment's control wins");
     }
 
     #[test]

@@ -4006,7 +4006,10 @@ fn findings_from_sites(
         .zip(sites.iter())
         .map(|(f, s)| (s.site_key(), f.verdict, f.reason.clone()))
         .collect();
-    let mut items = rvl_triage::triage(&sites, &verdict_rows, &judgments);
+    // Every violation propagation decides is a missing bound in time, so a
+    // class no judgment covers still names that control.
+    let mut items =
+        rvl_triage::triage_checking(&sites, &verdict_rows, &judgments, rvl_propagate::CONTROL);
     // Misuse lane: error-handling and async shapes, one advisory item per
     // class and control, keyed `misuse.<class>`. With no misuse spec in the
     // cache the lane judges nothing.
