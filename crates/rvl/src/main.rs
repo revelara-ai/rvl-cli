@@ -1648,6 +1648,20 @@ fn language_is_incidental(root: &Path, lang: Lang) -> bool {
     true
 }
 
+/// The degraded languages that have production sources under `root`, each
+/// once, in the order they degraded. A full scan that read the other languages
+/// must not call itself clean over these; an incidental language (the same
+/// test the missing-helper check uses) does not count.
+fn unread_production_langs(root: &Path, degraded: &[LangDegradation]) -> Vec<String> {
+    let mut langs: Vec<Lang> = Vec::new();
+    for d in degraded {
+        if !langs.contains(&d.lang) && !language_is_incidental(root, d.lang) {
+            langs.push(d.lang);
+        }
+    }
+    langs.iter().map(Lang::to_string).collect()
+}
+
 /// The language a file is EVIDENCE for: a source file its helper reads, a
 /// C/C++ header, or a project file (the markers `detect_languages` knows).
 fn lang_evidenced_by(path: &Path) -> Option<Lang> {
@@ -4790,6 +4804,7 @@ fn run_scan(
             &[],
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             None,
             0,
             0,
@@ -4882,6 +4897,7 @@ fn run_scan(
         color,
         start,
         &stream.degraded,
+        unread_production_langs(path, &stream.degraded),
         stream.status.clone(),
         stream.retrievers.clone(),
         // Total retrieval failure renders as "call-site lane
@@ -5067,6 +5083,9 @@ fn render_scan_output(
     color: Option<&str>,
     start: std::time::Instant,
     degraded: &[LangDegradation],
+    // The degraded languages with production sources, on a full scan: the
+    // verdict line names them and does not say "clean".
+    unread_langs: Vec<String>,
     // Every language seen and what happened to it.
     lang_status: Vec<render::LangStatus>,
     // Which helper file ran per language and how it was found.
@@ -5126,6 +5145,7 @@ fn render_scan_output(
         lang_status,
         retrievers,
         retrieval,
+        unread_langs,
         // A language that never retrieved is NOT an abstaining site: it is
         // absent from `total` entirely, so it has to be reported separately or
         // the percentage silently describes a smaller repo than the user has.
@@ -6888,6 +6908,8 @@ fn run_scan_incremental(
         color,
         start,
         &scan.lang_degraded,
+        // The hook path keeps its own verdicts over the changed code.
+        Vec::new(),
         lang_status,
         Vec::new(),
         scan.degraded_note.clone(),
