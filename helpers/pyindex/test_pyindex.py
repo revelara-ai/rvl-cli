@@ -182,6 +182,22 @@ class TestRetrievedPackets(unittest.TestCase):
                 sites, "expected a resolved mistralai.Mistral.chat.{} site"
                 .format(func))
 
+    def test_mistral_module_level_client_resolves(self):
+        # 2.x form: `from mistralai.client import Mistral`, the client built
+        # at module level and called inside a function.
+        records = _retrieve_records()
+        for func in ("complete", "complete_async"):
+            sites = [
+                r for r in records
+                if r["client_type"] == "mistralai.client.Mistral.chat"
+                and r["func"] == func
+                and r["provenance"]["client_type_resolved"] is True
+            ]
+            self.assertTrue(
+                sites,
+                "expected a resolved mistralai.client.Mistral.chat.{} site"
+                .format(func))
+
     def test_unresolved_complete_emits_no_site(self):
         # `job.complete()` on a parameter is not a client call: `complete`
         # is a common method name, so only a resolved receiver may emit.
