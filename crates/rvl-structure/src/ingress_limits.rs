@@ -13,20 +13,31 @@
 //! - `deploy`: deployment manifests (a Dockerfile that exposes a port, a
 //!   Helm chart, a Kubernetes workload, a Procfile `web` process) in the
 //!   same production paths.
-//! - `limiter_files`, `limiter_paths`: the code and config files that name
-//!   rate limiting or load shedding ([`LIMITER_VOCABULARY`]). Tests,
-//!   examples, docs, vendored trees, prose, data and lock files are not
-//!   read.
+//! - `limiter_files`, `limiter_paths`, `limiter_settings`: the config and
+//!   code files that put a limiter on the service's inbound traffic, each
+//!   with the kind of setting that does ([`read_limiters`]): an ingress-nginx
+//!   limit annotation, an nginx `limit_req` or `limit_conn` directive, an
+//!   Envoy or Istio rate-limit filter, API gateway throttling or a WAF rate
+//!   rule in Terraform, a Traefik or Kong rate-limit plugin attached to a
+//!   route, or a limiter middleware installed on the server's router.
+//! - `unread_paths`, `unread_settings`: the files whose limiter setting has
+//!   a templated value, so whether it limits anything is not read.
+//!
+//!   Tests, examples, docs, vendored trees, prose, lock files, API
+//!   descriptions (OpenAPI, JSON Schema) and data JSON are not evidence, and
+//!   neither is a file that only names a limiter: a comment, an import, a
+//!   limiter built and never installed.
 //! - `repository_token`: the token of the scanned root's own name that
 //!   marks the repository as sample or teaching material, or as one that
 //!   serves no client traffic (a metrics exporter, a CSI driver).
 //!
-//! VERDICT ([`evaluate`]) violates only in a completely walked repository
-//! read as a service, with an entry point and a manifest of its own, where
-//! no code or config file names a limiter. A file that does abstains rather
-//! than satisfies: whether its limiter guards the ingress is not read.
+//! VERDICT ([`evaluate`]) satisfies when a limiter guards the ingress, and
+//! violates in a completely walked repository read as a service, with an
+//! entry point and a manifest of its own, where none does. It abstains when
+//! the only limiter's value is templated.
 //!
-//! Privacy: the facts are paths, a count and a token, never source text.
+//! Privacy: the facts are paths, counts, a token and the scanner's own
+//! labels for a kind of setting, never source text.
 
 use crate::error_reporting::MAX_PATHS;
 use crate::inventory::{read_capped, rel, SKIP_DIRS};
@@ -38,7 +49,7 @@ use crate::{RepoStructure, StructureFinding};
 use rvl_config::non_production;
 use rvl_core::Verdict;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 /// What the tree shows about a service's ingress limits (RC-069):
@@ -54,12 +65,21 @@ pub struct IngressLimitsFacts {
     /// Deployment manifests in a production path.
     #[serde(default)]
     pub deploy: Vec<String>,
-    /// How many code or config files name a limiter.
+    /// How many config or code files put a limiter on the ingress.
     #[serde(default)]
     pub limiter_files: u32,
     /// The first of them.
     #[serde(default)]
     pub limiter_paths: Vec<String>,
+    /// The kind of setting that does, one per path of `limiter_paths`.
+    #[serde(default)]
+    pub limiter_settings: Vec<String>,
+    /// Files whose limiter setting has a templated value.
+    #[serde(default)]
+    pub unread_paths: Vec<String>,
+    /// The kind of that setting, one per path of `unread_paths`.
+    #[serde(default)]
+    pub unread_settings: Vec<String>,
     /// The token of the root directory's name that marks the repository as
     /// sample, teaching or non-serving material, if any.
     #[serde(default)]
@@ -67,12 +87,13 @@ pub struct IngressLimitsFacts {
 }
 
 /// What code or config says, lowercased and matched as substrings, when it
-/// limits or sheds what a service accepts: rate limits and throttles in any
-/// spelling, the nginx and ingress-nginx limit directives and annotations,
-/// limiter libraries (Go `x/time/rate`, tollbooth, redis_rate, slowapi,
-/// Bucket4j, Rack::Attack), the token and leaky bucket algorithms, a 429
-/// answer, caps on requests in flight, load shedding, backpressure and
-/// semaphores.
+/// may limit or shed what a service accepts: rate limits and throttles in
+/// any spelling, the nginx and ingress-nginx limit directives and
+/// annotations, limiter libraries (Go `x/time/rate`, tollbooth, httprate,
+/// redis_rate, slowapi, Bucket4j, Rack::Attack, governor), the token and
+/// leaky bucket algorithms, a 429 answer, caps on requests in flight, load
+/// shedding, backpressure and semaphores. A file that names none is not
+/// read for a limiter; one that does is read by [`read_limiters`].
 pub const LIMITER_VOCABULARY: &[&str] = &[
     "ratelimit",
     "rate-limit",
@@ -94,6 +115,13 @@ pub const LIMITER_VOCABULARY: &[&str] = &[
     "redis_rate",
     "bucket4j",
     "rack-attack",
+    "rack::attack",
+    "httprate",
+    "governor",
+    "concurrencylimit",
+    "inflightreq",
+    "rate_based_statement",
+    "loadshed",
     "leaky bucket",
     "token bucket",
     "toomanyrequests",
@@ -220,7 +248,7 @@ pub fn ingress_limits(root: &Path) -> IngressLimitsFacts {
     let mut entry = BTreeSet::new();
     let mut unix = 0usize;
     let mut deploy = BTreeSet::new();
-    let mut limiter = BTreeSet::new();
+    let mut limiters = Limiters::default();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -254,8 +282,9 @@ pub fn ingress_limits(root: &Path) -> IngressLimitsFacts {
                 continue;
             }
             let text = read_capped(&path);
-            if reads && !is_lock_file(&name) && names_a_limiter(&text) {
-                limiter.insert(rp.clone());
+            if reads && !is_lock_file(&name) && evidence_path(&rp) && !api_description(&name, &text)
+            {
+                read_limiters(&rp, &ext, &text, &mut limiters);
             }
             if !production(&rp) {
                 continue;
@@ -272,12 +301,30 @@ pub fn ingress_limits(root: &Path) -> IngressLimitsFacts {
     }
     let unix_socket_only = !entry.is_empty() && unix == entry.len();
     let cap = |s: BTreeSet<String>| s.into_iter().take(MAX_PATHS).collect();
+    let guards = limiters.guarding();
+    let unread: BTreeMap<_, _> = limiters
+        .templated
+        .into_iter()
+        .filter(|(rp, _)| !guards.contains_key(rp))
+        .collect();
+    let split = |m: BTreeMap<String, &str>| -> (Vec<String>, Vec<String>) {
+        m.into_iter()
+            .take(MAX_PATHS)
+            .map(|(rp, label)| (rp, label.to_string()))
+            .unzip()
+    };
+    let limiter_files = u32::try_from(guards.len()).unwrap_or(u32::MAX);
+    let (limiter_paths, limiter_settings) = split(guards);
+    let (unread_paths, unread_settings) = split(unread);
     IngressLimitsFacts {
         entry_points: cap(entry),
         unix_socket_only,
         deploy: cap(deploy),
-        limiter_files: u32::try_from(limiter.len()).unwrap_or(u32::MAX),
-        limiter_paths: cap(limiter),
+        limiter_files,
+        limiter_paths,
+        limiter_settings,
+        unread_paths,
+        unread_settings,
         repository_token: repository_token(root),
     }
 }
@@ -287,6 +334,609 @@ pub fn ingress_limits(root: &Path) -> IngressLimitsFacts {
 fn names_a_limiter(text: &str) -> bool {
     let lower = text.to_lowercase();
     LIMITER_VOCABULARY.iter().any(|w| lower.contains(w))
+}
+
+/// Directories of documentation, analysis or data, on top of the walk's
+/// [`NOT_THE_REPO`]: what they hold describes or measures a limiter, it does
+/// not put one in place.
+const NOT_EVIDENCE_DIRS: &[&str] = &[
+    "documentation",
+    "wiki",
+    "site",
+    "website",
+    "manual",
+    "guide",
+    "guides",
+    "analysis",
+    "data",
+    "dataset",
+    "datasets",
+    "reports",
+];
+
+/// Whether a limiter in the file at repo-relative `rp` can guard the
+/// deployed service: in service code, in no non-production, teaching,
+/// documentation or data directory.
+fn evidence_path(rp: &str) -> bool {
+    let dir = rp.rsplit_once('/').map_or("", |(d, _)| d);
+    in_service_code(rp)
+        && non_production::path_token(&format!("{dir}/")).is_none()
+        && !dir.split('/').any(|d| {
+            teaching_dir(d) || NOT_EVIDENCE_DIRS.contains(&d.to_ascii_lowercase().as_str())
+        })
+}
+
+/// Whether the file `name` with `text` describes an API (OpenAPI, Swagger,
+/// AsyncAPI, JSON Schema): a limit it documents is not one in place.
+fn api_description(name: &str, text: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    if ["openapi", "swagger", "asyncapi", ".schema."]
+        .iter()
+        .any(|t| name.contains(t))
+    {
+        return true;
+    }
+    let head: String = text.chars().take(2048).collect::<String>().to_lowercase();
+    ["\"openapi\"", "\"swagger\"", "\"asyncapi\"", "\"$schema\""]
+        .iter()
+        .any(|k| head.contains(k))
+        || head.lines().any(|l| {
+            ["openapi:", "swagger:", "asyncapi:"]
+                .iter()
+                .any(|k| l.starts_with(k))
+        })
+}
+
+/// What one setting says about a limiter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    /// It limits the service's inbound traffic; the label names the setting.
+    Guards(&'static str),
+    /// It would, but its value is templated and not read.
+    Templated(&'static str),
+}
+
+/// The limiters of one walk.
+#[derive(Default)]
+struct Limiters {
+    /// Files with a limiter on the ingress, with the first setting read.
+    guards: BTreeMap<String, &'static str>,
+    /// Files with a limiter setting whose value is templated.
+    templated: BTreeMap<String, &'static str>,
+    /// Traefik middlewares and Kong plugins that limit, by name, path and
+    /// label: they guard only a route that names them.
+    attachable: Vec<(String, String, &'static str)>,
+    /// The names routes attach middlewares and plugins by.
+    attached: BTreeSet<String>,
+}
+
+impl Limiters {
+    fn note(&mut self, rp: &str, reading: Reading) {
+        let (map, label) = match reading {
+            Reading::Guards(l) => (&mut self.guards, l),
+            Reading::Templated(l) => (&mut self.templated, l),
+        };
+        map.entry(rp.to_string()).or_insert(label);
+    }
+
+    /// The files with a limiter on the ingress, attachable ones included
+    /// when a route names them (a Kubernetes reference may carry the
+    /// namespace as a prefix).
+    fn guarding(&self) -> BTreeMap<String, &'static str> {
+        let mut guards = self.guards.clone();
+        for (name, rp, label) in &self.attachable {
+            let suffix = format!("-{name}");
+            if self
+                .attached
+                .iter()
+                .any(|r| r == name || r.ends_with(&suffix))
+            {
+                guards.entry(rp.clone()).or_insert(label);
+            }
+        }
+        guards
+    }
+}
+
+/// Source extensions read for a limiter middleware.
+const CODE_EXTS: &[&str] = &[
+    "go", "py", "js", "mjs", "cjs", "ts", "tsx", "jsx", "rs", "java", "kt", "cs", "rb", "php",
+    "scala", "ex", "exs",
+];
+
+/// Read the limiters of the file at `rp` with extension `ext` into `acc`.
+/// A file that names no [`LIMITER_VOCABULARY`] entry holds none, though a
+/// manifest may still attach one by name.
+fn read_limiters(rp: &str, ext: &str, text: &str, acc: &mut Limiters) {
+    let yaml = matches!(ext, "yaml" | "yml" | "tpl");
+    if yaml || ext == "toml" {
+        attached_names(text, &mut acc.attached);
+    }
+    if !names_a_limiter(text) {
+        return;
+    }
+    let readings: Vec<Reading> = match ext {
+        "json" if text.contains("\"typed_config\"") => envoy(text).into_iter().collect(),
+        "tf" | "hcl" => terraform(text).into_iter().collect(),
+        "conf" => nginx(text).into_iter().collect(),
+        _ if yaml => [ingress_nginx(text), nginx(text), envoy(text)]
+            .into_iter()
+            .flatten()
+            .collect(),
+        _ if CODE_EXTS.contains(&ext) => middleware(ext, text).into_iter().collect(),
+        _ => vec![],
+    };
+    for r in readings {
+        acc.note(rp, r);
+    }
+    if yaml || ext == "toml" {
+        plugins(rp, text, acc);
+    }
+}
+
+/// The lines of config or code, trimmed, without blank and comment lines.
+fn config_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim).filter(|l| {
+        !l.is_empty()
+            && !["#", "//", "/*", "*", "--"]
+                .iter()
+                .any(|c| l.starts_with(c))
+    })
+}
+
+/// What a setting's value says.
+#[derive(Debug, PartialEq, Eq)]
+enum Value {
+    /// A number above zero.
+    Positive,
+    /// A template, variable or expression.
+    Templated,
+    /// Anything else: zero, a negative (off), a word.
+    Other,
+}
+
+/// Template and variable markers in a value.
+const TEMPLATE_MARKERS: &[&str] = &["{{", "${", "<%", "var.", "local.", "module."];
+
+/// Read the value `v` after a `:` or `=`, quotes, a trailing comma and an
+/// end-of-line comment removed.
+fn value_of(v: &str) -> Value {
+    let v = v.split(" #").next().unwrap_or(v).trim();
+    let v = v
+        .trim_end_matches(',')
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim();
+    if TEMPLATE_MARKERS.iter().any(|m| v.contains(m)) {
+        Value::Templated
+    } else if v.parse::<f64>().is_ok_and(|n| n > 0.0) {
+        Value::Positive
+    } else {
+        Value::Other
+    }
+}
+
+/// The reading of a limiter setting labelled `label` with value `v`.
+fn reading_of(label: &'static str, v: &str) -> Option<Reading> {
+    match value_of(v) {
+        Value::Positive => Some(Reading::Guards(label)),
+        Value::Templated => Some(Reading::Templated(label)),
+        Value::Other => None,
+    }
+}
+
+/// A setting's guarding reading if any, else its first templated one.
+fn decide(readings: impl IntoIterator<Item = Reading>) -> Option<Reading> {
+    let mut templated = None;
+    for r in readings {
+        match r {
+            Reading::Guards(_) => return Some(r),
+            Reading::Templated(_) => {
+                templated.get_or_insert(r);
+            }
+        }
+    }
+    templated
+}
+
+/// The ingress-nginx annotations that limit a host's traffic, with labels.
+const INGRESS_NGINX_LIMITS: &[(&str, &str)] = &[
+    ("limit-rps", "the ingress-nginx limit-rps annotation"),
+    ("limit-rpm", "the ingress-nginx limit-rpm annotation"),
+    (
+        "limit-connections",
+        "the ingress-nginx limit-connections annotation",
+    ),
+    (
+        "global-rate-limit",
+        "the ingress-nginx global-rate-limit annotation",
+    ),
+];
+
+/// An ingress-nginx limit annotation with a value above zero.
+fn ingress_nginx(text: &str) -> Option<Reading> {
+    const PREFIX: &str = "nginx.ingress.kubernetes.io/";
+    decide(config_lines(text).filter_map(|l| {
+        let rest = &l[l.find(PREFIX)? + PREFIX.len()..];
+        let (key, value) = rest.split_once(':')?;
+        let key = key.trim().trim_end_matches(['"', '\'']);
+        let (_, label) = INGRESS_NGINX_LIMITS.iter().find(|(k, _)| *k == key)?;
+        reading_of(label, value)
+    }))
+}
+
+/// An nginx `limit_req` or `limit_conn` directive, which applies a zone's
+/// limit (the `_zone` directives only define one).
+fn nginx(text: &str) -> Option<Reading> {
+    config_lines(text).find_map(|l| {
+        let (directive, rest) = l.split_once(char::is_whitespace)?;
+        if rest.trim().is_empty() {
+            return None;
+        }
+        match directive {
+            "limit_req" => Some(Reading::Guards("an nginx limit_req directive")),
+            "limit_conn" => Some(Reading::Guards("an nginx limit_conn directive")),
+            _ => None,
+        }
+    })
+}
+
+/// An Envoy or Istio rate-limit filter, or an Envoy Gateway rate-limit
+/// policy. The HTTP local rate-limit filter enforces nothing until
+/// `filter_enforced` is set.
+fn envoy(text: &str) -> Option<Reading> {
+    let body = config_lines(text)
+        .collect::<Vec<_>>()
+        .join("\n")
+        .to_ascii_lowercase();
+    let has = |names: &[&str]| names.iter().any(|n| body.contains(n));
+    if has(&[
+        "envoy.filters.network.local_ratelimit",
+        "envoy.extensions.filters.network.local_ratelimit",
+    ]) {
+        return Some(Reading::Guards("an Envoy network local rate-limit filter"));
+    }
+    if has(&[
+        "envoy.filters.http.ratelimit",
+        "envoy.extensions.filters.http.ratelimit.",
+    ]) {
+        return Some(Reading::Guards("an Envoy global rate-limit filter"));
+    }
+    if has(&[
+        "envoy.filters.http.local_ratelimit",
+        "envoy.extensions.filters.http.local_ratelimit",
+    ]) && body.contains("filter_enforced")
+    {
+        const LABEL: &str = "an Envoy local rate-limit filter";
+        let templated = body.lines().any(|l| {
+            (l.contains("max_tokens") || l.contains("tokens_per_fill"))
+                && TEMPLATE_MARKERS[..3].iter().any(|m| l.contains(m))
+        });
+        return Some(if templated {
+            Reading::Templated(LABEL)
+        } else {
+            Reading::Guards(LABEL)
+        });
+    }
+    (body.contains("kind: backendtrafficpolicy") && body.contains("ratelimit:"))
+        .then_some(Reading::Guards("an Envoy Gateway rate-limit policy"))
+}
+
+/// API gateway throttling, a WAF rate-based rule, a Cloud Armor rate limit
+/// or an API Management rate-limit policy in Terraform.
+fn terraform(text: &str) -> Option<Reading> {
+    let usage_plan = text.contains("throttle_settings");
+    decide(config_lines(text).filter_map(|l| {
+        let lower = l.to_ascii_lowercase();
+        if lower.starts_with("rate_based_statement") {
+            return Some(Reading::Guards("a WAF rate-based rule"));
+        }
+        if lower.starts_with("rate_limit_options") {
+            return Some(Reading::Guards("a Cloud Armor rate-limit rule"));
+        }
+        if lower.contains("<rate-limit") {
+            return Some(Reading::Guards("an API Management rate-limit policy"));
+        }
+        let (key, value) = l.split_once('=')?;
+        let label = match key.trim() {
+            "throttling_rate_limit" => "the API gateway throttling_rate_limit setting",
+            "throttling_burst_limit" => "the API gateway throttling_burst_limit setting",
+            "rate_limit" if usage_plan => "the API gateway usage plan rate_limit",
+            "burst_limit" if usage_plan => "the API gateway usage plan burst_limit",
+            _ => return None,
+        };
+        reading_of(label, value)
+    }))
+}
+
+/// What a line of code says when it names a limiter, lowercased.
+const LIMITER_WORDS: &[&str] = &[
+    "ratelimit",
+    "rate_limit",
+    "rate-limit",
+    "limiter",
+    "throttl",
+    "governor",
+    "concurrencylimit",
+    "loadshed",
+    "rack::attack",
+    "httprate",
+    "tollbooth",
+    "slowapi",
+];
+
+/// Calls, lowercased, that install what the same line names on a router,
+/// a server or an app: middleware, a layer, an interceptor, a filter, a
+/// guard, or the handler a server serves.
+const REGISTRATIONS: &[&str] = &[
+    ".use(",
+    ".layer(",
+    ".wrap(",
+    "add_middleware(",
+    "middleware.use",
+    "->middleware(",
+    "route::middleware(",
+    "useratelimiter(",
+    "requireratelimiting(",
+    "unaryinterceptor(",
+    "streaminterceptor(",
+    "addinterceptor(",
+    "addfilter",
+    "useguards(",
+    "useclass:",
+    "init_app(",
+    "app=app",
+    "(app,",
+    "(app)",
+    "listenandserve",
+    "handler:",
+];
+
+/// Calls and attributes, lowercased, that install a limiter by
+/// themselves: tollbooth's handler wrappers, Laravel's throttle middleware,
+/// ASP.NET Core's rate-limiting attribute.
+const SELF_REGISTERING: &[&str] = &[
+    "limithandler(",
+    "limitfunchandler(",
+    "'throttle:",
+    "\"throttle:",
+    "[enableratelimiting",
+];
+
+/// Lines, lowercased, that import or define and so install nothing.
+const NOT_INSTALLING: &[&str] = &[
+    "import ",
+    "from ",
+    "use ",
+    "using ",
+    "require",
+    "package ",
+    "func ",
+    "def ",
+    "async def ",
+    "fn ",
+    "pub fn ",
+    "pub async fn ",
+    "class ",
+    "function ",
+    "export function ",
+    "type ",
+    "interface ",
+];
+
+/// A limiter installed on the server's router: a line that names a limiter
+/// and installs it ([`REGISTRATIONS`]), a decorator or annotation that
+/// names one on a route, a Django `MIDDLEWARE` entry, or a call that
+/// installs one by itself. A limiter imported or built and never installed
+/// does not count.
+fn middleware(ext: &str, text: &str) -> Option<Reading> {
+    config_lines(text)
+        .any(|l| {
+            let lower = l.to_lowercase();
+            if NOT_INSTALLING.iter().any(|p| lower.starts_with(p)) {
+                return false;
+            }
+            if SELF_REGISTERING.iter().any(|m| lower.contains(m)) {
+                return true;
+            }
+            LIMITER_WORDS.iter().any(|w| lower.contains(w))
+                && (REGISTRATIONS.iter().any(|m| lower.contains(m))
+                    || lower.starts_with('@')
+                    || (ext == "py"
+                        && lower.starts_with(['\'', '"'])
+                        && lower.contains("middleware")))
+        })
+        .then_some(Reading::Guards(
+            "rate-limit middleware installed on the router",
+        ))
+}
+
+const TRAEFIK: &str = "a Traefik rate-limit middleware";
+const KONG: &str = "a Kong rate-limiting plugin";
+
+/// The Kong plugins that limit a route's request rate.
+const KONG_LIMITS: &[&str] = &["rate-limiting", "rate-limiting-advanced"];
+
+/// Traefik middlewares and Kong plugins that limit: a Traefik
+/// `rateLimit` or `inFlightReq` middleware (a CRD, a file-provider entry or
+/// a Docker label) or a Kong rate-limiting plugin (a `KongPlugin`, a
+/// `KongClusterPlugin` or a declarative config entry). A Kong global
+/// cluster plugin or declarative entry applies by itself; the others guard
+/// a route that names them ([`attached_names`]).
+fn plugins(rp: &str, text: &str, acc: &mut Limiters) {
+    let mut attachable = |name: &str, label| {
+        if TEMPLATE_MARKERS[..3].iter().any(|m| name.contains(m)) {
+            acc.templated.entry(rp.to_string()).or_insert(label);
+        } else if !name.is_empty() {
+            acc.attachable
+                .push((name.to_string(), rp.to_string(), label));
+        }
+    };
+    for l in config_lines(text) {
+        let lower = l.to_ascii_lowercase();
+        let rest = lower
+            .split_once("traefik.http.middlewares.")
+            .map(|(_, r)| r)
+            .or_else(|| lower.strip_prefix("[http.middlewares."));
+        if let Some((name, tail)) = rest.and_then(|r| r.split_once('.')) {
+            if tail.starts_with("ratelimit") || tail.starts_with("inflightreq") {
+                attachable(name.trim_matches(['"', '\'']), TRAEFIK);
+            }
+        }
+    }
+    let mut global = false;
+    for doc in text.split("\n---") {
+        match top_level(doc, "kind").as_deref() {
+            Some("Middleware") => {
+                if has_key(doc, &["ratelimit:", "inflightreq:"]) {
+                    attachable(&metadata_name(doc).unwrap_or_default(), TRAEFIK);
+                }
+            }
+            Some(kind @ ("KongPlugin" | "KongClusterPlugin")) => {
+                if kong_limit(doc) {
+                    if kind == "KongClusterPlugin" && kong_global(doc) {
+                        global = true;
+                    } else {
+                        attachable(&metadata_name(doc).unwrap_or_default(), KONG);
+                    }
+                }
+            }
+            _ => {
+                if doc.contains("_format_version") && kong_limit(doc) {
+                    global = true;
+                }
+                if has_key(doc, &["middlewares:"]) {
+                    for name in middleware_entries(doc) {
+                        attachable(&name, TRAEFIK);
+                    }
+                }
+            }
+        }
+    }
+    if global {
+        acc.note(rp, Reading::Guards(KONG));
+    }
+}
+
+/// The leading spaces of `line`.
+fn indent_of(line: &str) -> usize {
+    line.len() - line.trim_start().len()
+}
+
+/// The value of top-level key `key` in YAML document `doc`, unquoted.
+fn top_level(doc: &str, key: &str) -> Option<String> {
+    doc.lines().find_map(|l| {
+        let v = l.strip_prefix(key)?.strip_prefix(':')?;
+        Some(v.trim().trim_matches(['"', '\'']).to_string())
+    })
+}
+
+/// Whether YAML document `doc` has a key of `keys`, lowercased, on a line.
+fn has_key(doc: &str, keys: &[&str]) -> bool {
+    config_lines(doc).any(|l| {
+        let l = l.to_ascii_lowercase();
+        keys.iter().any(|k| l.starts_with(k))
+    })
+}
+
+/// The `metadata.name` of a Kubernetes YAML document.
+fn metadata_name(doc: &str) -> Option<String> {
+    let mut lines = doc.lines().skip_while(|l| l.trim_end() != "metadata:");
+    lines.next()?;
+    lines
+        .take_while(|l| l.trim().is_empty() || indent_of(l) > 0)
+        .find_map(|l| l.trim().strip_prefix("name:"))
+        .map(|v| v.trim().trim_matches(['"', '\'']).to_string())
+}
+
+/// Whether a Kong document enables a rate-limiting plugin.
+fn kong_limit(doc: &str) -> bool {
+    config_lines(doc).any(|l| {
+        let l = l.trim_start_matches("- ");
+        ["plugin:", "name:"].iter().any(|k| {
+            l.strip_prefix(k)
+                .is_some_and(|v| KONG_LIMITS.contains(&v.trim().trim_matches(['"', '\''])))
+        })
+    })
+}
+
+/// Whether a `KongClusterPlugin` carries the `global: "true"` label, which
+/// applies it to every route.
+fn kong_global(doc: &str) -> bool {
+    config_lines(doc).any(|l| {
+        l.strip_prefix("global:")
+            .is_some_and(|v| v.trim().trim_matches(['"', '\'']) == "true")
+    })
+}
+
+/// The names of the Traefik file-provider middlewares of `doc` that limit:
+/// the key a `rateLimit:` or `inFlightReq:` line sits under.
+fn middleware_entries(doc: &str) -> Vec<String> {
+    let lines: Vec<&str> = doc.lines().collect();
+    let mut names = Vec::new();
+    for (i, l) in lines.iter().enumerate() {
+        let key = l.trim().to_ascii_lowercase();
+        if !(key.starts_with("ratelimit:") || key.starts_with("inflightreq:")) {
+            continue;
+        }
+        let indent = indent_of(l);
+        let parent = lines[..i]
+            .iter()
+            .rev()
+            .find(|p| !p.trim().is_empty() && indent_of(p) < indent);
+        if let Some(name) = parent.and_then(|p| p.trim().strip_suffix(':')) {
+            names.push(name.trim_matches(['"', '\'']).to_ascii_lowercase());
+        }
+    }
+    names
+}
+
+/// The names a route attaches middlewares or plugins by, lowercased and
+/// without a `@provider` suffix: a Kong `konghq.com/plugins` annotation, or
+/// a Traefik `middlewares` key, label or annotation, inline or as a list.
+fn attached_names(text: &str, out: &mut BTreeSet<String>) {
+    let mut push = |tok: &str| {
+        let tok = tok.split('@').next().unwrap_or(tok).trim();
+        if !tok.is_empty() {
+            out.insert(tok.to_string());
+        }
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    for (i, line) in lines.iter().enumerate() {
+        let lower = line.to_ascii_lowercase();
+        let rest = if let Some(at) = lower.find("konghq.com/plugins") {
+            &lower[at + "konghq.com/plugins".len()..]
+        } else if let Some(at) = lower.rfind("middlewares") {
+            &lower[at + "middlewares".len()..]
+        } else {
+            continue;
+        };
+        let rest = rest.trim_start_matches(['"', '\'']).trim_start();
+        let Some(value) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) else {
+            continue;
+        };
+        if !value.trim().is_empty() {
+            value
+                .split([',', '[', ']', '"', '\'', ' ', '\t'])
+                .for_each(&mut push);
+            continue;
+        }
+        let indent = indent_of(line);
+        for next in &lines[i + 1..] {
+            if next.trim().is_empty() {
+                continue;
+            }
+            let item = next.trim().strip_prefix("- ");
+            if indent_of(next) < indent || (indent_of(next) == indent && item.is_none()) {
+                break;
+            }
+            if let Some(item) = item {
+                let item = item.trim();
+                let item = item.strip_prefix("name:").unwrap_or(item);
+                push(&item.trim().trim_matches(['"', '\'']).to_ascii_lowercase());
+            }
+        }
+    }
 }
 
 /// Whether source `text` of extension `ext` starts a server a client
@@ -389,10 +1039,11 @@ fn repository_token(root: &Path) -> Option<String> {
 const CONTROL: &str = "RC-069";
 const CONTROL_NAME: &str = "ingress rate limiting and load shedding";
 
-/// RC-069 from the facts: violates only in a completely walked repository
-/// read as a service, with a network entry point and a manifest of its own
-/// in production paths, where no code or config file names a limiter.
-/// Abstains otherwise, and never satisfies.
+/// RC-069 from the facts: satisfies when a limiter guards the ingress;
+/// violates only in a completely walked repository read as a service, with
+/// a network entry point and a manifest of its own in production paths,
+/// where none does. Abstains otherwise, and when the only limiter's value
+/// is templated.
 pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
     crate::only_in_a_service(from_the_tree(facts), &facts.repo_kind)
 }
@@ -426,6 +1077,17 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
             vec![],
         );
     }
+    if let Some((path, setting)) = g.limiter_paths.first().zip(g.limiter_settings.first()) {
+        let more = match g.limiter_files {
+            0 | 1 => String::new(),
+            n => format!(", and {} more file(s)", n - 1),
+        };
+        return mk(
+            Verdict::Satisfies,
+            format!("{setting} in {path} limits the service's inbound traffic{more}"),
+            g.limiter_paths.clone(),
+        );
+    }
     if g.entry_points.is_empty() {
         return mk(
             Verdict::Abstain,
@@ -450,16 +1112,14 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
             g.entry_points.clone(),
         );
     }
-    if g.limiter_files > 0 {
+    if let Some((path, setting)) = g.unread_paths.first().zip(g.unread_settings.first()) {
         return mk(
             Verdict::Abstain,
             format!(
-                "rate limiting or load shedding named in {} code or config file(s) ({}); \
-                 whether it guards the ingress is not read",
-                g.limiter_files,
-                g.limiter_paths.join(", ")
+                "{setting} in {path} has a templated value: whether it limits the ingress is \
+                 not read"
             ),
-            g.limiter_paths.clone(),
+            g.unread_paths.clone(),
         );
     }
     if !facts.walk_complete {
@@ -473,7 +1133,8 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
         Verdict::Violates,
         format!(
             "the service starts a server ({} entry point(s)) and is deployed ({} file(s)), and \
-             no code or config file limits its request rate or sheds load",
+             no ingress, proxy or gateway setting and no router middleware limits its \
+             request rate or sheds load",
             g.entry_points.len(),
             g.deploy.len()
         ),
@@ -526,29 +1187,379 @@ mod tests {
         assert_eq!(f.evidence, [SERVER.0, WORKLOAD.0], "{f:?}");
     }
 
-    /// The twins: a limiter in middleware, or one an ingress declares.
+    /// A limiter an ingress, a proxy or the router applies satisfies, and
+    /// the reason names the file and the setting; one only built, or a
+    /// comment that names a 429, does not.
     #[test]
-    fn a_limiter_in_code_or_config_abstains() {
-        for limiter in [
+    fn a_limiter_on_the_ingress_satisfies_and_a_named_one_does_not() {
+        for (limiter, setting) in [
+            (
+                (
+                    "deploy/ingress.yaml",
+                    "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  annotations:\n    \
+                     nginx.ingress.kubernetes.io/limit-rps: \"10\"\n",
+                ),
+                "the ingress-nginx limit-rps annotation",
+            ),
+            (
+                ("config/nginx.conf", "limit_req zone=api burst=20;\n"),
+                "an nginx limit_req directive",
+            ),
+        ] {
+            let f = verdict(&[GO_MOD, SERVER, WORKLOAD, limiter]);
+            assert_eq!(f.verdict, Verdict::Satisfies, "{limiter:?}: {f:?}");
+            assert_eq!(f.evidence, [limiter.0], "{f:?}");
+            assert_eq!(
+                f.reason,
+                format!("{setting} in {} limits the service's inbound traffic", limiter.0)
+            );
+        }
+        for named in [
             (
                 "internal/middleware/limit.go",
                 "package middleware\n\nimport \"golang.org/x/time/rate\"\n\nvar l = rate.NewLimiter(10, 20)\n",
             ),
             (
-                "deploy/ingress.yaml",
-                "apiVersion: networking.k8s.io/v1\nkind: Ingress\nmetadata:\n  annotations:\n    \
-                 nginx.ingress.kubernetes.io/limit-rps: \"10\"\n",
-            ),
-            ("config/nginx.conf", "limit_req zone=api burst=20;\n"),
-            (
                 "internal/http/shed.go",
                 "package http\n\n// Reply 429 Too Many Requests when the queue is full.\n",
             ),
         ] {
-            let f = verdict(&[GO_MOD, SERVER, WORKLOAD, limiter]);
-            assert_eq!(f.verdict, Verdict::Abstain, "{limiter:?}: {f:?}");
-            assert_eq!(f.evidence, [limiter.0], "{f:?}");
+            let f = verdict(&[GO_MOD, SERVER, WORKLOAD, named]);
+            assert_eq!(f.verdict, Verdict::Violates, "{named:?}: {f:?}");
         }
+    }
+
+    /// One limiter kind: a file that satisfies, one of the same kind that
+    /// does not limit (the service violates), and documentation or an API
+    /// description that names it (the result is not satisfies).
+    struct Case {
+        guards: &'static [(&'static str, &'static str)],
+        setting: &'static str,
+        does_not: &'static [(&'static str, &'static str)],
+        mentions: &'static [(&'static str, &'static str)],
+    }
+
+    fn check(kind: &str, case: &Case) {
+        let base = [GO_MOD, SERVER, WORKLOAD];
+        let f = verdict(&[&base[..], case.guards].concat());
+        assert_eq!(f.verdict, Verdict::Satisfies, "{kind}: {f:?}");
+        assert!(f.reason.starts_with(case.setting), "{kind}: {f:?}");
+        let f = verdict(&[&base[..], case.does_not].concat());
+        assert_eq!(f.verdict, Verdict::Violates, "{kind}: {f:?}");
+        let f = verdict(&[&base[..], case.mentions].concat());
+        assert_ne!(f.verdict, Verdict::Satisfies, "{kind}: {f:?}");
+    }
+
+    /// An API description file that documents a limit.
+    const OPENAPI: (&str, &str) = (
+        "api/openapi.yaml",
+        "openapi: 3.0.0\npaths:\n  /orders:\n    get:\n      x-ratelimit-limit: 100\n      \
+         description: rate limited by nginx limit_req and \
+         nginx.ingress.kubernetes.io/limit-rps: 10\n",
+    );
+
+    #[test]
+    fn ingress_nginx_annotations() {
+        check(
+            "ingress-nginx",
+            &Case {
+                guards: &[(
+                    "deploy/ingress.yaml",
+                    "kind: Ingress\nmetadata:\n  name: orders\n  annotations:\n    \
+                     nginx.ingress.kubernetes.io/limit-connections: \"20\"\n",
+                )],
+                setting: "the ingress-nginx limit-connections annotation",
+                does_not: &[(
+                    "deploy/ingress.yaml",
+                    "kind: Ingress\nmetadata:\n  annotations:\n    \
+                     nginx.ingress.kubernetes.io/limit-rps: \"0\"\n    \
+                     nginx.ingress.kubernetes.io/limit-burst-multiplier: \"5\"\n",
+                )],
+                mentions: &[
+                    (
+                        "docs/ingress.yaml",
+                        "nginx.ingress.kubernetes.io/limit-rps: \"10\"\n",
+                    ),
+                    OPENAPI,
+                ],
+            },
+        );
+    }
+
+    #[test]
+    fn nginx_limit_directives() {
+        check(
+            "nginx",
+            &Case {
+                guards: &[(
+                    "deploy/nginx-config.yaml",
+                    "kind: ConfigMap\ndata:\n  default.conf: |\n    \
+                     limit_conn_zone $binary_remote_addr zone=addr:10m;\n    \
+                     server {\n      limit_conn addr 10;\n    }\n",
+                )],
+                setting: "an nginx limit_conn directive",
+                does_not: &[(
+                    "config/nginx.conf",
+                    "limit_req_zone $binary_remote_addr zone=api:10m rate=10r/s;\n\
+                     # limit_req zone=api;\nserver { listen 80; }\n",
+                )],
+                mentions: &[
+                    ("documentation/nginx.conf", "limit_req zone=api burst=20;\n"),
+                    OPENAPI,
+                ],
+            },
+        );
+    }
+
+    #[test]
+    fn envoy_and_istio_rate_limit_filters() {
+        check(
+            "envoy",
+            &Case {
+                guards: &[(
+                    "deploy/istio/ratelimit.yaml",
+                    "apiVersion: networking.istio.io/v1alpha3\nkind: EnvoyFilter\nspec:\n  \
+                     configPatches:\n  - patch:\n      value:\n        \
+                     name: envoy.filters.http.local_ratelimit\n        typed_config:\n          \
+                     token_bucket:\n            max_tokens: 100\n          \
+                     filter_enforced:\n            default_value:\n              \
+                     numerator: 100\n",
+                )],
+                setting: "an Envoy local rate-limit filter",
+                does_not: &[(
+                    "deploy/envoy.yaml",
+                    "http_filters:\n- name: envoy.filters.http.local_ratelimit\n  \
+                     typed_config:\n    stat_prefix: rl\n    token_bucket:\n      \
+                     max_tokens: 100\n- name: envoy.filters.http.router\n",
+                )],
+                mentions: &[
+                    (
+                        "analysis/filters.json",
+                        "{\"filters\": [\"envoy.filters.http.ratelimit\"]}\n",
+                    ),
+                    (
+                        "api/limits.schema.json",
+                        "{\"$schema\": \"x\", \"typed_config\": \"envoy.filters.http.ratelimit\"}\n",
+                    ),
+                ],
+            },
+        );
+    }
+
+    #[test]
+    fn api_gateway_throttling_in_terraform() {
+        check(
+            "terraform",
+            &Case {
+                guards: &[(
+                    "infra/api.tf",
+                    "resource \"aws_api_gateway_method_settings\" \"all\" {\n  \
+                     settings {\n    throttling_rate_limit  = 100\n    \
+                     throttling_burst_limit = 50\n  }\n}\n",
+                )],
+                setting: "the API gateway throttling_rate_limit setting",
+                does_not: &[(
+                    "infra/api.tf",
+                    "resource \"aws_api_gateway_method_settings\" \"all\" {\n  \
+                     settings {\n    throttling_rate_limit  = -1\n    \
+                     metrics_enabled = true\n  }\n}\n",
+                )],
+                mentions: &[
+                    (
+                        "wiki/api.tf",
+                        "resource \"x\" \"y\" {\n  throttling_rate_limit = 100\n}\n",
+                    ),
+                    OPENAPI,
+                ],
+            },
+        );
+    }
+
+    #[test]
+    fn traefik_rate_limit_middlewares() {
+        check(
+            "traefik",
+            &Case {
+                guards: &[
+                    (
+                        "deploy/middleware.yaml",
+                        "apiVersion: traefik.io/v1alpha1\nkind: Middleware\nmetadata:\n  \
+                         name: orders-rl\nspec:\n  rateLimit:\n    average: 100\n",
+                    ),
+                    (
+                        "deploy/route.yaml",
+                        "apiVersion: traefik.io/v1alpha1\nkind: IngressRoute\nspec:\n  \
+                         routes:\n  - match: Host(`orders`)\n    middlewares:\n    \
+                         - name: orders-rl\n",
+                    ),
+                ],
+                setting: "a Traefik rate-limit middleware",
+                does_not: &[(
+                    "deploy/middleware.yaml",
+                    "apiVersion: traefik.io/v1alpha1\nkind: Middleware\nmetadata:\n  \
+                     name: orders-rl\nspec:\n  rateLimit:\n    average: 100\n",
+                )],
+                mentions: &[
+                    (
+                        "docs/traefik.yaml",
+                        "kind: Middleware\nmetadata:\n  name: rl\nspec:\n  rateLimit:\n    \
+                         average: 100\n",
+                    ),
+                    OPENAPI,
+                ],
+            },
+        );
+        // Docker labels: defined and attached on the same service.
+        let f = verdict(&[
+            GO_MOD,
+            SERVER,
+            WORKLOAD,
+            (
+                "docker-compose.yml",
+                "services:\n  orders:\n    labels:\n      \
+                 - \"traefik.http.middlewares.rl.ratelimit.average=100\"\n      \
+                 - \"traefik.http.routers.orders.middlewares=rl@docker\"\n",
+            ),
+        ]);
+        assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+    }
+
+    #[test]
+    fn kong_rate_limiting_plugins() {
+        check(
+            "kong",
+            &Case {
+                guards: &[
+                    (
+                        "deploy/kong-plugin.yaml",
+                        "apiVersion: configuration.konghq.com/v1\nkind: KongPlugin\n\
+                         metadata:\n  name: orders-limit\nplugin: rate-limiting\nconfig:\n  \
+                         minute: 60\n",
+                    ),
+                    (
+                        "deploy/ingress.yaml",
+                        "kind: Ingress\nmetadata:\n  annotations:\n    \
+                         konghq.com/plugins: orders-limit\n",
+                    ),
+                ],
+                setting: "a Kong rate-limiting plugin",
+                does_not: &[(
+                    "deploy/kong-plugin.yaml",
+                    "apiVersion: configuration.konghq.com/v1\nkind: KongPlugin\n\
+                     metadata:\n  name: orders-limit\nplugin: rate-limiting\nconfig:\n  \
+                     minute: 60\n",
+                )],
+                mentions: &[
+                    (
+                        "docs/kong.yml",
+                        "_format_version: \"3.0\"\nplugins:\n- name: rate-limiting\n",
+                    ),
+                    OPENAPI,
+                ],
+            },
+        );
+        // A declarative config applies its plugins by itself.
+        let f = verdict(&[
+            GO_MOD,
+            SERVER,
+            WORKLOAD,
+            (
+                "kong/kong.yml",
+                "_format_version: \"3.0\"\nplugins:\n- name: rate-limiting\n  config:\n    \
+                 minute: 60\n",
+            ),
+        ]);
+        assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+    }
+
+    #[test]
+    fn router_middleware() {
+        check(
+            "middleware",
+            &Case {
+                guards: &[(
+                    "internal/server/routes.go",
+                    "package server\n\nimport \"github.com/go-chi/httprate\"\n\n\
+                     func routes() http.Handler {\n\tr := chi.NewRouter()\n\t\
+                     r.Use(httprate.LimitByIP(100, time.Minute))\n\treturn r\n}\n",
+                )],
+                setting: "rate-limit middleware installed on the router",
+                does_not: &[(
+                    "internal/server/limit.go",
+                    "package server\n\nimport \"github.com/go-chi/httprate\"\n\n\
+                     // RateLimit caps requests per caller.\n\
+                     func RateLimitMiddleware(next http.Handler) http.Handler {\n\t\
+                     return httprate.LimitByIP(100, time.Minute)(next)\n}\n",
+                )],
+                mentions: &[
+                    (
+                        "README.md",
+                        "Install `r.Use(httprate.LimitByIP(100, time.Minute))`.\n",
+                    ),
+                    (
+                        "docs/limit.go",
+                        "package docs\n\nfunc x() { r.Use(rateLimiter) }\n",
+                    ),
+                    OPENAPI,
+                ],
+            },
+        );
+        for installed in [
+            (
+                "src/app.js",
+                "const limiter = rateLimit({ max: 100 });\napp.use(limiter);\n",
+            ),
+            (
+                "app/main.py",
+                "app.state.limiter = limiter\napp.add_middleware(SlowAPIMiddleware)\n",
+            ),
+            (
+                "app/views.py",
+                "@limiter.limit(\"5/minute\")\ndef orders(): ...\n",
+            ),
+            (
+                "src/main.rs",
+                "let app = Router::new().layer(GovernorLayer { config });\n",
+            ),
+            (
+                "config/application.rb",
+                "config.middleware.use Rack::Attack\n",
+            ),
+        ] {
+            let f = verdict(&[GO_MOD, SERVER, WORKLOAD, installed]);
+            assert_eq!(f.verdict, Verdict::Satisfies, "{installed:?}: {f:?}");
+        }
+    }
+
+    /// A limiter whose value is templated abstains, and names the file and
+    /// the setting; a readable one elsewhere still satisfies.
+    #[test]
+    fn a_templated_limit_abstains() {
+        let templated = (
+            "chart/templates/ingress.yaml",
+            "kind: Ingress\nmetadata:\n  annotations:\n    \
+             nginx.ingress.kubernetes.io/limit-rps: {{ .Values.rps | quote }}\n",
+        );
+        let f = verdict(&[GO_MOD, SERVER, WORKLOAD, templated]);
+        assert_eq!(f.verdict, Verdict::Abstain, "{f:?}");
+        assert_eq!(f.evidence, [templated.0], "{f:?}");
+        assert!(
+            f.reason.starts_with(
+                "the ingress-nginx limit-rps annotation in chart/templates/ingress.yaml"
+            ),
+            "{f:?}"
+        );
+        let tf = ("infra/api.tf", "throttling_rate_limit = var.api_rate\n");
+        let f = verdict(&[GO_MOD, SERVER, WORKLOAD, tf]);
+        assert_eq!(f.verdict, Verdict::Abstain, "{f:?}");
+        let f = verdict(&[
+            GO_MOD,
+            SERVER,
+            WORKLOAD,
+            templated,
+            ("config/nginx.conf", "limit_req zone=api;\n"),
+        ]);
+        assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
     }
 
     /// A server that listens only on a unix socket takes no network
