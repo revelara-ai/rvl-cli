@@ -505,6 +505,12 @@ The orchestrator uses it to:
   The misuse lane has the prefix `misuse.` (`misuse.discarded_error`), and
   the construction rules the prefix `construction.`
   (`construction.database/sql.Open(arg1)`).
+- `findings[].control` is the control the row checks (`RC-019`). A
+  call-site row that says the call has no timeout or deadline names
+  `RC-019` whether or not a judgment covers its API; a judgment that names
+  another control sets it instead. `control` is empty only when the
+  judgment or spec behind the row names no control, and for an agent row
+  whose API maps to no control, which is advisory.
 - `findings[].factors` is the list of causal factor codes (`CF-0007`) of
   the row's `control`, read from the spec cache's `control_factors`
   section. It is `[]` when the row has no control, when the cache names

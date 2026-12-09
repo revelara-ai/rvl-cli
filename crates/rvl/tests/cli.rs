@@ -1313,6 +1313,75 @@ fn scan_findings_carry_the_control_factors_of_the_spec_cache() {
     );
 }
 
+/// Scan the pgx call site of [`write_scan_fixtures`], which has no deadline,
+/// with a spec cache that names the factors of RC-019 and of RC-043, and with
+/// `judgments` when given. Returns the `--out` row of that call.
+fn scan_missing_deadline(judgments: Option<&str>) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap();
+    let (packets, specs_path) = write_scan_fixtures(dir.path());
+    let mut specs: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&specs_path).unwrap()).unwrap();
+    specs["control_factors"] = serde_json::json!([
+        {"control": "RC-019", "factors": ["CF-0007", "CF-0021"]},
+        {"control": "RC-043", "factors": ["CF-0028"]},
+    ]);
+    std::fs::write(&specs_path, specs.to_string()).unwrap();
+    let out_path = dir.path().join("findings.json");
+    let mut cmd = bin();
+    cmd.args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(&specs_path)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"));
+    if let Some(judgments) = judgments {
+        let path = dir.path().join("judgments.json");
+        std::fs::write(&path, judgments).unwrap();
+        cmd.arg("--judgments").arg(&path);
+    }
+    let out = cmd.output().expect("failed to run rvl");
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(scan_reached_a_verdict(&out), "{all}");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["class"] == "github.com/jackc/pgx/v5.Tx.Query")
+        .unwrap_or_else(|| panic!("no pgx finding: {doc}"))
+        .clone()
+}
+
+/// A call with no deadline that no judgment covers still names the control
+/// it fails, and so carries that control's factors. It stays advisory.
+#[test]
+fn an_unjudged_missing_deadline_finding_names_its_control() {
+    let f = scan_missing_deadline(None);
+    assert_eq!(f["control"], "RC-019", "{f}");
+    assert_eq!(
+        f["factors"],
+        serde_json::json!(["CF-0007", "CF-0021"]),
+        "{f}"
+    );
+    assert_eq!(f["severity"], "advisory", "{f}");
+}
+
+/// A judgment that names a control keeps it, and the factors follow it.
+#[test]
+fn a_judged_finding_keeps_the_judgment_control() {
+    let f = scan_missing_deadline(Some(
+        r#"[{"api":"github.com/jackc/pgx/v5.Tx.Query","scope":"runtime","verdict":"surface","severity":"medium","control":"RC-043"}]"#,
+    ));
+    assert_eq!(f["control"], "RC-043", "{f}");
+    assert_eq!(f["factors"], serde_json::json!(["CF-0028"]), "{f}");
+}
+
 /// A spec cache without the `control_factors` section, as every cache before
 /// it is, scans exactly as before: the same findings, each with no factors.
 #[test]
