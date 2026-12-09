@@ -1,0 +1,5 @@
+# coverage fixture: wombat-api scaler may shrink to 1
+kind: HorizontalPodAutoscaler
+metadata: {name: wombat-api, namespace: ns-gorse}
+apiVersion: autoscaling/v2
+spec: {maxReplicas: 9, minReplicas: 1, scaleTargetRef: {kind: Deployment, name: wombat-api, apiVersion: apps/v1}}

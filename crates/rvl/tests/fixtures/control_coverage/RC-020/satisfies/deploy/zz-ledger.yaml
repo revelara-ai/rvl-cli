@@ -1,0 +1,15 @@
+# coverage fixture: zz-ledger answers both health checks
+kind: Deployment
+apiVersion: apps/v1
+metadata: {namespace: ns-brae, name: zz-ledger}
+spec:
+  replicas: 7
+  template:
+    metadata: {labels: {ledger: zz}}
+    spec:
+      containers:
+        - image: "registry.example.test/acme/ledger:0.19.4"
+          readinessProbe: {tcpSocket: {port: 4191}}
+          name: ledger-srv
+          livenessProbe: {httpGet: {port: 4191, path: /zz-alive}}
+  selector: {matchLabels: {ledger: zz}}

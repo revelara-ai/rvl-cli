@@ -1,0 +1,10 @@
+# coverage fixture: svc-quokka runs as a trio of copies
+kind: Deployment
+metadata: {name: svc-quokka, namespace: ns-tarn}
+apiVersion: apps/v1
+spec:
+  template:
+    metadata: {labels: {tier: quokka}}
+    spec: {containers: [{name: quokka-main, image: "registry.example.test/acme/quokka:4.13.7"}]}
+  selector: {matchLabels: {tier: quokka}}
+  replicas: 3

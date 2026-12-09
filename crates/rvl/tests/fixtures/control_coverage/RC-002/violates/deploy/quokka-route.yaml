@@ -1,0 +1,6 @@
+# coverage fixture: svc-quokka on a public name
+kind: Ingress
+metadata: {name: svc-quokka, namespace: ns-tarn}
+spec:
+  rules: [{host: quokka.tarnledger.zz}]
+apiVersion: networking.k8s.io/v1
