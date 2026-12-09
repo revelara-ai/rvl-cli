@@ -12607,7 +12607,10 @@ mod tests {
         let _guard = env_lock();
         let helpers = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
-        let root = repo.path();
+        // Temp dirs can sit behind a symlink (macOS) and node reports the
+        // real path, so work from the real root.
+        let real_root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = real_root.as_path();
         let stub = root
             .join("frontend")
             .join("node_modules")
@@ -12648,13 +12651,11 @@ mod tests {
             .unwrap()
             .expect_err("a compiler without the API is refused");
         assert_eq!(kind, DegradeKind::NotInstalled, "{reason}");
-        // Temp dirs can sit behind a symlink (macOS), so compare real paths.
         let loaded =
             std::fs::read_to_string(&marker).expect("the subdirectory's typescript was loaded");
         assert!(
-            std::fs::canonicalize(loaded.trim())
-                .is_ok_and(|path| path.starts_with(std::fs::canonicalize(&stub).unwrap())),
-            "tsindex must load the compiler from frontend/node_modules"
+            Path::new(loaded.trim()).starts_with(&stub),
+            "tsindex must load the compiler from frontend/node_modules, loaded {loaded}"
         );
         assert!(
             reason.contains(&format!("--prefix {} ", install.display())),
