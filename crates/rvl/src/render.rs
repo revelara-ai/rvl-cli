@@ -268,6 +268,10 @@ pub struct Coverage {
     /// and could not decide. These are languages it never got to look at, so
     /// the resolved/total ratio says nothing about them.
     pub degraded: Vec<DegradedLang>,
+    /// Languages with production sources that a full scan could not read
+    /// while others were read. The footer names them and refuses "clean"; the
+    /// exit code still fails open. Empty on the incremental path.
+    pub unread_langs: Vec<String>,
     /// Per-language outcome for every language SEEN, including the ones that
     /// ran cleanly and the ones nothing can read.
     pub lang_status: Vec<LangStatus>,
@@ -1136,16 +1140,19 @@ pub fn render_ladder(
     // one predicate drives both, so the two sentences can never disagree
     // (invariant, applied to the prose instead of the exit code).
     //
-    // Deliberately NOT extended to a PARTIAL pass (total > 0 with a note).
-    // Fail-open per language is the documented policy: some sites really were
-    // scanned, the reader is told which language was skipped by the coverage
-    // lines above, and calling that "not clean" would train people to ignore
-    // the word.
+    // A PARTIAL pass is not clean either: a language with production sources
+    // that went unread is named on the verdict line, as when every language
+    // fails. The exit code still fails open (per-language policy); only the
+    // word "clean" is withheld.
     let nothing_scanned = cov.nothing_scanned();
     if blocking.is_empty() {
         let mut foot = format!(
             "{} {} advisory",
-            if nothing_scanned || cov.budget_cut || cov.blend_incomplete.is_some() {
+            if nothing_scanned
+                || cov.budget_cut
+                || cov.blend_incomplete.is_some()
+                || !cov.unread_langs.is_empty()
+            {
                 paint("\u{26a0}", "33", color)
             } else {
                 paint("\u{2713}", "32", color)
@@ -1234,6 +1241,23 @@ pub fn render_ladder(
                 paint(
                     "NOT CLEAN \u{2014} nothing was scanned (see COVERAGE); \
                      commit allowed, rvl fails open",
+                    "33",
+                    color
+                )
+            );
+        } else if !cov.unread_langs.is_empty() {
+            // Some languages were read and one or more were not. Same
+            // fail-open posture as above: the line carries the gap.
+            let _ = writeln!(
+                o,
+                "{foot} \u{00b7} {}",
+                paint(
+                    &format!(
+                        "NOT CLEAN \u{2014} {} not scanned (see COVERAGE); \
+                         {} allowed, rvl fails open",
+                        cov.unread_langs.join(", "),
+                        cov.operation.as_str()
+                    ),
                     "33",
                     color
                 )
@@ -2007,6 +2031,26 @@ mod budget_cut_tests {
         let out = render_ladder(&[], cov, None, "0.1s", false);
         assert!(out.contains("NOT CLEAN"), "{out}");
         assert!(out.contains("in agent adjudication"), "{out}");
+        assert!(!out.contains("commit clean"), "{out}");
+    }
+
+    /// A full scan that read some languages and not others names the unread
+    /// ones on the verdict line, and still fails open.
+    #[test]
+    fn a_full_scan_with_an_unread_language_names_it_and_is_not_clean() {
+        let cov = Coverage {
+            resolved: 1,
+            total: 1,
+            unread_langs: vec!["TypeScript".into(), "Java".into()],
+            ..Default::default()
+        };
+        assert!(!cov.unread_exit());
+        let out = render_ladder(&[], cov, None, "0.1s", false);
+        assert!(
+            out.contains("NOT CLEAN \u{2014} TypeScript, Java not scanned"),
+            "{out}"
+        );
+        assert!(out.contains("rvl fails open"), "{out}");
         assert!(!out.contains("commit clean"), "{out}");
     }
 
