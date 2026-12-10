@@ -39,7 +39,8 @@ use crate::hook::Status;
 use crate::{
     detect_languages, detect_unsupported, embedded_for, find_on_path, helper_drift,
     language_is_incidental, missing_helper_hint, node_path_for, resolve_helper,
-    test_material_only_languages, Config, HelperKind, Lang,
+    test_material_only_languages, typescript_install_command, typescript_install_dir, Config,
+    HelperKind, Lang,
 };
 use rvl_data::BIN;
 use std::path::{Path, PathBuf};
@@ -64,7 +65,7 @@ const EXIT_GAP: u8 = 1;
 /// helper moves to `^6` and this file does not, `--fix` installs a compiler
 /// the helper then rejects, which is worse than not fixing at all. Parsing it
 /// out is three lines and cannot drift.
-fn ts_requirement() -> String {
+pub(crate) fn ts_requirement() -> String {
     parse_ts_requirement(embedded_helpers::TSINDEX.contents).unwrap_or_else(|| "^5.9.3".to_string())
 }
 
@@ -455,15 +456,16 @@ fn retriever_checks(root: &Path, langs: &[Lang]) -> Vec<Check> {
 /// gives no reliable signal.
 fn typescript_compiler_check(root: &Path, gap: Status) -> Check {
     let label = "TypeScript compiler (typescript)";
-    let Some(helper_dir) = embedded_helpers::cache_root() else {
+    let (Some(helper_dir), Some(install_dir)) =
+        (embedded_helpers::cache_root(), typescript_install_dir())
+    else {
         return Check::new("retrievers", Status::Warn, label)
             .detail("no writable helper dir, so the compiler could not be probed");
     };
     let req = ts_requirement();
-    let install = format!(
-        "npm install --no-audit --no-fund --prefix {} \"typescript@{req}\"",
-        helper_dir.display()
-    );
+    // Into the directory that survives an upgrade, which the probe below (and
+    // every scan) has on NODE_PATH.
+    let install = typescript_install_command(&install_dir);
     let probe = Command::new("node")
         .arg("-e")
         .arg(TS_PROBE)
@@ -1115,6 +1117,56 @@ mod tests {
             "the pin must be a semver range, got {parsed:?}"
         );
         assert_eq!(ts_requirement(), parsed);
+    }
+
+    /// A compiler installed with the printed command is found by the probe,
+    /// in the directory that outlives an upgrade; one without the compiler
+    /// API is still refused, with the same command as the fix.
+    #[test]
+    fn the_compiler_in_the_shared_install_dir_is_found() {
+        if find_on_path("node").is_none() {
+            rvl_testgate::skip(
+                "the_compiler_in_the_shared_install_dir_is_found",
+                "`node` is not installed",
+            );
+            return;
+        }
+        let _guard = embedded_helpers::env_lock();
+        let helpers = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        std::env::remove_var("NODE_PATH");
+        std::env::set_var(embedded_helpers::HELPER_DIR_ENV, helpers.path());
+        let dir = typescript_install_dir().unwrap();
+        let pkg = dir.join("node_modules").join("typescript");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let stub = |api: &str| {
+            std::fs::write(
+                pkg.join("index.js"),
+                format!("module.exports = {{ version: '5.9.3'{api} }};\n"),
+            )
+            .unwrap();
+        };
+
+        stub(", createProgram() {}, sys: {}");
+        let found = typescript_compiler_check(repo.path(), Status::Fail);
+        stub("");
+        let refused = typescript_compiler_check(repo.path(), Status::Fail);
+        std::env::remove_var(embedded_helpers::HELPER_DIR_ENV);
+
+        assert_eq!(found.status, Status::Pass, "{}", found.detail);
+        // Temp dirs can sit behind a symlink (macOS), so compare real paths.
+        let at = found.detail.split_once(" at ").map(|(_, path)| path);
+        assert!(
+            at.and_then(|path| std::fs::canonicalize(path).ok())
+                .is_some_and(|path| path.starts_with(std::fs::canonicalize(&pkg).unwrap())),
+            "{}",
+            found.detail
+        );
+        assert_eq!(refused.status, Status::Fail, "{}", refused.detail);
+        assert_eq!(
+            refused.remedy.as_deref(),
+            Some(typescript_install_command(&dir).as_str())
+        );
     }
 
     #[test]

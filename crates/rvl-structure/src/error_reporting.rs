@@ -3,15 +3,18 @@
 //! on top.
 //!
 //! RETRIEVAL ([`observe`]) records presence only, as repo-relative paths: a
-//! server entry point, an error-tracker SDK reference, a tracker init, a
-//! log-shipping config, an alert-rule file. JUDGEMENT ([`evaluate`]) decides
-//! the two cases a tree proves and abstains on the rest. It violates only
-//! when the repository reads as a service ([`crate::repo_kind`]: a server
-//! entry point and a deployment manifest), a server runs, and the tree holds
-//! no tracker SDK and no log shipping at all: a tracker wired in elsewhere is a claim no file here can refute,
-//! so every presence the search can see counts against a violation. It
-//! satisfies only when a tracker is initialised in service code and an alert
-//! rule file is committed.
+//! server entry point, an error-tracker SDK a production dependency manifest
+//! names or service source imports (never a word in a file: a comment, a
+//! string, a document), a tracker init in service source that imports the
+//! SDK, a log-shipping config, an alert rule on error rate. JUDGEMENT
+//! ([`evaluate`]) satisfies on a tracker init, or on alert rules on error
+//! rate where no tracker SDK is a dependency. Where a server runs it violates
+//! when the SDK is a dependency and no service code initialises it, and when
+//! there is neither a tracker nor an alert rule on error rate; log shipping
+//! alone alerts no one. A violation stands only when the repository reads as
+//! a service ([`crate::repo_kind`]: a server entry point and a deployment
+//! manifest) and the walk was complete. Documentation, API descriptions and
+//! test code are never evidence: only service code and manifests are read.
 //!
 //! The server entry points are narrower than [`crate::repo_kind`]'s, on
 //! purpose: a framework that wraps `ListenAndServe` in a library function
@@ -50,8 +53,8 @@ const TEST_DIRS: &[&str] = &[
     "__tests__",
 ];
 
-/// Error-tracker SDKs, as they appear in an import or a manifest, lowercased.
-/// Each matches as a whole word (see [`has_sdk`]).
+/// Error-tracker SDKs, as a dependency or an imported package names them,
+/// lowercased. Each matches as a whole word (see [`has_sdk`]).
 const TRACKER_SDKS: &[&str] = &[
     "getsentry/sentry-go",
     "sentry_sdk",
@@ -62,6 +65,9 @@ const TRACKER_SDKS: &[&str] = &[
     "honeybadger",
     "airbrake",
     "gobrake",
+    "pybrake",
+    "dd-trace",
+    "ddtrace",
 ];
 
 /// The calls that initialise a tracker, by source extension.
@@ -75,11 +81,20 @@ const TRACKER_INITS: &[(&[&str], &[&str])] = &[
             "rollbar.New(",
             "honeybadger.Configure(",
             "gobrake.NewNotifier",
+            "tracer.Start(",
         ],
     ),
     (
         &["py"],
-        &["sentry_sdk.init(", "bugsnag.configure(", "rollbar.init("],
+        &[
+            "sentry_sdk.init(",
+            "bugsnag.configure(",
+            "rollbar.init(",
+            "honeybadger.configure(",
+            "pybrake.Notifier(",
+            "patch_all(",
+            "ddtrace.auto",
+        ],
     ),
     (
         JS_EXTS,
@@ -88,13 +103,20 @@ const TRACKER_INITS: &[(&[&str], &[&str])] = &[
             "Bugsnag.start(",
             "new Rollbar(",
             "Rollbar.init(",
+            "Honeybadger.configure(",
+            "new Notifier(",
+            "tracer.init(",
+            "\").init(",
+            "').init(",
+            "dd-trace/init",
         ],
     ),
 ];
 
 const JS_EXTS: &[&str] = &["js", "jsx", "mjs", "cjs", "ts", "tsx"];
 
-/// Dependency manifests that name a tracker SDK as well as an import does.
+/// Dependency manifests whose production dependencies name a tracker SDK as
+/// well as an import does (see [`dependencies`]).
 const MANIFESTS: &[&str] = &["go.mod", "package.json", "pyproject.toml", "Pipfile"];
 
 /// File-name markers of a log shipper's config, lowercased.
@@ -125,13 +147,29 @@ const SENTRY_ALERTS: &[&str] = &[
     "\"sentry_alert_rule\"",
 ];
 
+/// What an alert on error rate names in its name or expression, lowercased.
+const ERROR_TERMS: &[&str] = &["error", "5xx", "5..", "=~\"5", "fail", "exception", "panic"];
+
+/// Top-level keys of an API description (OpenAPI, Swagger, AsyncAPI) or a
+/// JSON Schema: a file that describes data, never one that configures alerts.
+const API_DESCRIPTION_KEYS: &[&str] = &[
+    "openapi:",
+    "swagger:",
+    "asyncapi:",
+    "$schema:",
+    "\"$schema\":",
+];
+
 /// The error-reporting facts, accumulated over the walk.
 #[derive(Default)]
 pub(crate) struct Acc {
     listeners: BTreeSet<String>,
+    /// Production manifests and service source that depend on or import a
+    /// tracker SDK.
     tracker_sdks: BTreeSet<String>,
     tracker_inits: BTreeSet<String>,
     log_shipping: BTreeSet<String>,
+    /// Alert rule files with an alert on error rate.
     alert_rules: BTreeSet<String>,
     /// Directories holding a Go `package main` file in service code.
     go_mains: BTreeSet<String>,
@@ -180,7 +218,7 @@ pub(crate) fn observe(path: &Path, rp: &str, name: &str, ext: &str, acc: &mut Ac
     let service = in_service_code(rp);
     if MANIFESTS.contains(&name) || (lower.starts_with("requirements") && ext == "txt") {
         let text = read_capped(path);
-        if has_sdk(&text) {
+        if service && dependencies(name, &text).iter().any(|d| has_sdk(d)) {
             acc.tracker_sdks.insert(rp.to_string());
         }
         if service && name == "package.json" && next_server(&text, path) {
@@ -206,7 +244,7 @@ pub(crate) fn observe(path: &Path, rp: &str, name: &str, ext: &str, acc: &mut Ac
             if SHIPPER_IMAGES.iter().any(|i| text.contains(i)) {
                 acc.log_shipping.insert(rp.to_string());
             }
-            if service && alert_rules(&text) {
+            if service && error_alert_rules(&text) {
                 acc.alert_rules.insert(rp.to_string());
             }
         }
@@ -220,7 +258,7 @@ pub(crate) fn observe(path: &Path, rp: &str, name: &str, ext: &str, acc: &mut Ac
     }
 }
 
-/// Whether `text` names a tracker SDK. A name that starts or ends with a
+/// Whether `text`, a dependency or an imported package, names a tracker SDK. A name that starts or ends with a
 /// letter or digit must not run on into another there: `rollbar` is not in
 /// `scrollbar`, a CSS and UI word.
 fn has_sdk(text: &str) -> bool {
@@ -235,15 +273,183 @@ fn has_sdk(text: &str) -> bool {
     })
 }
 
+/// The production dependencies `text`, a manifest named `name`, declares:
+/// `dependencies` of a `package.json` (not `devDependencies`), direct
+/// `require`s of a `go.mod`, the `[packages]` of a `Pipfile`, the project and
+/// Poetry dependencies of a `pyproject.toml` (not a dev or test group), and
+/// the requirements of a `requirements*.txt`.
+fn dependencies(name: &str, text: &str) -> Vec<String> {
+    match name {
+        "package.json" => serde_json::from_str::<serde_json::Value>(text)
+            .ok()
+            .and_then(|v| v.get("dependencies").and_then(|d| d.as_object()).cloned())
+            .map(|d| d.keys().cloned().collect())
+            .unwrap_or_default(),
+        "go.mod" => {
+            let mut out = Vec::new();
+            let mut block = false;
+            for l in text.lines().map(str::trim) {
+                if l.contains("// indirect") {
+                    continue;
+                }
+                if block {
+                    if l.starts_with(')') {
+                        block = false;
+                    } else if let Some(m) = l.split_whitespace().next() {
+                        out.push(m.to_string());
+                    }
+                } else if let Some(rest) = l.strip_prefix("require") {
+                    let rest = rest.trim_start();
+                    if rest.starts_with('(') {
+                        block = true;
+                    } else if let Some(m) = rest.split_whitespace().next() {
+                        out.push(m.to_string());
+                    }
+                }
+            }
+            out
+        }
+        "Pipfile" | "pyproject.toml" => {
+            let mut out = Vec::new();
+            let mut section = "";
+            let mut array = false;
+            for l in text.lines().map(str::trim) {
+                if l.starts_with('[') && !array {
+                    section = l;
+                    continue;
+                }
+                if array {
+                    out.extend(quoted_all(l).into_iter().map(requirement_name));
+                    array = !l.trim_end().ends_with(']');
+                    continue;
+                }
+                let Some((key, value)) = l.split_once('=') else {
+                    continue;
+                };
+                let key = key.trim().trim_matches('"');
+                let dev = section.contains("dev") || section.contains("test");
+                if section == "[project]" && key == "dependencies" {
+                    out.extend(quoted_all(value).into_iter().map(requirement_name));
+                    array = !value.trim_end().ends_with(']');
+                } else if !dev && (section == "[packages]" || section.ends_with(".dependencies]")) {
+                    out.push(key.to_string());
+                }
+            }
+            out
+        }
+        _ => text
+            .lines()
+            .map(|l| l.split('#').next().unwrap_or("").trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('-'))
+            .map(requirement_name)
+            .collect(),
+    }
+}
+
+/// The package a Python requirement (`sentry-sdk[flask]>=2.0`) names.
+fn requirement_name(req: &str) -> String {
+    req.trim()
+        .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Every double- or single-quoted string on `line`.
+fn quoted_all(line: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = line;
+    while let Some(i) = rest.find(['"', '\'', '`']) {
+        let q = &rest[i..i + 1];
+        let Some(j) = rest[i + 1..].find(q) else {
+            break;
+        };
+        out.push(&rest[i + 1..i + 1 + j]);
+        rest = &rest[i + 2 + j..];
+    }
+    out
+}
+
+/// The lines of source `text` that are not whole-line comments.
+fn code_lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().map(str::trim_start).filter(|l| {
+        !(l.starts_with("//") || l.starts_with('#') || l.starts_with("/*") || l.starts_with('*'))
+    })
+}
+
+/// The packages a source file of extension `ext` imports: a Go import path,
+/// a Python top-level module, a JS package (`@scope/name` or `name`; a
+/// relative import is the repository's own code).
+fn imports(text: &str, ext: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    match ext {
+        "go" => {
+            let mut block = false;
+            for l in code_lines(text).map(str::trim) {
+                if block {
+                    if l.starts_with(')') {
+                        block = false;
+                    } else if let Some(p) = quoted_all(l).first() {
+                        out.push(p.to_string());
+                    }
+                } else if let Some(rest) = l.strip_prefix("import") {
+                    let rest = rest.trim_start();
+                    if rest.starts_with('(') {
+                        block = true;
+                    } else if rest.len() < l.len() - "import".len() || rest.starts_with('"') {
+                        out.extend(quoted_all(rest).first().map(|p| p.to_string()));
+                    }
+                }
+            }
+        }
+        "py" => {
+            let top = |m: &str| m.trim().split(['.', ' ']).next().unwrap_or("").to_string();
+            for l in code_lines(text) {
+                if let Some(rest) = l.strip_prefix("import ") {
+                    out.extend(rest.split(',').map(top));
+                } else if let Some(rest) = l.strip_prefix("from ") {
+                    if !rest.starts_with('.') {
+                        out.push(top(rest));
+                    }
+                }
+            }
+        }
+        _ => {
+            for l in code_lines(text) {
+                for marker in ["from ", "require(", "import(", "import "] {
+                    let mut rest = l;
+                    while let Some(i) = rest.find(marker) {
+                        rest = &rest[i + marker.len()..];
+                        let Some(spec) = rest
+                            .trim_start()
+                            .strip_prefix(['"', '\''])
+                            .and_then(|r| r.split(['"', '\'']).next())
+                        else {
+                            continue;
+                        };
+                        if spec.starts_with(['.', '/']) {
+                            continue;
+                        }
+                        let n = if spec.starts_with('@') { 2 } else { 1 };
+                        out.push(spec.split('/').take(n).collect::<Vec<_>>().join("/"));
+                    }
+                }
+            }
+        }
+    }
+    out.retain(|p| !p.is_empty());
+    out
+}
+
 fn source(path: &Path, rp: &str, ext: &str, service: bool, acc: &mut Acc) {
     let text = read_capped(path);
-    if has_sdk(&text) {
+    if service && imports(&text, ext).iter().any(|i| has_sdk(i)) {
         acc.tracker_sdks.insert(rp.to_string());
-        let inits = TRACKER_INITS
+        let mut inits = TRACKER_INITS
             .iter()
             .filter(|(exts, _)| exts.contains(&ext))
             .flat_map(|(_, calls)| calls.iter());
-        if service && inits.into_iter().any(|c| text.contains(c)) {
+        if inits.any(|c| code_lines(&text).any(|l| l.contains(c))) {
             acc.tracker_inits.insert(rp.to_string());
         }
     }
@@ -354,6 +560,44 @@ fn next_server(text: &str, path: &Path) -> bool {
     })
 }
 
+/// An alert rule file (see [`alert_rules`]) with an alert on error rate: an
+/// alert whose name or expression names errors, 5xx responses or failures.
+/// An API description or a JSON Schema that happens to hold the same keys
+/// describes data and alerts no one.
+fn error_alert_rules(text: &str) -> bool {
+    if text
+        .lines()
+        .any(|l| API_DESCRIPTION_KEYS.iter().any(|k| l.starts_with(k)))
+        || !alert_rules(text)
+    {
+        return false;
+    }
+    let mut said = String::new();
+    let mut expr_indent: Option<usize> = None;
+    for l in text.lines() {
+        let indent = l.len() - l.trim_start().len();
+        let key = l.trim_start().trim_start_matches("- ");
+        if let Some(i) = expr_indent {
+            if indent > i && !l.trim().is_empty() {
+                said.push_str(l);
+                said.push('\n');
+                continue;
+            }
+            expr_indent = None;
+        }
+        if key.starts_with("alert:") {
+            said.push_str(key);
+            said.push('\n');
+        } else if key.starts_with("expr:") {
+            said.push_str(key);
+            said.push('\n');
+            expr_indent = Some(indent + (l.trim_start().len() - key.len()));
+        }
+    }
+    let said = said.to_ascii_lowercase();
+    ERROR_TERMS.iter().any(|t| said.contains(t))
+}
+
 /// A Prometheus alerting-rule file: a `PrometheusRule` resource, or a rule
 /// file with `groups:` and an `alert:` rule.
 fn alert_rules(text: &str) -> bool {
@@ -369,15 +613,17 @@ const CONTROL: &str = "RC-027";
 const CONTROL_NAME: &str = "error reporting";
 
 /// What the violation's absence claim searched.
-const SEARCHED: &str = "no error-tracker SDK (sentry, bugsnag, rollbar, honeybadger, airbrake) \
-                        in non-test source or dependency manifests, and no log-shipping config \
-                        (fluent-bit, fluentd, vector, promtail, otel-collector)";
+const SEARCHED: &str = "no error-tracker SDK (sentry, bugsnag, rollbar, honeybadger, airbrake, \
+                        datadog) in a production dependency manifest or an import in service \
+                        code, and no alert rule on error rate";
 
-/// RC-027 from the facts. Satisfies (partially: alert rules on new or
-/// spiking error patterns are not read) on a tracker init and an alert rule
-/// file; violates on a server with no tracker and no log shipping in a
-/// completely walked tree of a repository read as a service; abstains
-/// otherwise.
+/// RC-027 from the facts. Satisfies (partially: where the tracker's or the
+/// rule's alerts go is not read) on a tracker init, or on alert rules on
+/// error rate where no tracker SDK is a dependency. Where a server runs in a
+/// completely walked tree of a repository read as a service, violates on a
+/// tracker SDK no service code initialises, and on neither a tracker nor an
+/// alert rule on error rate. Abstains otherwise: no server, or a truncated
+/// walk.
 pub(crate) fn evaluate(facts: &RepoStructure) -> StructureFinding {
     crate::only_in_a_service(from_the_tree(facts), &facts.repo_kind)
 }
@@ -399,14 +645,24 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
         severity: "medium",
         weak: false,
     };
-    if !e.tracker_inits.is_empty() && !e.alert_rules.is_empty() {
+    let rules = || {
+        if e.alert_rules.is_empty() {
+            "no alert rule on error rate is committed".to_string()
+        } else {
+            format!(
+                "alert rules on error rate are committed ({})",
+                e.alert_rules.join(", ")
+            )
+        }
+    };
+    if !e.tracker_inits.is_empty() {
         return mk(
             Verdict::Satisfies,
             format!(
-                "partial: an error tracker is initialised ({}) and alert rule files are \
-                 committed ({}); whether the rules alert on new or spiking errors is not read",
+                "partial: an error tracker is initialised in service code ({}) and {}; where \
+                 its alerts go is not read",
                 e.tracker_inits.join(", "),
-                e.alert_rules.join(", ")
+                rules()
             ),
             [e.tracker_inits.clone(), e.alert_rules.clone()].concat(),
         );
@@ -418,40 +674,52 @@ fn from_the_tree(facts: &RepoStructure) -> StructureFinding {
             vec![],
         );
     }
-    if !e.tracker_sdks.is_empty() || !e.log_shipping.is_empty() {
-        let mut seen = Vec::new();
-        if !e.tracker_sdks.is_empty() {
-            seen.push(format!("error-tracker SDK ({})", e.tracker_sdks.join(", ")));
-        }
-        if !e.log_shipping.is_empty() {
-            seen.push(format!(
-                "log-shipping config ({})",
-                e.log_shipping.join(", ")
-            ));
-        }
-        let rules = if e.alert_rules.is_empty() {
-            "no alert rule file"
-        } else {
-            "alert rule files but no tracker init in service code"
-        };
-        return mk(
-            Verdict::Abstain,
-            format!("{} present, {rules}", seen.join(" and ")),
-            vec![],
-        );
-    }
     if !facts.walk_complete {
         return mk(
             Verdict::Abstain,
-            "walk truncated: absence of an error tracker is not evidence".into(),
+            "walk truncated: absence of an error tracker init is not evidence".into(),
             vec![],
         );
     }
+    if !e.tracker_sdks.is_empty() {
+        return mk(
+            Verdict::Violates,
+            format!(
+                "an error-tracker SDK is a dependency ({}) but no service code initialises it \
+                 (sentry.Init, Sentry.init, sentry_sdk.init or the equivalent), so it reports \
+                 nothing; {}",
+                e.tracker_sdks.join(", "),
+                rules()
+            ),
+            e.tracker_sdks.clone(),
+        )
+        .with_detail(format!("listening servers: {}", e.listeners.join(", ")));
+    }
+    if !e.alert_rules.is_empty() {
+        return mk(
+            Verdict::Satisfies,
+            format!(
+                "partial: no error tracker, but {}; where the alerts go is not read",
+                rules()
+            ),
+            e.alert_rules.clone(),
+        );
+    }
+    let shipping = if e.log_shipping.is_empty() {
+        "; no log-shipping config (fluent-bit, fluentd, vector, promtail, otel-collector) \
+         either"
+            .to_string()
+    } else {
+        format!(
+            "; log shipping ({}) alone alerts no one on errors",
+            e.log_shipping.join(", ")
+        )
+    };
     mk(
         Verdict::Violates,
         format!(
-            "a listening server in non-test code ({} file(s)) and {SEARCHED}",
-            e.listeners.len()
+            "a listening server in non-test code ({}) and {SEARCHED}{shipping}",
+            e.listeners.join(", ")
         ),
         e.listeners.clone(),
     )
@@ -534,6 +802,215 @@ mod tests {
             ("deploy/rules.yaml", "groups:\n  - rules:\n      - alert: Errors\n"),
         ]));
         assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+    }
+
+    const UVICORN: (&str, &str) = (
+        "app/main.py",
+        "import uvicorn\nfrom fastapi import FastAPI\n\napp = FastAPI()\n\nif __name__ == \"__main__\":\n    uvicorn.run(app)\n",
+    );
+
+    /// An error-tracker SDK counts from a production dependency or an
+    /// import, never from a word in a file.
+    #[test]
+    fn a_tracker_counts_only_from_a_dependency_or_an_import() {
+        // Satisfies: the manifest names the SDK and the service imports and
+        // initialises it.
+        let f = judge(&[
+            UVICORN,
+            (
+                "requirements.txt",
+                "fastapi==0.110\nsentry-sdk[fastapi]==2.0.0\n",
+            ),
+            (
+                "app/observability.py",
+                "import sentry_sdk\n\ndef setup():\n    sentry_sdk.init(dsn=DSN)\n",
+            ),
+        ]);
+        assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+        assert!(f.reason.contains("app/observability.py"), "{f:?}");
+
+        // Violates: source that only mentions trackers in a comment and a
+        // string is no SDK.
+        let words = (
+            "app/errors.py",
+            "# TODO: report these to Sentry or Rollbar (sentry_sdk)\nMSG = \"see sentry_sdk.init docs\"\n",
+        );
+        let f = judge(&[UVICORN, words]);
+        assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+        assert!(facts(&[UVICORN, words])
+            .error_reporting
+            .tracker_sdks
+            .is_empty());
+
+        // Documentation, an API schema, a dev dependency and a docs example
+        // that mention the SDK are not a tracker.
+        let files = [
+            UVICORN,
+            (
+                "README.md",
+                "Errors go to Sentry:\n\n```python\nimport sentry_sdk\nsentry_sdk.init(dsn=DSN)\n```\n",
+            ),
+            (
+                "openapi.yaml",
+                "openapi: 3.0.0\ncomponents:\n  schemas:\n    Settings:\n      properties:\n        sentry_sdk:\n          type: string\n",
+            ),
+            (
+                "schema.json",
+                "{\"$schema\": \"https://json-schema.org/draft/2020-12/schema\", \"properties\": {\"rollbar\": {}}}",
+            ),
+            (
+                "docs/examples/app.py",
+                "import sentry_sdk\nsentry_sdk.init(dsn=DSN)\n",
+            ),
+            (
+                "web/package.json",
+                r#"{"name": "rollbar-demo", "devDependencies": {"@sentry/cli": "^2"}}"#,
+            ),
+        ];
+        let f = judge(&files);
+        assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+        let e = facts(&files).error_reporting;
+        assert!(
+            e.tracker_sdks.is_empty() && e.tracker_inits.is_empty(),
+            "{e:?}"
+        );
+    }
+
+    /// Whether service code initialises the SDK decides between satisfies
+    /// and violates.
+    #[test]
+    fn an_sdk_dependency_needs_an_init() {
+        let go_mod = (
+            "go.mod",
+            "module example.com/svc\n\ngo 1.22\n\nrequire (\n\tgithub.com/getsentry/sentry-go v0.27.0\n)\n",
+        );
+        // Satisfies: the service's main initialises it.
+        let f = judge(&[
+            go_mod,
+            (
+                "cmd/api/main.go",
+                "package main\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/getsentry/sentry-go\"\n)\n\n\
+                 func main() {\n\tsentry.Init(sentry.ClientOptions{Dsn: os.Getenv(\"SENTRY_DSN\")})\n\
+                 \thttp.ListenAndServe(\":8080\", nil)\n}\n",
+            ),
+        ]);
+        assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+        assert_eq!(f.evidence, ["cmd/api/main.go"]);
+
+        // Violates: a dependency, an import that only captures, an init
+        // commented out.
+        let f = evaluate(&facts(&[
+            go_mod,
+            DOCKERFILE,
+            (
+                "cmd/api/main.go",
+                "package main\n\nimport \"github.com/getsentry/sentry-go\"\n\n\
+                 func main() {\n\t// sentry.Init(sentry.ClientOptions{})\n\
+                 \tdefer sentry.Recover()\n\thttp.ListenAndServe(\":8080\", nil)\n}\n",
+            ),
+        ]));
+        assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+        assert!(f.reason.contains("go.mod"), "{f:?}");
+        assert!(f.reason.contains("no service code initialises it"), "{f:?}");
+
+        // An init in documentation or a docs example is not the service's.
+        let f = judge(&[
+            go_mod,
+            SERVER,
+            (
+                "docs/setup.md",
+                "Call `sentry.Init(sentry.ClientOptions{})` in main.\n",
+            ),
+            (
+                "docs/examples/main.go",
+                "package main\n\nimport \"github.com/getsentry/sentry-go\"\n\nfunc main() { sentry.Init(o) }\n",
+            ),
+        ]);
+        assert_ne!(f.verdict, Verdict::Satisfies, "{f:?}");
+        assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+    }
+
+    const ERROR_RULE: (&str, &str) = (
+        "deploy/alerts.yaml",
+        "apiVersion: monitoring.coreos.com/v1\nkind: PrometheusRule\nspec:\n  groups:\n    - name: api\n      rules:\n        - alert: ApiDown\n          expr: |\n            sum(rate(http_requests_total{code=~\"5..\"}[5m]))\n              / sum(rate(http_requests_total[5m])) > 0.05\n",
+    );
+
+    /// A deployed service with neither a tracker nor an alert rule on error
+    /// rate violates; an alert rule on error rate satisfies.
+    #[test]
+    fn a_service_needs_a_tracker_or_an_alert_on_error_rate() {
+        // Satisfies: an alert rule on the 5xx rate.
+        let f = evaluate(&facts(&[GO_MOD, SERVER, DOCKERFILE, ERROR_RULE]));
+        assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+        assert_eq!(f.evidence, ["deploy/alerts.yaml"]);
+
+        // Violates: an alert rule on latency only, and log shipping.
+        let latency = (
+            "deploy/alerts.yaml",
+            "groups:\n  - name: api\n    rules:\n      - alert: SlowRequests\n        expr: histogram_quantile(0.99, rate(latency_bucket[5m])) > 1\n",
+        );
+        let shipper = ("deploy/fluent-bit.conf", "[OUTPUT]\n    Name loki\n");
+        let f = evaluate(&facts(&[GO_MOD, SERVER, DOCKERFILE, latency, shipper]));
+        assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+        assert!(f.reason.contains("deploy/fluent-bit.conf"), "{f:?}");
+
+        // Alert rules in documentation and an API description that holds the
+        // same keys are not alerts.
+        let f = evaluate(&facts(&[
+            GO_MOD,
+            SERVER,
+            DOCKERFILE,
+            ("docs/alerts.yaml", ERROR_RULE.1),
+            (
+                "api/openapi.yaml",
+                "openapi: 3.1.0\ncomponents:\n  schemas:\n    groups:\n      type: array\n    Rule:\n      properties:\n        alert:\n          description: error rate\n",
+            ),
+            ("docs/monitoring.md", "We alert on the 5xx error rate.\n"),
+        ]));
+        assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
+    }
+
+    #[test]
+    fn an_api_description_holds_no_alert_rules() {
+        let openapi = "openapi: 3.1.0\ncomponents:\n  examples:\n    groups:\n      value:\n        - alert: HighErrorRate\n          expr: errors_total > 0\n";
+        assert!(alert_rules(openapi));
+        assert!(!error_alert_rules(openapi));
+        assert!(error_alert_rules(&openapi.replace("openapi: 3.1.0\n", "")));
+    }
+
+    #[test]
+    fn production_dependencies_and_imports() {
+        let pkg =
+            r#"{"dependencies": {"@sentry/node": "^8"}, "devDependencies": {"rollbar": "^2"}}"#;
+        assert_eq!(dependencies("package.json", pkg), ["@sentry/node"]);
+        let go_mod = "require github.com/rollbar/rollbar-go v1.4.5\nrequire (\n\tgithub.com/x/y v1\n\tgithub.com/getsentry/sentry-go v0.27.0 // indirect\n)\n";
+        assert_eq!(
+            dependencies("go.mod", go_mod),
+            ["github.com/rollbar/rollbar-go", "github.com/x/y"]
+        );
+        let pyproject = "[project]\nname = \"svc\"\ndependencies = [\n  \"sentry-sdk[flask]>=2\",\n  \"flask\",\n]\n\n[tool.poetry.group.dev.dependencies]\nrollbar = \"*\"\n";
+        assert_eq!(
+            dependencies("pyproject.toml", pyproject),
+            ["sentry-sdk", "flask"]
+        );
+        assert_eq!(
+            dependencies(
+                "Pipfile",
+                "[packages]\nrollbar = \"*\"\n\n[dev-packages]\nbugsnag = \"*\"\n"
+            ),
+            ["rollbar"]
+        );
+        assert_eq!(
+            imports(
+                "import * as Sentry from \"@sentry/node/esm\";\nconst r = require('rollbar');\nimport x from './sentry';\n",
+                "ts"
+            ),
+            ["@sentry/node", "rollbar"]
+        );
+        assert_eq!(
+            imports("import os, sentry_sdk.integrations as s\nfrom ddtrace import patch_all\nfrom . import rollbar\n", "py"),
+            ["os", "sentry_sdk", "ddtrace"]
+        );
     }
 
     #[test]
@@ -718,10 +1195,21 @@ mod tests {
                 ),
             ],
         );
-        // With a tracker in the manifest it is not a violation.
+        // A tracker in the manifest that nothing initialises reports nothing.
         let tracked =
             r#"{"scripts": {"start": "next start"}, "dependencies": {"@sentry/nextjs": "^8"}}"#;
-        assert_verdict(Verdict::Abstain, &[("package.json", tracked)]);
+        assert_verdict(Verdict::Violates, &[("package.json", tracked)]);
+        // Its init in the server config satisfies.
+        assert_verdict(
+            Verdict::Satisfies,
+            &[
+                ("package.json", tracked),
+                (
+                    "sentry.server.config.ts",
+                    "import * as Sentry from \"@sentry/nextjs\";\n\nSentry.init({ dsn: process.env.SENTRY_DSN });\n",
+                ),
+            ],
+        );
         // A library's dev script is not a server.
         let lib = r#"{"scripts": {"dev": "next dev", "start": "node dist/cli.js"}}"#;
         assert_verdict(Verdict::Abstain, &[("package.json", lib)]);

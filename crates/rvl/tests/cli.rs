@@ -1313,6 +1313,75 @@ fn scan_findings_carry_the_control_factors_of_the_spec_cache() {
     );
 }
 
+/// Scan the pgx call site of [`write_scan_fixtures`], which has no deadline,
+/// with a spec cache that names the factors of RC-019 and of RC-043, and with
+/// `judgments` when given. Returns the `--out` row of that call.
+fn scan_missing_deadline(judgments: Option<&str>) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap();
+    let (packets, specs_path) = write_scan_fixtures(dir.path());
+    let mut specs: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&specs_path).unwrap()).unwrap();
+    specs["control_factors"] = serde_json::json!([
+        {"control": "RC-019", "factors": ["CF-0007", "CF-0021"]},
+        {"control": "RC-043", "factors": ["CF-0028"]},
+    ]);
+    std::fs::write(&specs_path, specs.to_string()).unwrap();
+    let out_path = dir.path().join("findings.json");
+    let mut cmd = bin();
+    cmd.args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(&specs_path)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"));
+    if let Some(judgments) = judgments {
+        let path = dir.path().join("judgments.json");
+        std::fs::write(&path, judgments).unwrap();
+        cmd.arg("--judgments").arg(&path);
+    }
+    let out = cmd.output().expect("failed to run rvl");
+    let all = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(scan_reached_a_verdict(&out), "{all}");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["class"] == "github.com/jackc/pgx/v5.Tx.Query")
+        .unwrap_or_else(|| panic!("no pgx finding: {doc}"))
+        .clone()
+}
+
+/// A call with no deadline that no judgment covers still names the control
+/// it fails, and so carries that control's factors. It stays advisory.
+#[test]
+fn an_unjudged_missing_deadline_finding_names_its_control() {
+    let f = scan_missing_deadline(None);
+    assert_eq!(f["control"], "RC-019", "{f}");
+    assert_eq!(
+        f["factors"],
+        serde_json::json!(["CF-0007", "CF-0021"]),
+        "{f}"
+    );
+    assert_eq!(f["severity"], "advisory", "{f}");
+}
+
+/// A judgment that names a control keeps it, and the factors follow it.
+#[test]
+fn a_judged_finding_keeps_the_judgment_control() {
+    let f = scan_missing_deadline(Some(
+        r#"[{"api":"github.com/jackc/pgx/v5.Tx.Query","scope":"runtime","verdict":"surface","severity":"medium","control":"RC-043"}]"#,
+    ));
+    assert_eq!(f["control"], "RC-043", "{f}");
+    assert_eq!(f["factors"], serde_json::json!(["CF-0028"]), "{f}");
+}
+
 /// A spec cache without the `control_factors` section, as every cache before
 /// it is, scans exactly as before: the same findings, each with no factors.
 #[test]
@@ -3292,12 +3361,12 @@ fn live_python_scan_surfaces_misuse_shapes() {
     );
 }
 
-/// Go, live end to end, for the local shapes: a retry delay, SQL text built
-/// in a query call, print-style output and a latency metric that is not a
-/// histogram. The counts pin what must NOT be reported: a jittered delay, a
-/// delay that a function computes, a loop over items, a poll interval, a
-/// query with a parameter, SQL text from another statement, a write to a
-/// writer, and a gauge that is not a latency.
+/// Go, live end to end, for the local shapes: a retry delay, print-style
+/// output and a latency metric that is not a histogram. The counts pin what
+/// must NOT be reported: a jittered delay, a delay that a function computes,
+/// a loop over items, a poll interval, a write to a writer, and a gauge that
+/// is not a latency. goindex reports SQL text built in a query call, but no
+/// spec names that class, so it is not judged.
 #[test]
 fn live_go_scan_surfaces_local_shapes() {
     let dir = tempfile::tempdir().unwrap();
@@ -3324,14 +3393,9 @@ fn live_go_scan_surfaces_local_shapes() {
             "RC-022",
         ),
         (
-            "misuse.sql_concat_in_call",
-            "2 query call(s) take SQL text that is built in the call, in 2 function(s)",
-            "RC-029",
-        ),
-        (
             "misuse.print_logging",
             "4 print-style output call(s), in 1 function(s)",
-            "RC-029",
+            "RC-028",
         ),
         (
             "misuse.latency_scalar_metric",
@@ -3349,6 +3413,10 @@ fn live_go_scan_surfaces_local_shapes() {
         "goindex has no loop-variable query form: {stdout}"
     );
     assert!(
+        !stdout.contains("misuse.sql_concat_in_call"),
+        "a class with no spec is not judged: {stdout}"
+    );
+    assert!(
         !stdout.contains("BLOCKING"),
         "misuse findings are advisory: {stdout}"
     );
@@ -3357,7 +3425,7 @@ fn live_go_scan_surfaces_local_shapes() {
 /// Python, live end to end, for the local shapes. The counts pin the same
 /// limits as the Go test, and two more: a query method on a name that is not
 /// the loop variable is not reported, and a `print` to a file object is a
-/// write.
+/// write. As in Go, SQL text built in a query call is not judged.
 #[test]
 fn live_python_scan_surfaces_local_shapes() {
     let dir = tempfile::tempdir().unwrap();
@@ -3387,14 +3455,9 @@ fn live_python_scan_surfaces_local_shapes() {
             "RC-073",
         ),
         (
-            "misuse.sql_concat_in_call",
-            "5 query call(s) take SQL text that is built in the call, in 2 function(s)",
-            "RC-029",
-        ),
-        (
             "misuse.print_logging",
             "2 print-style output call(s), in 1 function(s)",
-            "RC-029",
+            "RC-028",
         ),
         (
             "misuse.latency_scalar_metric",
@@ -3408,8 +3471,66 @@ fn live_python_scan_surfaces_local_shapes() {
         );
     }
     assert!(
+        !stdout.contains("misuse.sql_concat_in_call"),
+        "a class with no spec is not judged: {stdout}"
+    );
+    assert!(
         !stdout.contains("BLOCKING"),
         "misuse findings are advisory: {stdout}"
+    );
+}
+
+/// Through the binary, with the seed specs: a misuse class the specs do not
+/// name is not judged. A `--retrieved` stream carries a print-style output
+/// packet and a packet of SQL text built in a query call; the first is a
+/// finding under RC-028, the second is no finding at all.
+#[test]
+fn scan_does_not_judge_a_misuse_class_with_no_served_spec() {
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("svc");
+    std::fs::create_dir_all(&src).unwrap();
+    let db_go = src.join("db.go");
+    std::fs::write(&db_go, "package svc\n\nfunc q() { tx.Query(ctx, q) }\n").unwrap();
+    let db = db_go.to_str().unwrap();
+
+    let misuse_packet = |line: u32, class: &str, count: u32| {
+        format!(
+            r#"{{"snapshot_id":"fx","file_path":{db:?},"line_number":{line},"symbol":"f{line}","func":"x","client_type":"*","site_kind":"misuse_shape","const_args":[{{"index":0,"name":"misuse_class","value":{class:?},"how":"aggregate"}},{{"index":0,"name":"misuse_count","value":"{count}","how":"aggregate"}}],"lang":"go"}}"#
+        )
+    };
+    let packets = dir.path().join("retrieved.jsonl");
+    std::fs::write(
+        &packets,
+        [
+            misuse_packet(20, "print_logging", 2),
+            misuse_packet(30, "sql_concat_in_call", 3),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+
+    let out = bin()
+        .args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(misuse_seed_specs())
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.success(), "scan failed: {stdout} {stderr}");
+    assert!(
+        stdout.contains("misuse.print_logging") && stdout.contains("RC-028"),
+        "a class the specs name is judged under its control: {stdout}"
+    );
+    assert!(
+        !stdout.contains("misuse.sql_concat_in_call"),
+        "a class with no spec is not judged: {stdout}"
+    );
+    assert!(
+        !stdout.contains("RC-029"),
+        "no finding carries a control the specs give neither class: {stdout}"
     );
 }
 

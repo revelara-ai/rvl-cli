@@ -1648,6 +1648,20 @@ fn language_is_incidental(root: &Path, lang: Lang) -> bool {
     true
 }
 
+/// The degraded languages that have production sources under `root`, each
+/// once, in the order they degraded. A full scan that read the other languages
+/// must not call itself clean over these; an incidental language (the same
+/// test the missing-helper check uses) does not count.
+fn unread_production_langs(root: &Path, degraded: &[LangDegradation]) -> Vec<String> {
+    let mut langs: Vec<Lang> = Vec::new();
+    for d in degraded {
+        if !langs.contains(&d.lang) && !language_is_incidental(root, d.lang) {
+            langs.push(d.lang);
+        }
+    }
+    langs.iter().map(Lang::to_string).collect()
+}
+
 /// The language a file is EVIDENCE for: a source file its helper reads, a
 /// C/C++ header, or a project file (the markers `detect_languages` knows).
 fn lang_evidenced_by(path: &Path) -> Option<Lang> {
@@ -2455,6 +2469,8 @@ fn run_helper(
             )
         })
         .flatten();
+    // Once per helper, not per batch: it walks the tree.
+    let node_path = (helper.kind == HelperKind::NodeScript).then(|| node_path_for(root));
     let mut merged = String::new();
     for batch in &batches {
         // A spent budget starts nothing: the language degrades like any
@@ -2479,8 +2495,11 @@ fn run_helper(
             cmd.arg(format!("--max-old-space-size={mb}"));
         }
         cmd.args(args);
-        if helper.kind == HelperKind::NodeScript {
-            cmd.env("NODE_PATH", node_path_for(root));
+        if let Some(node_path) = &node_path {
+            cmd.env("NODE_PATH", node_path);
+            if let Some(dir) = typescript_install_dir() {
+                cmd.env(TS_INSTALL_DIR_ENV, dir);
+            }
         }
         let deadline = limits.child_deadline();
         let output = match child::run(&mut cmd, deadline.map(|(at, _)| at)) {
@@ -2640,18 +2659,116 @@ fn node_abort_hint(limit_mb: Option<u64>) -> String {
 /// tree makes the common case need no install at all, and uses the project's
 /// OWN compiler version, which is the more faithful answer anyway.
 ///
-/// An existing NODE_PATH is preserved and takes precedence: an operator who
-/// set it meant it.
+/// In order:
+///   1. an existing NODE_PATH: an operator who set it meant it;
+///   2. the scanned root's `node_modules`;
+///   3. the `node_modules` of every TypeScript project BELOW the root (a
+///      directory holding a `tsconfig.json`), because a monorepo's compiler
+///      usually lives in `frontend/node_modules`, not at the root;
+///   4. the compiler rvl itself asks the user to install, in a directory
+///      that does not change with the rvl version (see
+///      [`typescript_install_dir`]), so an upgrade keeps it.
+///
+/// Entries 3 and 4 are added only when the `node_modules` exists: an absent
+/// one can resolve nothing, and a large monorepo would otherwise fill
+/// NODE_PATH with dead entries.
 fn node_path_for(root: &Path) -> std::ffi::OsString {
-    let repo_modules = root.join("node_modules");
-    match std::env::var_os("NODE_PATH") {
-        Some(existing) if !existing.is_empty() => {
-            let mut parts: Vec<PathBuf> = std::env::split_paths(&existing).collect();
-            parts.push(repo_modules);
-            std::env::join_paths(parts).unwrap_or(existing)
+    let mut parts: Vec<PathBuf> = std::env::var_os("NODE_PATH")
+        .filter(|p| !p.is_empty())
+        .map(|p| std::env::split_paths(&p).collect())
+        .unwrap_or_default();
+    parts.push(root.join("node_modules"));
+    let ours = typescript_install_dir().map(|d| d.join("node_modules"));
+    for modules in typescript_project_dirs(root)
+        .into_iter()
+        .map(|d| d.join("node_modules"))
+        .chain(ours)
+    {
+        if modules.is_dir() && !parts.contains(&modules) {
+            parts.push(modules);
         }
-        _ => repo_modules.into_os_string(),
     }
+    std::env::join_paths(&parts).unwrap_or_else(|_| root.join("node_modules").into_os_string())
+}
+
+/// Every directory below `root` (not `root` itself) that holds a
+/// `tsconfig.json`, sorted so NODE_PATH is the same on every run. Skips the
+/// trees the scan skips: a `tsconfig.json` inside `node_modules` belongs to a
+/// dependency, not to the project.
+fn typescript_project_dirs(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else { continue };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
+                continue;
+            }
+            let path = entry.path();
+            if path.join("tsconfig.json").is_file() {
+                found.push(path.clone());
+            }
+            stack.push(path);
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Tells tsindex where its install command should put the compiler, so the
+/// command it prints names [`typescript_install_dir`] rather than the
+/// versioned directory the script happens to run from.
+const TS_INSTALL_DIR_ENV: &str = "RVL_TS_INSTALL_DIR";
+
+/// Where rvl asks the user to install the TypeScript compiler:
+/// `~/.revelara/helpers/typescript-<major>/` (under `RVL_HELPER_DIR` when that
+/// is set), `<major>` being the major version of the pin tsindex enforces.
+///
+/// NOT the versioned helper directory: every rvl release extracts its helpers
+/// to a new `<version>` directory, and a compiler installed beside the
+/// previous release's script would be lost on each upgrade. One directory per
+/// supported major survives upgrades while a future move to another major
+/// still gets a fresh install instead of a compiler the helper rejects.
+fn typescript_install_dir() -> Option<PathBuf> {
+    let base = match std::env::var_os(embedded_helpers::HELPER_DIR_ENV) {
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir),
+        _ => {
+            let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
+            Path::new(&home).join(".revelara").join("helpers")
+        }
+    };
+    Some(base.join(format!(
+        "typescript-{}",
+        typescript_major(&doctor::ts_requirement())
+    )))
+}
+
+/// The major version of an npm range like `^5.9.3`: its first run of digits.
+fn typescript_major(requirement: &str) -> String {
+    requirement
+        .trim_start_matches(|c: char| !c.is_ascii_digit())
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .filter(|m| !m.is_empty())
+        .unwrap_or("5")
+        .to_string()
+}
+
+/// The command that installs a compiler tsindex accepts into
+/// [`typescript_install_dir`].
+fn typescript_install_command(dir: &Path) -> String {
+    format!(
+        "npm install --no-audit --no-fund --prefix {} \"typescript@{}\"",
+        dir.display(),
+        doctor::ts_requirement()
+    )
 }
 
 /// A one-line reason for a degradation, for the COVERAGE block.
@@ -3889,7 +4006,10 @@ fn findings_from_sites(
         .zip(sites.iter())
         .map(|(f, s)| (s.site_key(), f.verdict, f.reason.clone()))
         .collect();
-    let mut items = rvl_triage::triage(&sites, &verdict_rows, &judgments);
+    // Every violation propagation decides is a missing bound in time, so a
+    // class no judgment covers still names that control.
+    let mut items =
+        rvl_triage::triage_checking(&sites, &verdict_rows, &judgments, rvl_propagate::CONTROL);
     // Misuse lane: error-handling and async shapes, one advisory item per
     // class and control, keyed `misuse.<class>`. With no misuse spec in the
     // cache the lane judges nothing.
@@ -4687,6 +4807,7 @@ fn run_scan(
             &[],
             Vec::new(),
             Vec::new(),
+            Vec::new(),
             None,
             0,
             0,
@@ -4779,6 +4900,7 @@ fn run_scan(
         color,
         start,
         &stream.degraded,
+        unread_production_langs(path, &stream.degraded),
         stream.status.clone(),
         stream.retrievers.clone(),
         // Total retrieval failure renders as "call-site lane
@@ -4964,6 +5086,9 @@ fn render_scan_output(
     color: Option<&str>,
     start: std::time::Instant,
     degraded: &[LangDegradation],
+    // The degraded languages with production sources, on a full scan: the
+    // verdict line names them and does not say "clean".
+    unread_langs: Vec<String>,
     // Every language seen and what happened to it.
     lang_status: Vec<render::LangStatus>,
     // Which helper file ran per language and how it was found.
@@ -5023,6 +5148,7 @@ fn render_scan_output(
         lang_status,
         retrievers,
         retrieval,
+        unread_langs,
         // A language that never retrieved is NOT an abstaining site: it is
         // absent from `total` entirely, so it has to be reported separately or
         // the percentage silently describes a smaller repo than the user has.
@@ -6785,6 +6911,8 @@ fn run_scan_incremental(
         color,
         start,
         &scan.lang_degraded,
+        // The hook path keeps its own verdicts over the changed code.
+        Vec::new(),
         lang_status,
         Vec::new(),
         scan.degraded_note.clone(),
@@ -12371,6 +12499,10 @@ mod tests {
     #[test]
     fn node_path_points_at_the_scanned_repo_and_keeps_any_existing_entries() {
         let _guard = env_lock();
+        // An empty helper dir, so a compiler installed on this machine
+        // cannot join the expected NODE_PATH.
+        let helpers = tempfile::tempdir().unwrap();
+        std::env::set_var(embedded_helpers::HELPER_DIR_ENV, helpers.path());
         std::env::remove_var("NODE_PATH");
         let root = Path::new("/work/api");
         assert_eq!(
@@ -12382,6 +12514,7 @@ mod tests {
         std::env::set_var("NODE_PATH", "/opt/mods");
         let combined = node_path_for(root);
         std::env::remove_var("NODE_PATH");
+        std::env::remove_var(embedded_helpers::HELPER_DIR_ENV);
         let parts: Vec<PathBuf> = std::env::split_paths(&combined).collect();
         assert_eq!(
             parts,
@@ -12390,6 +12523,168 @@ mod tests {
                 PathBuf::from("/work/api/node_modules")
             ],
             "an operator's own NODE_PATH is preserved, and searched first"
+        );
+    }
+
+    /// A monorepo's TypeScript project usually sits in a subdirectory with its
+    /// own `node_modules`; the helper must be able to load THAT compiler. A
+    /// `tsconfig.json` inside a dependency is not a project of this repo.
+    #[test]
+    fn node_path_reaches_a_typescript_project_in_a_subdirectory() {
+        let _guard = env_lock();
+        let repo = tempfile::tempdir().unwrap();
+        let helpers = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        let frontend = root.join("frontend");
+        std::fs::create_dir_all(frontend.join("node_modules").join("typescript")).unwrap();
+        touch(&frontend.join("tsconfig.json"));
+        touch(
+            &frontend
+                .join("node_modules")
+                .join("typescript")
+                .join("package.json"),
+        );
+        let dep = root.join("node_modules").join("dep");
+        std::fs::create_dir_all(dep.join("node_modules")).unwrap();
+        touch(&dep.join("tsconfig.json"));
+        std::env::set_var(embedded_helpers::HELPER_DIR_ENV, helpers.path());
+        std::env::set_var("NODE_PATH", "/opt/mods");
+        let combined = node_path_for(root);
+        std::env::remove_var("NODE_PATH");
+        std::env::remove_var(embedded_helpers::HELPER_DIR_ENV);
+        let parts: Vec<PathBuf> = std::env::split_paths(&combined).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/opt/mods"),
+                root.join("node_modules"),
+                frontend.join("node_modules"),
+            ],
+            "the operator's NODE_PATH first, then the root, then the subdirectory project"
+        );
+    }
+
+    #[test]
+    fn typescript_major_reads_the_first_number_of_the_pin() {
+        assert_eq!(typescript_major("^5.9.3"), "5");
+        assert_eq!(typescript_major(">=6.0.0"), "6");
+        assert_eq!(typescript_major("~10.1"), "10");
+    }
+
+    /// The compiler rvl tells a user to install must survive an upgrade: the
+    /// directory names the TypeScript major, never the rvl version, so every
+    /// release's versioned helper dir shares it. The install command and
+    /// NODE_PATH must name the same directory.
+    #[test]
+    fn the_typescript_install_dir_is_shared_across_rvl_versions() {
+        let _guard = env_lock();
+        let home = tempfile::tempdir().unwrap();
+        std::env::remove_var(embedded_helpers::HELPER_DIR_ENV);
+        std::env::remove_var("NODE_PATH");
+        std::env::set_var("HOME", home.path());
+        let dir = typescript_install_dir().expect("HOME is set");
+        let versioned = embedded_helpers::cache_root().expect("HOME is set");
+        let helpers = home.path().join(".revelara").join("helpers");
+        let major = typescript_major(&doctor::ts_requirement());
+        assert_eq!(dir, helpers.join(format!("typescript-{major}")));
+        // Two releases extract to two version dirs; both reach the same one.
+        for version in ["1.16.0", "1.17.0"] {
+            let other = helpers.join(version);
+            assert_eq!(other.parent(), dir.parent(), "{version}");
+            assert_ne!(other, dir);
+        }
+        assert_eq!(versioned.parent(), dir.parent());
+        assert!(!dir.starts_with(&versioned));
+
+        let command = typescript_install_command(&dir);
+        assert!(
+            command.contains(&format!("--prefix {} ", dir.display())),
+            "{command}"
+        );
+        assert!(
+            command.ends_with(&format!("\"typescript@{}\"", doctor::ts_requirement())),
+            "the supported range is unchanged: {command}"
+        );
+
+        std::fs::create_dir_all(dir.join("node_modules").join("typescript")).unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&node_path_for(repo.path())).collect();
+        std::env::remove_var("HOME");
+        assert_eq!(
+            parts,
+            vec![repo.path().join("node_modules"), dir.join("node_modules")],
+            "the installed compiler is on NODE_PATH, after the project's own"
+        );
+    }
+
+    /// End to end through the real helper: tsindex loads the subdirectory
+    /// project's compiler, and when that compiler is unusable the command it
+    /// prints installs into the shared directory, not its versioned one.
+    #[test]
+    fn tsindex_loads_a_subdirectory_compiler_and_prints_the_shared_install_dir() {
+        if find_on_path("node").is_none() {
+            rvl_testgate::skip(
+                "tsindex_loads_a_subdirectory_compiler_and_prints_the_shared_install_dir",
+                "`node` is not installed",
+            );
+            return;
+        }
+        let _guard = env_lock();
+        let helpers = tempfile::tempdir().unwrap();
+        let repo = tempfile::tempdir().unwrap();
+        // Temp dirs can sit behind a symlink (macOS) and node reports the
+        // real path, so work from the real root.
+        let real_root = std::fs::canonicalize(repo.path()).unwrap();
+        let root = real_root.as_path();
+        let stub = root
+            .join("frontend")
+            .join("node_modules")
+            .join("typescript");
+        std::fs::create_dir_all(&stub).unwrap();
+        touch(&root.join("frontend").join("tsconfig.json"));
+        let marker = root.join("loaded");
+        // No compiler API: tsindex must refuse it exactly as it refuses a
+        // compiler outside the supported range.
+        std::fs::write(
+            stub.join("index.js"),
+            format!(
+                "require('fs').writeFileSync({:?}, __filename);\nmodule.exports = {{ version: '7.0.0' }};\n",
+                marker.display().to_string()
+            ),
+        )
+        .unwrap();
+        std::env::remove_var("NODE_PATH");
+        std::env::set_var(embedded_helpers::HELPER_DIR_ENV, helpers.path());
+        let script = embedded_helpers::ensure(&embedded_helpers::TSINDEX).unwrap();
+        let install = typescript_install_dir().unwrap();
+        let helper = ResolvedHelper {
+            path: script,
+            kind: HelperKind::NodeScript,
+            source: "test".into(),
+        };
+        let ran = run_helper(
+            Lang::TypeScript,
+            &helper,
+            root,
+            "repo",
+            &[],
+            false,
+            &budget::Limits::none(),
+        );
+        std::env::remove_var(embedded_helpers::HELPER_DIR_ENV);
+        let (kind, reason) = ran
+            .unwrap()
+            .expect_err("a compiler without the API is refused");
+        assert_eq!(kind, DegradeKind::NotInstalled, "{reason}");
+        let loaded =
+            std::fs::read_to_string(&marker).expect("the subdirectory's typescript was loaded");
+        assert!(
+            Path::new(loaded.trim()).starts_with(&stub),
+            "tsindex must load the compiler from frontend/node_modules, loaded {loaded}"
+        );
+        assert!(
+            reason.contains(&format!("--prefix {} ", install.display())),
+            "{reason}"
         );
     }
 

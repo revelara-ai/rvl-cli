@@ -226,7 +226,7 @@ pub fn inventory(root: &Path) -> RepoStructure {
     }
 
     acc.workflows.sort_by(|a, b| a.0.cmp(&b.0));
-    sast::github(&acc.workflows, &acc.golangci, &mut acc.sast);
+    sast::github(root, &acc.workflows, &acc.golangci, &mut acc.sast);
     acc.sast.other_ci.sort();
     acc.servers.sort();
     resolve_lockfiles(root, &mut acc.manifests);

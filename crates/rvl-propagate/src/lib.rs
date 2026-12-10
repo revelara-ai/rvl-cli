@@ -1240,6 +1240,10 @@ fn judge(
     }
 }
 
+/// The control every call-site violation this crate decides checks: each one
+/// says the call has no bound in time. A class judgment may name another.
+pub const CONTROL: &str = "RC-019";
+
 pub fn propagate_all(
     sites: &[Site],
     specs: &SpecCache,
