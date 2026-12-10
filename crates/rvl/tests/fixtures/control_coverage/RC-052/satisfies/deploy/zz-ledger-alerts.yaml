@@ -1,6 +1,8 @@
-# coverage fixture: zz-ledger pages when lookups stall
+# coverage fixture: zz-ledger pages when lookups slow down or fail
 groups:
   - name: zz-ledger
     rules:
-      - alert: ZzLedgerStalled
-        expr: rate(zz_ledger_lookups_total[37m]) == 0
+      - alert: ZzLedgerSlowLookups
+        expr: histogram_quantile(0.97, rate(zz_ledger_lookup_duration_seconds_bucket[13m])) > 2.3
+      - alert: ZzLedgerLookupErrors
+        expr: rate(zz_ledger_lookup_errors_total[13m]) / rate(zz_ledger_lookups_total[13m]) > 0.041
