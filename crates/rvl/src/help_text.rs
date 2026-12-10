@@ -133,10 +133,10 @@ fn scan_help_lists_every_exit_code() {
         .to_string();
     for code in [
         "0 = clean",
-        "1 = ",
+        "1 = the scan could not complete",
         "2 = usage error",
-        "3 = BLOCKING",
-        "4 = ",
+        "3 = BLOCKING findings remain",
+        "4 = an `--incremental` scan read no code site or ran out of scan budget",
     ] {
         assert!(
             scan.contains(code),
