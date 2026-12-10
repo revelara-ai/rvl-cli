@@ -31,7 +31,7 @@
 //! Privacy: the facts are paths, tokens and backend types, never file text.
 
 use crate::error_reporting::MAX_PATHS;
-use crate::inventory::{read_capped, rel, SKIP_DIRS};
+use crate::inventory::{read_capped, rel};
 use crate::{RepoStructure, StructureFinding};
 use rvl_config::non_production;
 use rvl_core::Verdict;
@@ -213,44 +213,35 @@ pub fn terraform_state(root: &Path) -> TerraformStateFacts {
     let mut states = Vec::new();
     let mut external = Vec::new();
     let mut orchestration = BTreeSet::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) && !CACHE_DIRS.contains(&name.as_str()) {
-                    stack.push(entry.path());
-                }
-                continue;
-            }
-            if !ft.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let rp = rel(root, &path);
-            let ext = Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if ORCHESTRATION_FILES.contains(&name.as_str()) {
-                orchestration.insert(rp.clone());
-            }
-            if ext == "tf" {
-                tf.entry(parent(&rp).to_string())
-                    .or_default()
-                    .push(read_capped(&path));
-            } else if name.ends_with(".tfstate") || name.ends_with(".tfstate.backup") {
-                states.push((rp, path));
-            } else if EXTERNAL_EXTS.contains(&ext.as_str()) || MAKEFILES.contains(&name.as_str()) {
-                external.push((rp, path));
-            }
+    for path in rvl_core::walk::walker(root)
+        .prune(|d| {
+            d.file_name()
+                .is_some_and(|n| CACHE_DIRS.contains(&n.to_string_lossy().as_ref()))
+        })
+        .files()
+    {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let rp = rel(root, &path);
+        let ext = Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ORCHESTRATION_FILES.contains(&name.as_str()) {
+            orchestration.insert(rp.clone());
+        }
+        if ext == "tf" {
+            tf.entry(parent(&rp).to_string())
+                .or_default()
+                .push(read_capped(&path));
+        } else if name.ends_with(".tfstate") || name.ends_with(".tfstate.backup") {
+            states.push((rp, path));
+        } else if EXTERNAL_EXTS.contains(&ext.as_str()) || MAKEFILES.contains(&name.as_str()) {
+            external.push((rp, path));
         }
     }
     let tf_files = tf.values().map(|files| files.len() as u32).sum();

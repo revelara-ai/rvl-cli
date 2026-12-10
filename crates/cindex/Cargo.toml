@@ -11,6 +11,8 @@ description = "C/C++ retriever helper for rvl (libclang C API, runtime-loaded)"
 anyhow = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+# The shared scan-root walk, so cindex reads the files every lane reads.
+rvl-core = { path = "../rvl-core" }
 # The engine pin: the libclang C API, never LibTooling. The
 # `runtime` feature dlopens libclang at process start, so the WORKSPACE builds
 # on machines with no libclang installed; only running a retrieval needs the

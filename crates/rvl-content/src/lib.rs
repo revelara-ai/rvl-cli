@@ -442,25 +442,6 @@ pub fn scan_bytes(rel_path: &str, content: &str) -> Vec<ContentFinding> {
     out
 }
 
-/// Directories never worth descending into: VCS metadata, vendored and build
-/// output. A secret in vendored third-party code is that project's leak, not
-/// this repo's.
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "vendor",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-    ".next",
-    ".terraform",
-    ".idea",
-    ".vscode",
-];
-
 /// Machine-generated dependency lockfiles: hashes in them are checksums, not
 /// credentials, and they are the classic entropy-rule false positive.
 const SKIP_FILES: &[&str] = &[
@@ -522,32 +503,11 @@ fn looks_binary(bytes: &[u8]) -> bool {
 /// (file, line, rule) so output is deterministic.
 pub fn scan_root(root: &Path) -> Vec<ContentFinding> {
     let mut out = Vec::new();
-    // Honor .gitignore: a full-tree secret scan was blocking commits
-    // on gitignored .env / debug material, which git never commits — a false
-    // gate that reads as a scary leak on the first run. The `ignore` walker
-    // applies .gitignore / .git/info/exclude / parent ignores and treats a
-    // nested .git as its own repo boundary. Two deliberate settings:
-    //   - git_global(false): the user's global gitignore is machine-specific
-    //     and would make a scan's output depend on who ran it.
-    // SKIP_DIRS stays as a belt-and-suspenders filter for trees that do not
-    // gitignore node_modules/target/vendor.
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(false)
-        .parents(true)
-        .require_git(false)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !SKIP_DIRS.contains(&name.as_ref())
-        })
-        .build();
-    for entry in walker.flatten() {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = entry.path();
+    // The shared walk honors .gitignore: a full-tree secret scan was
+    // blocking commits on gitignored .env / debug material, which git never
+    // commits, a false gate that reads as a scary leak on the first run.
+    for path in rvl_core::walk::files(root) {
+        let path = path.as_path();
         if !scannable(path) {
             continue;
         }

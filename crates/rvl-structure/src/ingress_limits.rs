@@ -40,7 +40,7 @@
 
 use crate::error_reporting::MAX_PATHS;
 use crate::evidence::not_evidence;
-use crate::inventory::{read_capped, rel, SKIP_DIRS};
+use crate::inventory::{read_capped, rel};
 use crate::repo_kind::{
     dockerfile_serves, in_service_code, is_source, k8s_workload, not_the_repo, LISTENERS,
 };
@@ -245,58 +245,49 @@ pub fn ingress_limits(root: &Path) -> IngressLimitsFacts {
     let mut unix = 0usize;
     let mut deploy = BTreeSet::new();
     let mut limiters = Limiters::default();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    for path in rvl_core::walk::walker(root)
+        .prune(|d| {
+            d.file_name()
+                .is_some_and(|n| not_the_repo(&n.to_string_lossy()))
+        })
+        .files()
+    {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let rp = rel(root, &path);
+        let ext = Path::new(&name)
+            .extension()
+            .and_then(|x| x.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let reads = READ_EXTS.contains(&ext.as_str());
+        let manifest = is_manifest(&name, &ext);
+        if !reads && !manifest {
             continue;
-        };
-        for e in entries.flatten() {
-            let Ok(ft) = e.file_type() else {
-                continue;
-            };
-            let name = e.file_name().to_string_lossy().into_owned();
-            if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) && !not_the_repo(&name) {
-                    stack.push(e.path());
-                }
-                continue;
+        }
+        let text = read_capped(&path);
+        if not_evidence(&rp, &name, &text).is_some() || !deployed(&rp) {
+            continue;
+        }
+        if reads {
+            read_limiters(&rp, &ext, &text, &mut limiters);
+        }
+        if SCRAPE_ONLY
+            .iter()
+            .any(|t| rp.to_ascii_lowercase().contains(t))
+        {
+            continue;
+        }
+        if manifest && deploys(&name, &ext, &text) {
+            deploy.insert(rp);
+        } else if is_source(&ext) && reads && serves_clients(&ext, &text) {
+            if UNIX_SOCKET_MARKERS.iter().any(|m| text.contains(m)) {
+                unix += 1;
             }
-            if !ft.is_file() {
-                continue;
-            }
-            let path = e.path();
-            let rp = rel(root, &path);
-            let ext = Path::new(&name)
-                .extension()
-                .and_then(|x| x.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let reads = READ_EXTS.contains(&ext.as_str());
-            let manifest = is_manifest(&name, &ext);
-            if !reads && !manifest {
-                continue;
-            }
-            let text = read_capped(&path);
-            if not_evidence(&rp, &name, &text).is_some() || !deployed(&rp) {
-                continue;
-            }
-            if reads {
-                read_limiters(&rp, &ext, &text, &mut limiters);
-            }
-            if SCRAPE_ONLY
-                .iter()
-                .any(|t| rp.to_ascii_lowercase().contains(t))
-            {
-                continue;
-            }
-            if manifest && deploys(&name, &ext, &text) {
-                deploy.insert(rp);
-            } else if is_source(&ext) && reads && serves_clients(&ext, &text) {
-                if UNIX_SOCKET_MARKERS.iter().any(|m| text.contains(m)) {
-                    unix += 1;
-                }
-                entry.insert(rp);
-            }
+            entry.insert(rp);
         }
     }
     let unix_socket_only = !entry.is_empty() && unix == entry.len();

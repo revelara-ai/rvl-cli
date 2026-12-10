@@ -965,11 +965,9 @@ impl<'a> Repo<'a> {
         let patches = |text: &str| text.contains("driftDetection") && text.contains("patch");
         *self.drift_patched.get_or_init(|| match self.root {
             None => self.files.iter().any(|(_, text)| patches(text)),
-            Some(root) => crate::walk(root).flatten().any(|entry| {
-                let path = entry.path();
-                entry.file_type().is_some_and(|t| t.is_file())
-                    && path.extension().is_some_and(|x| x == "yaml" || x == "yml")
-                    && std::fs::read_to_string(path).is_ok_and(|text| patches(&text))
+            Some(root) => crate::walk(root).any(|path| {
+                path.extension().is_some_and(|x| x == "yaml" || x == "yml")
+                    && std::fs::read_to_string(&path).is_ok_and(|text| patches(&text))
             }),
         })
     }

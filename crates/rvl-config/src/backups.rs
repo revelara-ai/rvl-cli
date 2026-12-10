@@ -395,12 +395,7 @@ struct Mentions {
 impl<'a> Repo<'a> {
     pub(crate) fn read(root: &'a Path) -> Self {
         let mut files: Vec<(String, PathBuf)> = crate::walk(root)
-            .flatten()
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .map(|e| {
-                let path = e.into_path();
-                (crate::repo_relative(root, &path), path)
-            })
+            .map(|path| (crate::repo_relative(root, &path), path))
             .collect();
         files.sort();
         let mut repo = Repo {

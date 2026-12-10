@@ -64,11 +64,8 @@ impl LockedVersions {
     /// over the config lane's walk (gitignored and vendored trees left out).
     pub fn read(root: &Path) -> Self {
         let mut out = LockedVersions::default();
-        for entry in crate::walk(root).flatten() {
-            if !entry.file_type().is_some_and(|t| t.is_file()) {
-                continue;
-            }
-            let path = entry.path();
+        for path in crate::walk(root) {
+            let path = path.as_path();
             let rel = path
                 .strip_prefix(root)
                 .unwrap_or(path)

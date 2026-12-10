@@ -21,7 +21,8 @@
 //! never source text.
 
 use crate::evidence::{documentation_dir, test_dir};
-use crate::inventory::{read_capped, rel, SKIP_DIRS};
+use crate::inventory::{read_capped, rel};
+use rvl_core::walk::SKIP_DIRS;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -287,35 +288,30 @@ pub fn repo_kind(root: &Path) -> RepoKindFacts {
         ..Default::default()
     };
     readme_markers(root, &mut s);
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            s.complete = false;
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                s.complete = false;
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let lower = name.to_ascii_lowercase();
-            if ft.is_dir() {
-                if SKIP_DIRS.contains(&name.as_str())
-                    || not_the_repo(&lower)
-                    || RUN_BY_HAND.contains(&lower.as_str())
-                {
-                    continue;
-                }
-                if TOOL_DIRS.contains(&lower.as_str()) {
-                    note(&mut s.tool, "payload directory", &rel(root, &entry.path()));
-                }
-                stack.push(entry.path());
-            } else if ft.is_file() {
-                file(root, &entry.path(), &name, &mut s);
-            }
+    let mut walk = rvl_core::walk::walker(root)
+        .prune(|d| {
+            let lower = d
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_ascii_lowercase();
+            not_the_repo(&lower) || RUN_BY_HAND.contains(&lower.as_str())
+        })
+        .entries();
+    for entry in walk.by_ref() {
+        let name = entry
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if !entry.is_dir {
+            file(root, &entry.path, &name, &mut s);
+        } else if TOOL_DIRS.contains(&name.to_ascii_lowercase().as_str()) {
+            note(&mut s.tool, "payload directory", &rel(root, &entry.path));
         }
     }
+    s.complete &= walk.complete();
     decide(s)
 }
 

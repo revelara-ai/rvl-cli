@@ -205,11 +205,8 @@ impl Carriers {
     fn read(root: &Path, files: &[(String, String)]) -> Self {
         let mut carriers = Carriers::default();
         let mut referrers = Vec::new();
-        for entry in crate::walk(root).flatten() {
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
-            }
-            let rel = crate::repo_relative(root, entry.path());
+        for path in crate::walk(root) {
+            let rel = crate::repo_relative(root, &path);
             let (dir, name) = rel.rsplit_once('/').unwrap_or(("", &rel));
             let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
             let yaml = matches!(ext, "yml" | "yaml");
@@ -221,11 +218,9 @@ impl Carriers {
             }
             let template = dir.split('/').any(|seg| seg == "templates");
             if (yaml || template)
-                && entry
-                    .metadata()
-                    .is_ok_and(|m| m.len() <= MAX_REFERRER_BYTES)
+                && std::fs::metadata(&path).is_ok_and(|m| m.len() <= MAX_REFERRER_BYTES)
             {
-                referrers.push((rel.clone(), entry.into_path(), template));
+                referrers.push((rel.clone(), path, template));
             }
         }
         let wanted: BTreeSet<&str> = files

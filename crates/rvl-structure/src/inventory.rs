@@ -17,24 +17,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-/// Directories never worth descending into: vendored deps and build output.
-/// A vendored dependency's tests must not satisfy the repo's own controls.
-pub(crate) const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "vendor",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "dist",
-    "build",
-    ".tox",
-    ".mypy_cache",
-    ".next",
-    ".cache",
-];
-
 /// Directory names that carry the integration/e2e test convention.
 const INTEGRATION_DIRS: &[&str] = &[
     "integration",
@@ -184,9 +166,10 @@ impl Acc {
     }
 }
 
-/// Inventory the repository at `root`. Bounded single walk that skips
-/// vendored/build directories, then [`repo_kind::repo_kind`]'s own walk for
-/// the repository's kind.
+/// Inventory the repository at `root` in the shared walk
+/// ([`rvl_core::walk`]): a vendored dependency's tests must not satisfy the
+/// repo's own controls. Then [`repo_kind::repo_kind`]'s own walk for the
+/// repository's kind.
 pub fn inventory(root: &Path) -> RepoStructure {
     let mut acc = Acc {
         walk_complete: true,
@@ -194,36 +177,25 @@ pub fn inventory(root: &Path) -> RepoStructure {
         repo_token: non_production::root_token(root),
         ..Default::default()
     };
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let entries = match std::fs::read_dir(&dir) {
-            Ok(e) => e,
-            Err(_) => {
-                // An unreadable directory truncates the walk: reasoning from
-                // absence is no longer licensed (mirrors Provenance::complete).
-                acc.walk_complete = false;
-                continue;
+    let mut walk = rvl_core::walk::walker(root).entries();
+    for entry in walk.by_ref() {
+        let name = entry
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if entry.is_dir {
+            if RUNBOOK_DIRS.contains(&name.to_ascii_lowercase().as_str()) {
+                acc.runbooks.insert(rel(root, &entry.path));
             }
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                acc.walk_complete = false;
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if ft.is_dir() {
-                if SKIP_DIRS.contains(&name.as_str()) {
-                    continue;
-                }
-                if RUNBOOK_DIRS.contains(&name.to_ascii_lowercase().as_str()) {
-                    acc.runbooks.insert(rel(root, &entry.path()));
-                }
-                stack.push(entry.path());
-            } else if ft.is_file() {
-                classify_file(root, &entry.path(), &name, &mut acc);
-            }
+        } else {
+            classify_file(root, &entry.path, &name, &mut acc);
         }
     }
+    // An unreadable directory truncates the walk: reasoning from absence is
+    // no longer licensed (mirrors Provenance::complete).
+    acc.walk_complete &= walk.complete();
 
     acc.workflows.sort_by(|a, b| a.0.cmp(&b.0));
     sast::github(root, &acc.workflows, &acc.golangci, &mut acc.sast);

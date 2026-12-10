@@ -1393,9 +1393,6 @@ struct ResolvedHelper {
     source: String,
 }
 
-/// Directory names never worth descending into during language detection.
-const SKIP_DIRS: &[&str] = &[".git", "node_modules", "target", "vendor", "__pycache__"];
-
 /// A TypeScript declaration file (`*.d.ts`) is types-only, not scannable source.
 /// Its extension is still `ts`, so it must be filtered by name, not extension.
 fn is_declaration_ts(path: &Path) -> bool {
@@ -1456,36 +1453,18 @@ const UNSUPPORTED_SOURCE_EXTS: &[(&str, &str)] = &[
 /// Count files whose extension names a language with no retriever, so the scan
 /// can say "seen, and nothing here reads it" instead of staying silent.
 ///
-/// Bounded exactly like `walk_for_sources`: same skip list, and it stops
+/// Bounded exactly like `walk_for_sources`: the same shared walk, and it stops
 /// counting a language at a cap because the number only has to establish
 /// PRESENCE and prevalence, never precision.
 fn detect_unsupported(root: &Path) -> Vec<(String, usize)> {
     const CAP: usize = 5000;
     let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let path = entry.path();
-            if ft.is_dir() {
-                let name = entry.file_name();
-                if !SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
-                    stack.push(path);
-                }
-                continue;
-            }
-            if !ft.is_file() {
-                continue;
-            }
-            if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                if let Some((_, disp)) = UNSUPPORTED_SOURCE_EXTS.iter().find(|(e, _)| *e == ext) {
-                    let c = counts.entry(*disp).or_insert(0);
-                    if *c < CAP {
-                        *c += 1;
-                    }
+    for path in rvl_core::walk::walker(root).files() {
+        if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+            if let Some((_, disp)) = UNSUPPORTED_SOURCE_EXTS.iter().find(|(e, _)| *e == ext) {
+                let c = counts.entry(*disp).or_insert(0);
+                if *c < CAP {
+                    *c += 1;
                 }
             }
         }
@@ -1543,9 +1522,9 @@ fn detect_languages(root: &Path) -> Vec<Lang> {
 }
 
 /// Bounded directory walk: sets `go`/`py`/`rs`/`ts`/`cs`/`java`/`cc` when a
-/// matching source file is seen, and stops early once all are found. Skips
-/// `.git`, `node_modules`, `target`, `vendor`, `__pycache__` so a big
-/// checkout does not turn detection into a full-tree crawl.
+/// matching source file is seen, and stops early once all are found. The
+/// shared walk ([`rvl_core::walk`]) skips gitignored, vendored and build
+/// trees, so a big checkout does not turn detection into a full-tree crawl.
 #[allow(clippy::too_many_arguments)]
 fn walk_for_sources(
     root: &Path,
@@ -1557,38 +1536,23 @@ fn walk_for_sources(
     java: &mut bool,
     cc: &mut bool,
 ) {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    for path in rvl_core::walk::walker(root).files() {
         if *go && *py && *rs && *ts && *cs && *java && *cc {
             return;
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() {
-                let name = entry.file_name();
-                if !SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
-                    stack.push(entry.path());
-                }
-            } else if ft.is_file() {
-                let path = entry.path();
-                match path.extension().and_then(|e| e.to_str()) {
-                    Some("go") => *go = true,
-                    Some("py") => *py = true,
-                    Some("rs") => *rs = true,
-                    // JavaScript detects the same lane as TypeScript:
-                    // tsindex reads both, and excluding .js here
-                    // meant a plain-JS backend was never even offered to it.
-                    Some("ts" | "tsx") if !is_declaration_ts(&path) => *ts = true,
-                    Some("js" | "jsx" | "mjs" | "cjs") => *ts = true,
-                    Some("cs" | "csproj" | "sln") => *cs = true,
-                    Some("java") => *java = true,
-                    Some("c" | "cc" | "cpp" | "cxx") => *cc = true,
-                    _ => {}
-                }
-            }
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("go") => *go = true,
+            Some("py") => *py = true,
+            Some("rs") => *rs = true,
+            // JavaScript detects the same lane as TypeScript:
+            // tsindex reads both, and excluding .js here
+            // meant a plain-JS backend was never even offered to it.
+            Some("ts" | "tsx") if !is_declaration_ts(&path) => *ts = true,
+            Some("js" | "jsx" | "mjs" | "cjs") => *ts = true,
+            Some("cs" | "csproj" | "sln") => *cs = true,
+            Some("java") => *java = true,
+            Some("c" | "cc" | "cpp" | "cxx") => *cc = true,
+            _ => {}
         }
     }
 }
@@ -1614,34 +1578,14 @@ fn language_source_exts(lang: Lang) -> &'static [&'static str] {
 /// incidental — a helper we cannot run for real code must still fail loudly.
 fn language_is_incidental(root: &Path, lang: Lang) -> bool {
     let exts = language_source_exts(lang);
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let path = entry.path();
-            if ft.is_dir() {
-                let name = entry.file_name();
-                if !SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
-                    stack.push(path);
-                }
-            } else if ft.is_file()
-                && path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .is_some_and(|e| exts.contains(&e))
-            {
-                let rel = path
-                    .strip_prefix(root)
-                    .unwrap_or(&path)
-                    .to_string_lossy()
-                    .replace('\\', "/");
-                if rvl_core::scope_of(&rel) == rvl_core::ScopeClass::Runtime {
-                    return false; // a real production file — not incidental
-                }
-            }
+    for path in rvl_core::walk::walker(root).files() {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| exts.contains(&e))
+            && rvl_core::scope_of(&repo_relative(root, &path)) == rvl_core::ScopeClass::Runtime
+        {
+            return false; // a real production file — not incidental
         }
     }
     // No production source found: marker-only, or all non-production.
@@ -1702,37 +1646,18 @@ fn lang_evidenced_by(path: &Path) -> Option<Lang> {
 fn test_material_only_languages(root: &Path, langs: &[Lang]) -> Vec<(Lang, usize)> {
     // Per detected language: (really present, files seen in test material).
     let mut seen: Vec<(bool, usize)> = vec![(false, 0); langs.len()];
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    for path in rvl_core::walk::walker(root).files() {
         if seen.iter().all(|(present, _)| *present) {
             return Vec::new();
         }
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+        let Some(i) = lang_evidenced_by(&path).and_then(|l| langs.iter().position(|x| *x == l))
+        else {
             continue;
         };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let path = entry.path();
-            if ft.is_dir() {
-                let name = entry.file_name();
-                if !SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
-                    stack.push(path);
-                }
-                continue;
-            }
-            if !ft.is_file() {
-                continue;
-            }
-            let Some(i) = lang_evidenced_by(&path).and_then(|l| langs.iter().position(|x| *x == l))
-            else {
-                continue;
-            };
-            if rvl_core::scope_of(&repo_relative(root, &path)) == rvl_core::ScopeClass::TestSupport
-            {
-                seen[i].1 += 1;
-            } else {
-                seen[i].0 = true;
-            }
+        if rvl_core::scope_of(&repo_relative(root, &path)) == rvl_core::ScopeClass::TestSupport {
+            seen[i].1 += 1;
+        } else {
+            seen[i].0 = true;
         }
     }
     if !seen.iter().any(|(present, _)| *present) {
@@ -2696,28 +2621,11 @@ fn node_path_for(root: &Path) -> std::ffi::OsString {
 /// trees the scan skips: a `tsconfig.json` inside `node_modules` belongs to a
 /// dependency, not to the project.
 fn typescript_project_dirs(root: &Path) -> Vec<PathBuf> {
-    let mut found = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if !ft.is_dir() {
-                continue;
-            }
-            let name = entry.file_name();
-            if SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
-                continue;
-            }
-            let path = entry.path();
-            if path.join("tsconfig.json").is_file() {
-                found.push(path.clone());
-            }
-            stack.push(path);
-        }
-    }
+    let mut found: Vec<PathBuf> = rvl_core::walk::walker(root)
+        .entries()
+        .filter(|e| e.is_dir && e.path.join("tsconfig.json").is_file())
+        .map(|e| e.path)
+        .collect();
     found.sort();
     found
 }
@@ -2902,7 +2810,7 @@ fn snapshot_name(path: &Path) -> String {
 /// Fail loudly when the scan target cannot be READ, so that an empty walk can
 /// safely be read as "nothing here".
 ///
-/// The source walks below tolerate `read_dir` failures on purpose: one
+/// The source walks below pass over unreadable directories on purpose: one
 /// unreadable vendored directory must not abort a whole scan. That tolerance
 /// means a target that does not exist, is a file rather than a tree, or is
 /// mode-000 produces exactly the same empty result as a docs-only repository.
@@ -2928,36 +2836,19 @@ fn ensure_scannable_root(path: &Path) -> anyhow::Result<()> {
 }
 
 /// Collect the candidate source files (`*.go` / `*.py` / `*.ts` / `*.cs`)
-/// under `root` for the incremental hash-gate, using the same bounded,
-/// vendored-dir-skipping walk `detect_languages` relies on. Paths are
+/// under `root` for the incremental hash-gate, using the same shared walk
+/// `detect_languages` relies on. Paths are
 /// `root`-prefixed so they hash directly and strip cleanly back to the
 /// repo-relative form the helpers emit.
 fn walk_source_files(root: &Path) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_dir() {
-                let name = entry.file_name();
-                if !SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
-                    stack.push(entry.path());
-                }
-            } else if ft.is_file() {
-                let path = entry.path();
-                match path.extension().and_then(|e| e.to_str()) {
-                    Some("go" | "py" | "rs" | "cs" | "java" | "c" | "cc" | "cpp" | "cxx") => {
-                        out.push(path)
-                    }
-                    Some("ts" | "tsx") if !is_declaration_ts(&path) => out.push(path),
-                    _ => {}
-                }
-            }
-        }
-    }
+    let mut out: Vec<PathBuf> = rvl_core::walk::walker(root)
+        .files()
+        .filter(|path| match path.extension().and_then(|e| e.to_str()) {
+            Some("go" | "py" | "rs" | "cs" | "java" | "c" | "cc" | "cpp" | "cxx") => true,
+            Some("ts" | "tsx") => !is_declaration_ts(path),
+            _ => false,
+        })
+        .collect();
     out.sort();
     out
 }

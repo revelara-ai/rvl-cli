@@ -112,11 +112,8 @@ impl RepoFacts {
     /// Read the facts from every file the config lane walks under `root`.
     pub fn read(root: &Path) -> Self {
         let mut facts = RepoFacts::default();
-        for entry in crate::walk(root).flatten() {
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
-            }
-            let rel = crate::repo_relative(root, entry.path());
+        for path in crate::walk(root) {
+            let rel = crate::repo_relative(root, &path);
             let name = rel.rsplit('/').next().unwrap_or(&rel);
             let ext = name.rsplit_once('.').map_or("", |(_, ext)| ext);
             let yaml = matches!(ext, "yml" | "yaml");
@@ -127,10 +124,10 @@ impl RepoFacts {
             if !(yaml || kustomization || TEMPLATE_EXTENSIONS.contains(&ext)) {
                 continue;
             }
-            if entry.metadata().is_ok_and(|m| m.len() > MAX_CONFIG_BYTES) {
+            if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_CONFIG_BYTES) {
                 continue;
             }
-            let Ok(text) = std::fs::read_to_string(entry.path()) else {
+            let Ok(text) = std::fs::read_to_string(&path) else {
                 continue;
             };
             if TEMPLATE_EXTENSIONS.contains(&ext) {
