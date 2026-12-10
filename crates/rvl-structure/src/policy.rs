@@ -31,8 +31,8 @@
 //! - `repo.other-policies`: the policies read that require neither.
 //! - `engine_paths`: config files that name a policy engine.
 //!
-//! Only configuration counts as evidence ([`evidence`]): documentation,
-//! tests and fixtures, samples, API descriptions and JSON data never do.
+//! Only a file the shared rule lets count ([`crate::evidence`]) is
+//! evidence that a policy is in place.
 //!
 //! DECISION ([`evaluate_policy_as_code`], [`evaluate_approved_registry`])
 //! runs on a completely walked repository that delivers workloads and is not
@@ -45,6 +45,7 @@
 //! file text.
 
 use crate::error_reporting::MAX_PATHS;
+use crate::evidence::{not_evidence, NotEvidence};
 use crate::inventory::{read_capped, rel, SKIP_DIRS};
 use crate::{RepoStructure, StructureFinding};
 use rvl_config::non_production;
@@ -345,7 +346,8 @@ pub fn policy(root: &Path) -> PolicyFacts {
                 continue;
             }
             let text = read_capped(&path);
-            let counts = evidence(&rp);
+            let excluded = not_evidence(&rp, &name, &text);
+            let counts = excluded.is_none();
             if ext == "rego" && counts {
                 pending.rego.push((rp.clone(), text.clone()));
             }
@@ -383,7 +385,7 @@ pub fn policy(root: &Path) -> PolicyFacts {
                     }
                 }
             }
-            if vendored || lock_file(&name) || text.contains('\0') {
+            if vendored || excluded == Some(NotEvidence::LockFile) || text.contains('\0') {
                 continue;
             }
             let lower = text.to_lowercase();
@@ -427,20 +429,6 @@ fn production(rp: &str) -> bool {
         })
 }
 
-/// Whether a file named `name` is a dependency lock file: its text names
-/// packages, not what the repository configures.
-fn lock_file(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(".lock")
-        || lower.ends_with(".lockb")
-        || lower.ends_with(".lockfile")
-        || lower.ends_with("-lock.json")
-        || lower.ends_with("-lock.yaml")
-        || lower.ends_with(".lock.hcl")
-        || lower.ends_with(".lock.json")
-        || matches!(lower.as_str(), "go.sum" | "npm-shrinkwrap.json")
-}
-
 /// The YAML documents of `text`, split on `---` lines.
 fn documents(text: &str) -> impl Iterator<Item = &str> {
     let mut docs = Vec::new();
@@ -472,63 +460,6 @@ fn admission_policy(kind: &str, api_version: &str) -> bool {
     POLICY_KINDS.contains(&kind)
         || (kind == "Policy" && api_version.starts_with("kyverno.io/"))
         || (!kind.is_empty() && api_version.starts_with("constraints.gatekeeper.sh/"))
-}
-
-/// Path tokens, lowercased, of documentation, tests and fixtures, samples
-/// and API descriptions: a policy there is not evidence that one is in place.
-const NON_EVIDENCE_TOKENS: &[&str] = &[
-    "docs",
-    "doc",
-    "documentation",
-    "book",
-    "wiki",
-    "website",
-    "test",
-    "tests",
-    "testing",
-    "testdata",
-    "e2e",
-    "fixture",
-    "fixtures",
-    "mock",
-    "mocks",
-    "fake",
-    "golden",
-    "example",
-    "examples",
-    "sample",
-    "samples",
-    "demo",
-    "demos",
-    "tutorial",
-    "tutorials",
-    "snippet",
-    "snippets",
-    "openapi",
-    "swagger",
-    "schema",
-    "schemas",
-    "jsonschema",
-];
-
-/// Extensions of documentation and data files, lowercased.
-const NON_EVIDENCE_EXTENSIONS: &[&str] = &[
-    "md", "markdown", "mdx", "rst", "adoc", "txt", "html", "htm", "json",
-];
-
-/// Whether the file at repo-relative `rp` can be evidence that a policy is
-/// in place: configuration or code, not documentation, a test or fixture, a
-/// sample, an API description or JSON data.
-fn evidence(rp: &str) -> bool {
-    let ext = rp
-        .rsplit_once('.')
-        .map_or("", |(_, e)| e)
-        .to_ascii_lowercase();
-    !NON_EVIDENCE_EXTENSIONS.contains(&ext.as_str())
-        && !rp.split('/').any(|seg| {
-            seg.split(|c: char| !c.is_alphanumeric())
-                .any(|t| NON_EVIDENCE_TOKENS.contains(&t.to_lowercase().as_str()))
-        })
 }
 
 /// Whether the file at repo-relative `rp` is a CI pipeline definition.
@@ -2199,7 +2130,7 @@ mod tests {
     }
 
     #[test]
-    fn markers_take_any_separator_and_skip_lock_files() {
+    fn markers_take_any_separator() {
         for text in [
             "allowed_repos",
             "allowed repos",
@@ -2211,14 +2142,5 @@ mod tests {
         for text in ["imagepullpolicy: always", "registry: ghcr.io"] {
             assert!(!holds(text, REGISTRY_MARKERS), "{text}");
         }
-        for name in [
-            "Cargo.lock",
-            "package-lock.json",
-            "go.sum",
-            ".terraform.lock.hcl",
-        ] {
-            assert!(lock_file(name), "{name}");
-        }
-        assert!(!lock_file("values.yaml"));
     }
 }

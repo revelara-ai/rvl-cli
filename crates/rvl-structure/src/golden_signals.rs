@@ -14,8 +14,8 @@
 //! - `alerting_files`: alert rule files in a production path: the files the
 //!   Prometheus rule retriever claims (rule groups, sloth SLOs), rule
 //!   resources, Kubernetes alerting resources ([`ALERT_KINDS`]) and
-//!   Terraform alerting resources ([`TF_ALERT_RESOURCES`]). Documentation,
-//!   tests, examples and API descriptions are not alert rules.
+//!   Terraform alerting resources ([`TF_ALERT_RESOURCES`]). A file the
+//!   shared rule ([`crate::evidence`]) holds is not evidence is not read.
 //! - `latency`, `errors`, `traffic`, `saturation`: per golden signal, the
 //!   alert settings that watch it, as a path and the name of the setting
 //!   read ([`signals`]). A sloth SLO, and a burn-rate alert on an SLI,
@@ -37,6 +37,7 @@
 //! text.
 
 use crate::error_reporting::MAX_PATHS;
+use crate::evidence::not_evidence;
 use crate::inventory::{read_capped, rel, SKIP_DIRS};
 use crate::repo_kind::{in_service_code, is_source, is_test_source, k8s_workload};
 use crate::{RepoStructure, StructureFinding};
@@ -303,10 +304,10 @@ pub fn golden_signals(root: &Path) -> GoldenSignalsFacts {
                 .to_ascii_lowercase();
             let yaml = matches!(ext.as_str(), "yaml" | "yml");
             if yaml || ext == "tf" {
-                if !production(&rp) {
+                let text = read_capped(&path);
+                if !production(&rp, &name, &text) {
                     continue;
                 }
-                let text = read_capped(&path);
                 let read = if yaml {
                     yaml_alerts(&rp, &text)
                 } else {
@@ -352,10 +353,11 @@ pub fn golden_signals(root: &Path) -> GoldenSignalsFacts {
     }
 }
 
-/// Whether a config file at repo-relative `rp` is in a production path: no
-/// shared non-production token and no benchmark directory.
-fn production(rp: &str) -> bool {
-    if non_production::path_token(rp).is_some() {
+/// Whether the config file at repo-relative `rp`, named `name`, with
+/// `text`, is evidence by the shared rule ([`not_evidence`]) and in no
+/// benchmark directory.
+fn production(rp: &str, name: &str, text: &str) -> bool {
+    if not_evidence(rp, name, text).is_some() {
         return false;
     }
     let mut dirs: Vec<&str> = rp.split('/').collect();
@@ -445,16 +447,6 @@ fn templated(text: &str) -> bool {
     text.contains("{{-") || text.contains(".Values") || text.contains(".Release")
 }
 
-/// Whether YAML `text` is an API description (OpenAPI, Swagger, JSON
-/// Schema): it may describe alert rules, it declares none.
-fn api_description(text: &str) -> bool {
-    text.lines().any(|l| {
-        ["openapi:", "swagger:", "$schema:", "\"$schema\":"]
-            .iter()
-            .any(|k| l.starts_with(k))
-    })
-}
-
 /// The (API group, kind) of a manifest document.
 fn group_kind(doc: &Value) -> (&str, &str) {
     let s = |k: &str| doc.get(k).and_then(Value::as_str).unwrap_or("");
@@ -482,9 +474,6 @@ fn templated_rules(text: &str) -> bool {
 /// groups and sloth SLOs, rule resources, and Kubernetes alerting resources.
 fn yaml_alerts(rp: &str, text: &str) -> AlertRead {
     let mut read = AlertRead::default();
-    if api_description(text) {
-        return read;
-    }
     if templated(text) {
         read.rules = templated_rules(text);
         read.unread = read.rules;

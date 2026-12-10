@@ -21,8 +21,8 @@
 //!   Terraform check resource ([`CHECK_RESOURCES`]), a Kubernetes uptime
 //!   check resource, a Gatus endpoint, a Checkly constructs file, and a
 //!   GitHub Actions workflow that runs `curl` or `wget` on a `schedule`.
-//!   Documentation, JSON data, fixtures and API description files (OpenAPI,
-//!   JSON Schema) are never read as a check. The target of each check is
+//!   A file the shared rule ([`crate::evidence`]) holds is not evidence is
+//!   never read as a check, save one in a `canary` path. The target of each check is
 //!   read: a file with a check on an HTTP(S) target is listed by its kind
 //!   (`blackbox_jobs`, `probe_resources`, `check_resources`,
 //!   `scheduled_probes`); else a file with a check whose target is a
@@ -42,6 +42,7 @@
 //! text.
 
 use crate::error_reporting::MAX_PATHS;
+use crate::evidence::{not_evidence, NotEvidence};
 use crate::inventory::{read_capped, rel, SKIP_DIRS};
 use crate::{RepoStructure, StructureFinding};
 use rvl_config::non_production;
@@ -354,13 +355,16 @@ pub fn synthetic_monitoring(root: &Path) -> SyntheticMonitoringFacts {
             }
             let path = entry.path();
             let rp = rel(root, &path);
-            let (stem, ext) = name.rsplit_once('.').unwrap_or((&name, ""));
+            let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
             let ext = ext.to_ascii_lowercase();
-            if !CHECK_EXTS.contains(&ext.as_str()) || lock_file(stem) {
+            if !CHECK_EXTS.contains(&ext.as_str()) {
                 continue;
             }
             let text = read_capped(&path);
-            let production = non_production::path_token(&rp).is_none();
+            let excluded = not_evidence(&rp, &name, &text);
+            let production = excluded.is_none();
+            // `canary` names a synthetic canary as often as a release stage.
+            let check = production || excluded == Some(NotEvidence::NonProduction("canary"));
             match ext.as_str() {
                 "yaml" | "yml" if workflow_file(&rp) => {
                     if let Some(t) = scheduled_probe(&text) {
@@ -371,7 +375,7 @@ pub fn synthetic_monitoring(root: &Path) -> SyntheticMonitoringFacts {
                     if production && !text.contains("{{") && ingress_host(&text) {
                         ingress.insert(rp.clone());
                     }
-                    if check_path(&rp) {
+                    if check {
                         checks.add(&rp, &yaml_checks(&rp, &text));
                     }
                 }
@@ -379,7 +383,7 @@ pub fn synthetic_monitoring(root: &Path) -> SyntheticMonitoringFacts {
                     if production && !in_modules(&rp) && terraform_host(&text) {
                         terraform.insert(rp.clone());
                     }
-                    if check_path(&rp) {
+                    if check {
                         let found: Vec<_> = terraform_checks(&text)
                             .into_iter()
                             .map(|t| (Kind::Resource, t))
@@ -387,7 +391,7 @@ pub fn synthetic_monitoring(root: &Path) -> SyntheticMonitoringFacts {
                         checks.add(&rp, &found);
                     }
                 }
-                _ if check_path(&rp) => {
+                _ if check => {
                     if let Some(t) = checkly_check(&text) {
                         checks.add(&rp, &[(Kind::Resource, t)]);
                     }
@@ -408,20 +412,6 @@ pub fn synthetic_monitoring(root: &Path) -> SyntheticMonitoringFacts {
         other_checks: cap(checks.other),
         sample_repository: non_production::root_token(root).map(str::to_string),
     }
-}
-
-/// Whether a check at `rp` is read: no non-production token marks its path
-/// (documentation, tests, fixtures, examples), save `canary`, which names
-/// a synthetic canary as often as a release stage.
-fn check_path(rp: &str) -> bool {
-    !matches!(non_production::path_token(rp), Some(t) if t != "canary")
-}
-
-/// Whether a file stem names a dependency lock file (`package-lock`,
-/// `pnpm-lock`, `.terraform.lock`): generated, and full of package names.
-fn lock_file(stem: &str) -> bool {
-    let stem = stem.to_ascii_lowercase();
-    stem.ends_with("-lock") || stem.ends_with(".lock")
 }
 
 fn workflow_file(rp: &str) -> bool {
@@ -599,9 +589,6 @@ fn yaml_checks(rp: &str, text: &str) -> Vec<(Kind, Target)> {
     let mut out = Vec::new();
     // A parse error ends the stream: the deserializer does not resume past it.
     for doc in serde_yaml::Deserializer::from_str(text).map_while(|d| Value::deserialize(d).ok()) {
-        if api_description(&doc) {
-            continue;
-        }
         if let Some(t) = probe_resource(&doc) {
             out.push((Kind::Probe, t));
         }
@@ -619,14 +606,6 @@ fn yaml_checks(rp: &str, text: &str) -> Vec<(Kind, Target)> {
         );
     }
     out
-}
-
-/// Whether a YAML document is an API description (OpenAPI, Swagger,
-/// AsyncAPI) or a JSON Schema: it describes objects, it runs no check.
-fn api_description(doc: &Value) -> bool {
-    ["openapi", "swagger", "asyncapi", "$schema"]
-        .iter()
-        .any(|k| doc.get(k).is_some())
 }
 
 /// The string items of a YAML sequence.
