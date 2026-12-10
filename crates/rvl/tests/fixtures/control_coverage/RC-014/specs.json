@@ -1,0 +1,4 @@
+{"config_keys": [
+  {"format": "kubernetes", "key": "container.image.tag-mutable", "expect": {"kind": "equals", "value": "false"}, "confidence": 0.9, "control": "RC-014", "severity": "medium", "fix": "Point the image at a fixed version tag or a digest.", "rationale": "A floating tag means an old commit no longer brings back the old build."},
+  {"format": "kubernetes", "key": "workload.revision-history-limit", "expect": {"kind": "at_least", "value": 2}, "confidence": 0.9, "control": "RC-014", "severity": "medium", "fix": "Keep a few old ReplicaSets around for undo.", "rationale": "With almost no history kept there is nothing to roll back to."}
+]}

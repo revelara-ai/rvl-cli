@@ -1,0 +1,7 @@
+# coverage fixture: wombat-api PR check without any SAST step
+on: {pull_request: {}}
+jobs:
+  zz-lint:
+    steps:
+      - run: python -m compileall -q server.py
+    runs-on: ubuntu-latest

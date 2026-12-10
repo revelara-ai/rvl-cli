@@ -1,0 +1,5 @@
+# coverage fixture: svc-quokka, no admission policy beside it
+kind: Deployment
+metadata: {name: svc-quokka, namespace: ns-tarn}
+apiVersion: apps/v1
+spec: {replicas: 7}

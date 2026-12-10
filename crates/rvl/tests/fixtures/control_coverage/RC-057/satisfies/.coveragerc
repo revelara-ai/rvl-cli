@@ -1,0 +1,3 @@
+# coverage fixture: quokka sources measured
+[run]
+source = quokka

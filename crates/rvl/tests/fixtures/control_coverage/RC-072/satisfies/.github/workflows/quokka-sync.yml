@@ -1,0 +1,7 @@
+# coverage fixture: quokka-sync copies with no stored cloud key
+on: push
+jobs:
+  sync-quokka:
+    env: {QUOKKA_BUCKET: zz-quokka-37}
+    runs-on: ubuntu-latest
+    steps: [{run: ./bin/sync-quokka}]

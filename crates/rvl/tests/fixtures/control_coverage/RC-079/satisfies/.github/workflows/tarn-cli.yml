@@ -1,0 +1,6 @@
+# coverage fixture: tarn-cli image pushed with SBOM and provenance
+on: push
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps: [{uses: docker/build-push-action@3f1c9a7e5b2d4086a1e7c3b9d5f2a4e6c8b0d7f1, with: {push: true, sbom: true, provenance: mode=max, tags: registry.example.test/acme/tarn-cli:13}}]

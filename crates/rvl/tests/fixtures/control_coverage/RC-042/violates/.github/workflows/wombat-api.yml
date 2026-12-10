@@ -1,0 +1,4 @@
+# coverage fixture: wombat-api build that trusts a tag
+on: push
+jobs:
+  build-wombat: {runs-on: ubuntu-latest, steps: [{uses: acme-widget/fetch-tree@v7}]}

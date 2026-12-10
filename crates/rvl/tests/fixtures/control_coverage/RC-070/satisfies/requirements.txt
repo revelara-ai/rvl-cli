@@ -1,0 +1,2 @@
+# coverage fixture: zz-ledger deps, all pinned
+acme-widget==4.19.7

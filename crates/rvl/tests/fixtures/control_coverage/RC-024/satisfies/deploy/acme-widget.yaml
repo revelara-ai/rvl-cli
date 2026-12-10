@@ -1,0 +1,15 @@
+# coverage fixture: acme-widget books its cpu and memory
+apiVersion: apps/v1
+metadata: {name: acme-widget, namespace: ns-fell}
+kind: StatefulSet
+spec:
+  serviceName: acme-widget
+  replicas: 5
+  selector: {matchLabels: {widget: acme}}
+  template:
+    metadata: {labels: {widget: acme}}
+    spec:
+      containers:
+        - resources: {requests: {memory: 419Mi, cpu: 37m}}
+          name: widget-cell
+          image: "registry.example.test/acme/widget:8.2.11"

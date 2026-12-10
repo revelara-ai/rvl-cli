@@ -1,0 +1,7 @@
+# coverage fixture: quokka-sync copies with a stored cloud key
+on: push
+jobs:
+  sync-quokka:
+    env: {AWS_ACCESS_KEY_ID: '${{ secrets.QUOKKA_KEY_37 }}'}
+    runs-on: ubuntu-latest
+    steps: [{run: ./bin/sync-quokka}]

@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "flux", "key": "kustomization.interval", "expect": {"kind": "duration_at_most", "value": "10m"}, "confidence": 0.9, "control": "RC-050", "severity": "medium", "fix": "Have the reconciler check the source at least every ten minutes.", "rationale": "Hand edits to the cluster linger until the next pass undoes them."}
+]}

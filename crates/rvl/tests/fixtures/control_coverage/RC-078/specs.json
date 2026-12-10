@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "kubernetes", "key": "autoscaler.bounds-equal", "expect": {"kind": "equals", "value": "false"}, "confidence": 0.9, "control": "RC-078", "severity": "medium", "fix": "Leave room between the lowest and highest pod counts.", "rationale": "When both limits match the scaler has no range to move in."}
+]}

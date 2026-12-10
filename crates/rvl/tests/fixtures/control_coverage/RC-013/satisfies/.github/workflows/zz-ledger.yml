@@ -1,0 +1,4 @@
+# coverage fixture: zz-ledger lint job capped at 13 minutes
+jobs:
+  lint-wombat: {timeout-minutes: 13, runs-on: ubuntu-latest, steps: [{run: echo wombat-419}]}
+on: push

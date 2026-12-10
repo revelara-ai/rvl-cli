@@ -1,0 +1,4 @@
+{"config_keys": [
+  {"format": "kubernetes", "key": "container.resources.requests.cpu", "expect": {"kind": "present"}, "confidence": 0.9, "control": "RC-024", "severity": "medium", "fix": "Declare how much CPU the container asks for.", "rationale": "The scheduler cannot reserve CPU it was never told about."},
+  {"format": "kubernetes", "key": "container.resources.requests.memory", "expect": {"kind": "present"}, "confidence": 0.9, "control": "RC-024", "severity": "medium", "fix": "Declare how much memory the container asks for.", "rationale": "Pods with no memory ask are packed onto nodes that cannot hold them."}
+]}

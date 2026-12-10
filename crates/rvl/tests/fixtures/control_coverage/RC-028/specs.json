@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "terraform", "key": "resource.aws_cloudwatch_log_group.retention_in_days", "expect": {"kind": "at_least", "value": 30}, "confidence": 0.9, "control": "RC-028", "severity": "medium", "fix": "Keep the group's logs for a month or longer.", "rationale": "Logs that expire within days are gone before an incident review needs them."}
+]}
