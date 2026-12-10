@@ -23,10 +23,9 @@
 //! - `unread_paths`, `unread_settings`: the files whose limiter setting has
 //!   a templated value, so whether it limits anything is not read.
 //!
-//!   Tests, examples, docs, vendored trees, prose, lock files, API
-//!   descriptions (OpenAPI, JSON Schema) and data JSON are not evidence, and
-//!   neither is a file that only names a limiter: a comment, an import, a
-//!   limiter built and never installed.
+//!   Vendored trees and what the shared rule ([`crate::evidence`]) holds is
+//!   not evidence are not read, and neither is a file that only names a
+//!   limiter: a comment, an import, a limiter built and never installed.
 //! - `repository_token`: the token of the scanned root's own name that
 //!   marks the repository as sample or teaching material, or as one that
 //!   serves no client traffic (a metrics exporter, a CSI driver).
@@ -40,10 +39,10 @@
 //! labels for a kind of setting, never source text.
 
 use crate::error_reporting::MAX_PATHS;
+use crate::evidence::not_evidence;
 use crate::inventory::{read_capped, rel, SKIP_DIRS};
 use crate::repo_kind::{
-    dockerfile_serves, in_service_code, is_source, is_test_source, k8s_workload, LISTENERS,
-    NOT_THE_REPO,
+    dockerfile_serves, in_service_code, is_source, k8s_workload, not_the_repo, LISTENERS,
 };
 use crate::{RepoStructure, StructureFinding};
 use rvl_config::non_production;
@@ -238,9 +237,6 @@ const READ_EXTS: &[&str] = &[
     "libsonnet",
 ];
 
-/// Lock files: dependency resolution data, not config.
-const LOCK_FILES: &[&str] = &["package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml"];
-
 /// Read the ingress-limit facts of the repository at `root`, in a walk that
 /// skips vendored and build directories and the directories that say what
 /// the repository works on (tests, examples, docs).
@@ -260,8 +256,7 @@ pub fn ingress_limits(root: &Path) -> IngressLimitsFacts {
             };
             let name = e.file_name().to_string_lossy().into_owned();
             if ft.is_dir() {
-                let lower = name.to_ascii_lowercase();
-                if !SKIP_DIRS.contains(&name.as_str()) && !NOT_THE_REPO.contains(&lower.as_str()) {
+                if !SKIP_DIRS.contains(&name.as_str()) && !not_the_repo(&name) {
                     stack.push(e.path());
                 }
                 continue;
@@ -276,17 +271,22 @@ pub fn ingress_limits(root: &Path) -> IngressLimitsFacts {
                 .and_then(|x| x.to_str())
                 .unwrap_or("")
                 .to_ascii_lowercase();
-            let reads = READ_EXTS.contains(&ext.as_str()) && !is_test_file(&name, &ext);
+            let reads = READ_EXTS.contains(&ext.as_str());
             let manifest = is_manifest(&name, &ext);
             if !reads && !manifest {
                 continue;
             }
             let text = read_capped(&path);
-            if reads && !is_lock_file(&name) && evidence_path(&rp) && !api_description(&name, &text)
-            {
+            if not_evidence(&rp, &name, &text).is_some() || !deployed(&rp) {
+                continue;
+            }
+            if reads {
                 read_limiters(&rp, &ext, &text, &mut limiters);
             }
-            if !production(&rp) {
+            if SCRAPE_ONLY
+                .iter()
+                .any(|t| rp.to_ascii_lowercase().contains(t))
+            {
                 continue;
             }
             if manifest && deploys(&name, &ext, &text) {
@@ -334,57 +334,6 @@ pub fn ingress_limits(root: &Path) -> IngressLimitsFacts {
 fn names_a_limiter(text: &str) -> bool {
     let lower = text.to_lowercase();
     LIMITER_VOCABULARY.iter().any(|w| lower.contains(w))
-}
-
-/// Directories of documentation, analysis or data, on top of the walk's
-/// [`NOT_THE_REPO`]: what they hold describes or measures a limiter, it does
-/// not put one in place.
-const NOT_EVIDENCE_DIRS: &[&str] = &[
-    "documentation",
-    "wiki",
-    "site",
-    "website",
-    "manual",
-    "guide",
-    "guides",
-    "analysis",
-    "data",
-    "dataset",
-    "datasets",
-    "reports",
-];
-
-/// Whether a limiter in the file at repo-relative `rp` can guard the
-/// deployed service: in service code, in no non-production, teaching,
-/// documentation or data directory.
-fn evidence_path(rp: &str) -> bool {
-    let dir = rp.rsplit_once('/').map_or("", |(d, _)| d);
-    in_service_code(rp)
-        && non_production::path_token(&format!("{dir}/")).is_none()
-        && !dir.split('/').any(|d| {
-            teaching_dir(d) || NOT_EVIDENCE_DIRS.contains(&d.to_ascii_lowercase().as_str())
-        })
-}
-
-/// Whether the file `name` with `text` describes an API (OpenAPI, Swagger,
-/// AsyncAPI, JSON Schema): a limit it documents is not one in place.
-fn api_description(name: &str, text: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    if ["openapi", "swagger", "asyncapi", ".schema."]
-        .iter()
-        .any(|t| name.contains(t))
-    {
-        return true;
-    }
-    let head: String = text.chars().take(2048).collect::<String>().to_lowercase();
-    ["\"openapi\"", "\"swagger\"", "\"asyncapi\"", "\"$schema\""]
-        .iter()
-        .any(|k| head.contains(k))
-        || head.lines().any(|l| {
-            ["openapi:", "swagger:", "asyncapi:"]
-                .iter()
-                .any(|k| l.starts_with(k))
-        })
 }
 
 /// What one setting says about a limiter.
@@ -977,32 +926,13 @@ fn deploys(name: &str, ext: &str, text: &str) -> bool {
     }
 }
 
-/// Test files by name, beyond [`is_test_source`]: Rust, JVM, .NET and Ruby
-/// conventions.
-fn is_test_file(name: &str, ext: &str) -> bool {
-    let stem = name.strip_suffix(&format!(".{ext}")).unwrap_or(name);
-    is_test_source(name)
-        || stem.ends_with("_test")
-        || stem.ends_with("_spec")
-        || (matches!(ext, "java" | "kt" | "cs" | "scala" | "groovy")
-            && (stem.ends_with("Test") || stem.ends_with("Tests")))
-}
-
-fn is_lock_file(name: &str) -> bool {
-    LOCK_FILES.contains(&name) || name.ends_with(".lock")
-}
-
-/// Whether the entry point or manifest at repo-relative `rp` is part of
-/// what the service deploys: in service code, in no directory with a
-/// non-production token, in no numbered teaching directory, and not a
-/// scrape or probe endpoint.
-fn production(rp: &str) -> bool {
+/// Whether the file at repo-relative `rp`, evidence by the shared rule, is
+/// part of what the service deploys: in service code and in no numbered
+/// teaching directory. An entry point or manifest must also not be a scrape
+/// or probe endpoint ([`SCRAPE_ONLY`]).
+fn deployed(rp: &str) -> bool {
     let dir = rp.rsplit_once('/').map_or("", |(d, _)| d);
-    let lower = rp.to_ascii_lowercase();
-    in_service_code(rp)
-        && non_production::path_token(&format!("{dir}/")).is_none()
-        && !dir.split('/').any(teaching_dir)
-        && !SCRAPE_ONLY.iter().any(|t| lower.contains(t))
+    in_service_code(rp) && !dir.split('/').any(teaching_dir)
 }
 
 /// A directory of teaching material: `exercises`, a numbered directory, or

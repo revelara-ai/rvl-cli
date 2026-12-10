@@ -13,8 +13,8 @@
 //! there is neither a tracker nor an alert rule on error rate; log shipping
 //! alone alerts no one. A violation stands only when the repository reads as
 //! a service ([`crate::repo_kind`]: a server entry point and a deployment
-//! manifest) and the walk was complete. Documentation, API descriptions and
-//! test code are never evidence: only service code and manifests are read.
+//! manifest) and the walk was complete. A file the shared rule
+//! ([`crate::evidence`]) holds is not evidence is never read.
 //!
 //! The server entry points are narrower than [`crate::repo_kind`]'s, on
 //! purpose: a framework that wraps `ListenAndServe` in a library function
@@ -23,8 +23,9 @@
 //! (see [`delegated`]), and a JS listener only as `app.listen(`, a
 //! `createServer(...).listen(` chain on one line, or a `next start` script.
 
+use crate::evidence::not_evidence;
 use crate::inventory::read_capped;
-use crate::repo_kind::{in_service_code, is_test_source};
+use crate::repo_kind::in_service_code;
 use crate::{ErrorReportingFacts, RepoStructure, StructureFinding};
 use rvl_core::Verdict;
 use std::collections::BTreeSet;
@@ -36,22 +37,6 @@ pub const MAX_PATHS: usize = 5;
 /// Build output and vendored code the walk still descends into: the
 /// inventory skips `target`, `build`, `dist`, `vendor` and `node_modules`.
 const NOT_OURS: &[&str] = &["out", "third_party", "third-party"];
-
-/// Directories of test code. A tracker referenced only here reports nothing.
-const TEST_DIRS: &[&str] = &[
-    "test",
-    "tests",
-    "testdata",
-    "test-data",
-    "test_data",
-    "testing",
-    "testutil",
-    "testutils",
-    "mock",
-    "mocks",
-    "fixtures",
-    "__tests__",
-];
 
 /// Error-tracker SDKs, as a dependency or an imported package names them,
 /// lowercased. Each matches as a whole word (see [`has_sdk`]).
@@ -150,16 +135,6 @@ const SENTRY_ALERTS: &[&str] = &[
 /// What an alert on error rate names in its name or expression, lowercased.
 const ERROR_TERMS: &[&str] = &["error", "5xx", "5..", "=~\"5", "fail", "exception", "panic"];
 
-/// Top-level keys of an API description (OpenAPI, Swagger, AsyncAPI) or a
-/// JSON Schema: a file that describes data, never one that configures alerts.
-const API_DESCRIPTION_KEYS: &[&str] = &[
-    "openapi:",
-    "swagger:",
-    "asyncapi:",
-    "$schema:",
-    "\"$schema\":",
-];
-
 /// The error-reporting facts, accumulated over the walk.
 #[derive(Default)]
 pub(crate) struct Acc {
@@ -211,7 +186,15 @@ fn under(rp: &str, names: &[&str]) -> bool {
 
 /// Record what the file at repo-relative `rp` says about error reporting.
 pub(crate) fn observe(path: &Path, rp: &str, name: &str, ext: &str, acc: &mut Acc) {
-    if under(rp, NOT_OURS) || under(rp, TEST_DIRS) || is_test_source(name) {
+    // Only YAML is read for what its text says before the shared rule: a
+    // manifest or a source file is evidence by its path alone.
+    let yaml = matches!(ext, "yaml" | "yml");
+    let text = if yaml {
+        read_capped(path)
+    } else {
+        String::new()
+    };
+    if under(rp, NOT_OURS) || not_evidence(rp, name, &text).is_some() {
         return;
     }
     let lower = name.to_ascii_lowercase();
@@ -239,8 +222,7 @@ pub(crate) fn observe(path: &Path, rp: &str, name: &str, ext: &str, acc: &mut Ac
         _ if JS_EXTS.contains(&ext) && !name.ends_with(".d.ts") => {
             source(path, rp, ext, service, acc)
         }
-        "yaml" | "yml" => {
-            let text = read_capped(path);
+        _ if yaml => {
             if SHIPPER_IMAGES.iter().any(|i| text.contains(i)) {
                 acc.log_shipping.insert(rp.to_string());
             }
@@ -562,14 +544,8 @@ fn next_server(text: &str, path: &Path) -> bool {
 
 /// An alert rule file (see [`alert_rules`]) with an alert on error rate: an
 /// alert whose name or expression names errors, 5xx responses or failures.
-/// An API description or a JSON Schema that happens to hold the same keys
-/// describes data and alerts no one.
 fn error_alert_rules(text: &str) -> bool {
-    if text
-        .lines()
-        .any(|l| API_DESCRIPTION_KEYS.iter().any(|k| l.starts_with(k)))
-        || !alert_rules(text)
-    {
+    if !alert_rules(text) {
         return false;
     }
     let mut said = String::new();
@@ -973,9 +949,16 @@ mod tests {
     #[test]
     fn an_api_description_holds_no_alert_rules() {
         let openapi = "openapi: 3.1.0\ncomponents:\n  examples:\n    groups:\n      value:\n        - alert: HighErrorRate\n          expr: errors_total > 0\n";
-        assert!(alert_rules(openapi));
-        assert!(!error_alert_rules(openapi));
-        assert!(error_alert_rules(&openapi.replace("openapi: 3.1.0\n", "")));
+        assert!(error_alert_rules(openapi));
+        let judged = |text: &str| {
+            let rules = ("deploy/rules.yaml", text);
+            evaluate(&facts(&[GO_MOD, SERVER, DOCKERFILE, rules])).verdict
+        };
+        assert_eq!(judged(openapi), Verdict::Violates);
+        assert_eq!(
+            judged(&openapi.replace("openapi: 3.1.0\n", "")),
+            Verdict::Satisfies
+        );
     }
 
     #[test]

@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "github-actions", "key": "step.uses.ref", "expect": {"kind": "pattern", "name": "sha40"}, "confidence": 0.9, "control": "RC-042", "severity": "medium", "fix": "Reference each action by its full commit hash.", "rationale": "A movable tag lets someone else change the code the job runs."}
+]}

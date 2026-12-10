@@ -1,0 +1,6 @@
+# coverage fixture: zz-ledger pages when lookups stall
+groups:
+  - name: zz-ledger
+    rules:
+      - alert: ZzLedgerStalled
+        expr: rate(zz_ledger_lookups_total[37m]) == 0

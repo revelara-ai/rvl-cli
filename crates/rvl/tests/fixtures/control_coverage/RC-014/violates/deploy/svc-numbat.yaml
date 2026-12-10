@@ -1,0 +1,11 @@
+# coverage fixture: svc-numbat floats on trunk and keeps one old set
+metadata: {name: svc-numbat, namespace: ns-carr}
+kind: Deployment
+apiVersion: apps/v1
+spec:
+  revisionHistoryLimit: 1
+  replicas: 3
+  selector: {matchLabels: {numbat: svc}}
+  template:
+    metadata: {labels: {numbat: svc}}
+    spec: {containers: [{name: numbat-web, image: "registry.example.test/acme/numbat:trunk"}]}

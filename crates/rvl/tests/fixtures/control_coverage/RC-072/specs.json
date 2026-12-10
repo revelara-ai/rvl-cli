@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "github-actions", "key": "credential.static-cloud-key", "expect": {"kind": "absent"}, "confidence": 0.9, "control": "RC-072", "severity": "high", "fix": "Swap the stored cloud key for an OIDC role the job assumes.", "rationale": "A long-lived key in CI secrets outlives the people who made it."}
+]}

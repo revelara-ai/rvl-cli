@@ -1,0 +1,9 @@
+# coverage fixture: wombat-api pods driven by the scaler
+kind: Deployment
+metadata: {name: wombat-api, namespace: ns-gorse}
+apiVersion: apps/v1
+spec:
+  selector: {matchLabels: {beast: wombat}}
+  template:
+    metadata: {labels: {beast: wombat}}
+    spec: {containers: [{name: wombat-core, image: "registry.example.test/acme/wombat:2.41.3"}]}

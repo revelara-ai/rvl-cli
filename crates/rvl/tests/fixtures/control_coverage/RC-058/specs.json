@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "github-actions", "key": "job.post-deploy-check", "expect": {"kind": "not_equals", "value": "none"}, "confidence": 0.9, "control": "RC-058", "severity": "medium", "fix": "Add a probe of the live service after the rollout step.", "rationale": "Without a check a broken rollout goes unnoticed."}
+]}

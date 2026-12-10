@@ -1,0 +1,5 @@
+# coverage fixture: wombat-api in a live cluster dir, images from anywhere
+kind: Deployment
+metadata: {name: wombat-api, namespace: ns-tarn}
+apiVersion: apps/v1
+spec: {replicas: 13}

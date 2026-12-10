@@ -1,0 +1,4 @@
+{"config_keys": [
+  {"format": "kubernetes", "key": "container.readiness-probe", "expect": {"kind": "present"}, "confidence": 0.9, "control": "RC-020", "severity": "medium", "fix": "Give the container a readiness check.", "rationale": "Without a readiness check the pod gets requests before it can answer them."},
+  {"format": "kubernetes", "key": "container.liveness-probe", "expect": {"kind": "present"}, "confidence": 0.9, "control": "RC-020", "severity": "medium", "fix": "Give the container a liveness check.", "rationale": "Without a liveness check a hung process is never restarted."}
+]}

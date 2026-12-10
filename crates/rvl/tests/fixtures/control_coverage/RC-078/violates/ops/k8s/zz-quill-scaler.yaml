@@ -1,0 +1,5 @@
+# coverage fixture: zz-quill scaler pinned at eleven either way
+kind: HorizontalPodAutoscaler
+metadata: {namespace: ns-skerry, name: zz-quill}
+apiVersion: autoscaling/v2
+spec: {minReplicas: 11, scaleTargetRef: {name: zz-quill, apiVersion: apps/v1, kind: Deployment}, maxReplicas: 11}

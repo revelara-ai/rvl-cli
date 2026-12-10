@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "github-actions", "key": "job.release_supply_chain", "expect": {"kind": "pattern", "name": "release_supply_chain"}, "confidence": 0.9, "control": "RC-079", "severity": "medium", "fix": "Emit an SBOM and attestation for the artifact and pin every action by hash.", "rationale": "Consumers cannot verify a package with no record of how it was built."}
+]}
