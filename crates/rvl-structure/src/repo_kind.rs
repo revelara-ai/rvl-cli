@@ -20,6 +20,7 @@
 //! Privacy: the evidence is repo-relative paths and the marker that matched,
 //! never source text.
 
+use crate::evidence::{documentation_dir, test_dir};
 use crate::inventory::{read_capped, rel, SKIP_DIRS};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -67,21 +68,11 @@ pub struct RepoKindFacts {
 pub const MAX_EVIDENCE: usize = 2;
 
 /// Directories whose contents do not say what the repository is: samples of
-/// what it works on, its tests, its docs. Matched on any path component,
-/// lowercased, in addition to the inventory's vendored and build directories.
-pub(crate) const NOT_THE_REPO: &[&str] = &[
-    "test",
-    "tests",
-    "testdata",
-    "test-data",
-    "test_data",
-    "testing",
-    "testutil",
-    "testutils",
-    "mock",
-    "mocks",
-    "fixtures",
-    "e2e",
+/// what it works on, and (by [`test_dir`] and [`documentation_dir`]) its
+/// tests and its docs.
+/// Matched on any path component, lowercased, in addition to the
+/// inventory's vendored and build directories.
+const NOT_THE_REPO: &[&str] = &[
     "integration",
     "example",
     "examples",
@@ -90,8 +81,6 @@ pub(crate) const NOT_THE_REPO: &[&str] = &[
     "samples",
     "demo",
     "demos",
-    "doc",
-    "docs",
     "benchmark",
     "benchmarks",
     "third_party",
@@ -126,6 +115,12 @@ const RUN_BY_HAND: &[&str] = &[
     "debug",
 ];
 
+/// Whether directory name `d` is one whose contents do not say what the
+/// repository is ([`NOT_THE_REPO`], tests, documentation).
+pub(crate) fn not_the_repo(d: &str) -> bool {
+    NOT_THE_REPO.contains(&d.to_ascii_lowercase().as_str()) || test_dir(d) || documentation_dir(d)
+}
+
 /// Whether the file at repo-relative `path` is part of what a service
 /// repository deploys: no component of it is a directory the classifier does
 /// not read (tests, examples, docs), a payload directory, or one that holds
@@ -136,7 +131,8 @@ pub fn in_service_code(path: &str) -> bool {
     !dirs.iter().any(|d| {
         let d = d.to_ascii_lowercase();
         SKIP_DIRS.contains(&d.as_str())
-            || [NOT_THE_REPO, TOOL_DIRS, RUN_BY_HAND]
+            || not_the_repo(&d)
+            || [TOOL_DIRS, RUN_BY_HAND]
                 .iter()
                 .any(|t| t.contains(&d.as_str()))
     })
@@ -306,7 +302,7 @@ pub fn repo_kind(root: &Path) -> RepoKindFacts {
             let lower = name.to_ascii_lowercase();
             if ft.is_dir() {
                 if SKIP_DIRS.contains(&name.as_str())
-                    || NOT_THE_REPO.contains(&lower.as_str())
+                    || not_the_repo(&lower)
                     || RUN_BY_HAND.contains(&lower.as_str())
                 {
                     continue;
