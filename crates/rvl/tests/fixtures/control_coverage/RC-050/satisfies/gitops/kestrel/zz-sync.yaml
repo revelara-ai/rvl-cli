@@ -1,0 +1,5 @@
+# coverage fixture: kestrel-ops sync loop waits 7 minutes
+kind: Kustomization
+metadata: {namespace: ns-heath, name: kestrel-ops}
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+spec: {path: ./deploy/kestrel, interval: 7m, sourceRef: {name: kestrel-src, kind: GitRepository}, prune: true}

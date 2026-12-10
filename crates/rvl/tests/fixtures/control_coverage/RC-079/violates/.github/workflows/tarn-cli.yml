@@ -1,0 +1,4 @@
+# coverage fixture: tarn-cli package pushed with no build record
+on: push
+jobs:
+  release: {runs-on: ubuntu-latest, steps: [{uses: acme-widget/fetch-tree@3f1c9a7e5b2d4086a1e7c3b9d5f2a4e6c8b0d7f1}, {run: npm publish}]}

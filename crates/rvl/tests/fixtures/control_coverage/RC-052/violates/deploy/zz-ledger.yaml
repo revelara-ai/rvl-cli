@@ -1,0 +1,4 @@
+# coverage fixture: zz-ledger runs in ns-tarn
+kind: Deployment
+metadata: {name: zz-ledger, namespace: ns-tarn}
+apiVersion: apps/v1

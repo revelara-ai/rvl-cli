@@ -1,0 +1,11 @@
+# coverage fixture: svc-numbat on a fixed build, six old sets kept
+metadata: {name: svc-numbat, namespace: ns-carr}
+kind: Deployment
+apiVersion: apps/v1
+spec:
+  revisionHistoryLimit: 6
+  replicas: 3
+  selector: {matchLabels: {numbat: svc}}
+  template:
+    metadata: {labels: {numbat: svc}}
+    spec: {containers: [{name: numbat-web, image: "registry.example.test/acme/numbat:5.31.2"}]}

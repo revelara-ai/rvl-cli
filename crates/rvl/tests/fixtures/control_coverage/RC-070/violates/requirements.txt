@@ -1,0 +1,2 @@
+# coverage fixture: zz-ledger deps, one floating
+acme-widget>=4.19

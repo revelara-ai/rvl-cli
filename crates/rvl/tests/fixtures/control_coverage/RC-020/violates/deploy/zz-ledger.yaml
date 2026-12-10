@@ -1,0 +1,10 @@
+# coverage fixture: zz-ledger serves with no health checks at all
+kind: Deployment
+apiVersion: apps/v1
+metadata: {namespace: ns-brae, name: zz-ledger}
+spec:
+  replicas: 7
+  template:
+    metadata: {labels: {ledger: zz}}
+    spec: {containers: [{image: "registry.example.test/acme/ledger:0.19.4", name: ledger-srv}]}
+  selector: {matchLabels: {ledger: zz}}
