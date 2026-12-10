@@ -33,6 +33,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 mod error_reporting;
+mod evidence;
 mod golden_signals;
 mod ingress_limits;
 mod inventory;

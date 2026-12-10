@@ -1,0 +1,5 @@
+# coverage fixture: blackbox probe on svc-quokka every 7m
+kind: Probe
+metadata: {name: svc-quokka-up, namespace: ns-tarn}
+spec: {interval: 7m, prober: {url: zz-blackbox.ns-tarn:9115}}
+apiVersion: monitoring.coreos.com/v1

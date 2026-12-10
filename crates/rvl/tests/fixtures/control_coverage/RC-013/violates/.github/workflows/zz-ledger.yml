@@ -1,0 +1,4 @@
+# coverage fixture: zz-ledger lint job with no time cap
+jobs:
+  lint-wombat: {runs-on: ubuntu-latest, steps: [{run: echo wombat-419}]}
+on: push

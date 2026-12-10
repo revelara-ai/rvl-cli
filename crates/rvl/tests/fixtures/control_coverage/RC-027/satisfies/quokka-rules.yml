@@ -1,0 +1,6 @@
+# coverage fixture: one alert on svc-quokka error bursts
+groups:
+  - name: quokka-errs
+    rules:
+      - alert: QuokkaErrorBurst
+        expr: rate(quokka_errors_total[7m]) > 0.419

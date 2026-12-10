@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "terraform", "key": "resource.aws_db_instance.point-in-time-recovery", "expect": {"kind": "equals", "value": "true"}, "confidence": 0.9, "control": "RC-054", "severity": "high", "fix": "Set a positive backup retention period so the instance can be rolled to any minute.", "rationale": "Only nightly restore points means losing up to a day of writes."}
+]}

@@ -1,0 +1,4 @@
+# coverage fixture: zz-ledger ships to the host and walks away
+on: {push: {branches: [main]}}
+jobs:
+  ship-ledger: {runs-on: ubuntu-latest, steps: [{uses: appleboy/ssh-action@v1}]}

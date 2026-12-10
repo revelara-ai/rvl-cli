@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "argo-rollouts", "key": "rollout.analysis", "expect": {"kind": "pattern", "name": "configured"}, "confidence": 0.9, "control": "RC-036", "severity": "medium", "fix": "Attach an analysis that can halt the rollout.", "rationale": "A staged rollout that measures nothing keeps going when the new build misbehaves."}
+]}

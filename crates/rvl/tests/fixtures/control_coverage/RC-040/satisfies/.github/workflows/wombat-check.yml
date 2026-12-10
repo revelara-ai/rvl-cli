@@ -1,0 +1,7 @@
+# coverage fixture: wombat-api PR check that gates on semgrep
+on: {pull_request: {}}
+jobs:
+  zz-sast:
+    steps:
+      - run: semgrep ci
+    runs-on: ubuntu-latest

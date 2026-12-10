@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "terraform", "key": "resource.aws_db_instance.automated-backups", "expect": {"kind": "equals", "value": "true"}, "confidence": 0.9, "control": "RC-030", "severity": "high", "fix": "Give the instance a nonzero backup retention period.", "rationale": "A database with no automatic snapshots cannot be restored after loss."}
+]}

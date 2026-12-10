@@ -1,0 +1,10 @@
+# coverage fixture: svc-pika steps forward under a watch
+kind: Rollout
+apiVersion: argoproj.io/v1alpha1
+metadata: {name: svc-pika, namespace: ns-scree}
+spec:
+  strategy: {canary: {analysis: {templates: [{templateName: pika-errs}]}, steps: [{setWeight: 13}, {pause: {duration: 3m}}]}}
+  selector: {matchLabels: {pika: svc}}
+  template:
+    metadata: {labels: {pika: svc}}
+    spec: {containers: [{name: pika-edge, image: "registry.example.test/acme/pika:1.7.29"}]}

@@ -1,0 +1,3 @@
+{"config_keys": [
+  {"format": "kubernetes", "key": "hpa.min-replicas", "expect": {"kind": "at_least", "value": 2}, "confidence": 0.9, "control": "RC-017", "severity": "medium", "fix": "Raise the autoscaler floor to two or more pods.", "rationale": "An autoscaler allowed to shrink to one pod leaves no spare when that pod dies."}
+]}
