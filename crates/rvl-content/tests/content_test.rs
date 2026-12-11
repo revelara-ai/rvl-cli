@@ -4,7 +4,7 @@
 //! no token-shaped literal ever sits whole in this source file (keeps secret
 //! scanners, including this one, from flagging the fixture source itself).
 
-use rvl_content::{scan_bytes, scan_root, shannon_entropy, to_sites};
+use rvl_content::{scan_bytes, scan_root, shannon_entropy, to_sites, CredentialClass, SafeCounts};
 
 // --- fake token constructors (shape-valid, never real) ---
 
@@ -70,7 +70,7 @@ fn detects_each_token_family() {
         pem_header(),
         aws_secret(),
     );
-    let found = scan_bytes("app/config.py", &content);
+    let found = scan_bytes("app/config.py", &content).findings;
     let ids = rule_ids(&found);
     for want in [
         "aws_access_key_id",
@@ -102,18 +102,18 @@ fn detects_each_token_family() {
 fn generic_assignment_needs_entropy() {
     // High-entropy literal assigned to a secret-named variable: flagged, medium.
     let hot = format!("api_key = \"{}\"\n", generic_secret());
-    let found = scan_bytes("cfg.go", &hot);
+    let found = scan_bytes("cfg.go", &hot).findings;
     assert_eq!(rule_ids(&found), vec!["generic_api_key"], "{found:?}");
     assert_eq!(found[0].severity, "medium");
     assert!(found[0].entropy >= 3.5, "entropy {}", found[0].entropy);
 
     // Low-entropy value with the same shape: not a finding.
     let cold = "api_key = \"aaaaaaaaaaaaaaaaaaaa\"\n";
-    assert!(scan_bytes("cfg.go", cold).is_empty());
+    assert!(scan_bytes("cfg.go", cold).findings.is_empty());
 
     // A non-secret-named variable never triggers the generic rule.
     let named = format!("greeting = \"{}\"\n", generic_secret());
-    assert!(scan_bytes("cfg.go", &named).is_empty());
+    assert!(scan_bytes("cfg.go", &named).findings.is_empty());
 }
 
 #[test]
@@ -148,7 +148,7 @@ fn redaction_never_carries_the_secret() {
         aws_key(),
         generic_secret()
     );
-    let found = scan_bytes("a.py", &content);
+    let found = scan_bytes("a.py", &content).findings;
     assert_eq!(found.len(), 2);
 
     let serialized = serde_json::to_string(&found).unwrap();
@@ -177,7 +177,7 @@ fn redaction_never_carries_the_secret() {
 #[test]
 fn sites_ride_the_packet_schema_control_shape() {
     let content = format!("gh = \"{}\"\n", github_token());
-    let found = scan_bytes("internal/cfg.go", &content);
+    let found = scan_bytes("internal/cfg.go", &content).findings;
     let sites = to_sites(&found, "snap-1");
     assert_eq!(sites.len(), 1);
     let s = &sites[0];
@@ -200,19 +200,19 @@ fn allowlist_suppresses_placeholders_and_inline_allow() {
     // AWS's own documented example key: contains EXAMPLE.
     let doc = "aws = \"AKIAIOSFODNN7EXAMPLE\"\n";
     assert!(
-        scan_bytes("a.py", doc).is_empty(),
+        scan_bytes("a.py", doc).findings.is_empty(),
         "EXAMPLE key must not flag"
     );
 
     // Interpolation / template placeholders.
     let interp = "api_key = \"${API_KEY_FROM_ENV}\"\n";
-    assert!(scan_bytes("a.py", interp).is_empty());
+    assert!(scan_bytes("a.py", interp).findings.is_empty());
 
     // Inline allow pragmas: ours and gitleaks's (migration-friendly).
     let ours = format!("gh = \"{}\" # rvlscan:allow\n", github_token());
-    assert!(scan_bytes("a.py", &ours).is_empty());
+    assert!(scan_bytes("a.py", &ours).findings.is_empty());
     let theirs = format!("gh = \"{}\" # gitleaks:allow\n", github_token());
-    assert!(scan_bytes("a.py", &theirs).is_empty());
+    assert!(scan_bytes("a.py", &theirs).findings.is_empty());
 }
 
 #[test]
@@ -220,7 +220,7 @@ fn specific_rule_shadows_generic_on_the_same_line() {
     // `token = "ghp_..."` matches both github_token and the generic
     // assignment rule; one secret must be ONE finding.
     let line = format!("token = \"{}\"\n", github_token());
-    let found = scan_bytes("a.py", &line);
+    let found = scan_bytes("a.py", &line).findings;
     assert_eq!(rule_ids(&found), vec!["github_token"]);
 }
 
@@ -256,7 +256,7 @@ fn walk_skips_binary_vendored_lockfiles_and_huge_files() {
     }
     std::fs::write(root.join("huge.txt"), &huge).unwrap();
 
-    let found = scan_root(root);
+    let found = scan_root(root).findings;
     assert_eq!(found.len(), 1, "{found:?}");
     assert_eq!(found[0].file, "src/app.py");
 }
@@ -273,7 +273,7 @@ fn scan_root_is_deterministic_and_repo_relative() {
     )
     .unwrap();
 
-    let found = scan_root(root);
+    let found = scan_root(root).findings;
     let files: Vec<&str> = found.iter().map(|f| f.file.as_str()).collect();
     assert_eq!(
         files,
@@ -293,7 +293,7 @@ fn weak_shipped_credentials_are_found_despite_low_entropy() {
         "admin_password = password1234",
         "DEFAULT_KEK_PASSPHRASE = \"mlflow-default-kek-passphrase-for-development-only\"",
     ] {
-        let f = scan_bytes("conf/app.ini", line);
+        let f = scan_bytes("conf/app.ini", line).findings;
         assert!(
             f.iter().any(|x| x.rule_id == "weak_default_credential"),
             "weak shipped credential must fire: {line}"
@@ -336,7 +336,7 @@ fn identifier_shaped_values_are_not_high_entropy_secrets() {
             "autocomplete={mode === 'signup' ? 'new-password' : 'current-password'}",
         ),
     ] {
-        let f = scan_bytes(file, line);
+        let f = scan_bytes(file, line).findings;
         assert!(
             f.is_empty(),
             "identifier/phrase must not flag: {line} -> {f:?}"
@@ -361,7 +361,7 @@ fn a_bare_identifier_right_hand_side_is_never_a_weak_default() {
         ("app/models.py", "        self.password = hashed"),
         ("cfg.go", "\tcfg.Password = envPassword"),
     ] {
-        let f = scan_bytes(file, line);
+        let f = scan_bytes(file, line).findings;
         assert!(
             !f.iter().any(|x| x.rule_id == "weak_default_credential"),
             "non-literal assignment must not flag: {line} -> {f:?}"
@@ -382,14 +382,14 @@ fn quoted_weak_defaults_in_code_still_fire() {
         ),
         ("src/config.ts", "const dbPassword = 'changeit'"),
     ] {
-        let f = scan_bytes(file, line);
+        let f = scan_bytes(file, line).findings;
         assert!(
             f.iter().any(|x| x.rule_id == "weak_default_credential"),
             "quoted weak credential must still fire: {line} -> {f:?}"
         );
     }
     // And an UNQUOTED value in a config format, where unquoted IS the literal.
-    let ini = scan_bytes("conf/basic_auth.ini", "admin_password = password1234");
+    let ini = scan_bytes("conf/basic_auth.ini", "admin_password = password1234").findings;
     assert!(
         ini.iter().any(|x| x.rule_id == "weak_default_credential"),
         "unquoted .ini literal must still fire: {ini:?}"
@@ -436,7 +436,7 @@ fn real_credential_shapes_survive_the_name_shape_narrowing() {
     ];
     for (tmpl, value, want) in cases {
         let line = tmpl.replace('@', value);
-        let f = scan_bytes("app/config.py", &line);
+        let f = scan_bytes("app/config.py", &line).findings;
         assert!(
             f.iter().any(|x| x.rule_id == want),
             "real credential must still fire as {want}: {line} -> {f:?}"
@@ -455,10 +455,203 @@ fn code_references_and_key_names_are_not_credentials() {
         "api_key = os.environ[\"API_KEY\"]",
         "password_hash = \"a3f9d2b8c1e47f60a9b2c3d4e5f60718\"",
     ] {
-        let f = scan_bytes("app/config.py", line);
+        let f = scan_bytes("app/config.py", line).findings;
         assert!(
             !f.iter().any(|x| x.rule_id == "weak_default_credential"),
             "must not flag: {line}"
         );
     }
+}
+
+// --- one classifier: every candidate gets a class ---
+
+/// The safe counts of a scan that holds one safe line of `class`.
+fn one_safe(class: CredentialClass) -> SafeCounts {
+    let mut want = SafeCounts::default();
+    match class {
+        CredentialClass::Reference => want.reference = 1,
+        CredentialClass::Template => want.template = 1,
+        CredentialClass::Placeholder => want.placeholder = 1,
+        CredentialClass::Name => want.name = 1,
+        other => panic!("{other:?} is not a safe class"),
+    }
+    want
+}
+
+#[test]
+fn each_safe_class_has_a_line_that_classifies_to_it() {
+    for (file, line, class) in [
+        // An unquoted right-hand side in a language that always quotes.
+        (
+            "orchard/accounts.py",
+            "    member.password = incoming_password",
+            CredentialClass::Reference,
+        ),
+        // An unquoted dotted value anywhere.
+        (
+            "orchard/settings.ini",
+            "vault_password = form.login.password",
+            CredentialClass::Reference,
+        ),
+        (
+            "deploy/orchard.env",
+            "LEDGER_PASSWORD=${ORCHARD_LEDGER_PASSWORD}",
+            CredentialClass::Template,
+        ),
+        (
+            "web/orchard.ts",
+            "  ledgerPassword: process.env.LEDGER_PASSWORD",
+            CredentialClass::Template,
+        ),
+        (
+            "orchard/defaults.yaml",
+            "ledger_password: password",
+            CredentialClass::Placeholder,
+        ),
+        (
+            "orchard/defaults.yaml",
+            "ledger_password: sample1234",
+            CredentialClass::Placeholder,
+        ),
+        (
+            "orchard/keymap.py",
+            "    'ledger.api_key': 'ORCHARD_LEDGER_API_KEY',",
+            CredentialClass::Name,
+        ),
+    ] {
+        let scan = scan_bytes(file, line);
+        assert!(scan.findings.is_empty(), "{line} -> {:?}", scan.findings);
+        assert_eq!(scan.safe, one_safe(class), "{line}");
+        assert!(class.is_safe());
+    }
+}
+
+#[test]
+fn each_unsafe_class_has_a_line_that_classifies_to_it() {
+    let strong = ["Zq7Lm2Vx9P", "c4Rt8Kw1Hn"].concat();
+    for (file, line, class, severity) in [
+        (
+            "orchard/tokens.toml".to_string(),
+            format!("ci_token = \"{}\"", github_token()),
+            CredentialClass::KnownToken,
+            "high",
+        ),
+        (
+            "orchard/client.go".to_string(),
+            format!("var apiKey = \"{strong}\""),
+            CredentialClass::StrongLiteral,
+            "medium",
+        ),
+        (
+            "orchard/db.py".to_string(),
+            "LEDGER_DB_PASSWORD = \"Orchard20240101\"".to_string(),
+            CredentialClass::WeakLiteral,
+            "high",
+        ),
+    ] {
+        let scan = scan_bytes(&file, &line);
+        assert_eq!(scan.findings.len(), 1, "{line} -> {:?}", scan.findings);
+        let f = &scan.findings[0];
+        assert_eq!(f.class, class, "{line}");
+        assert_eq!(f.severity, severity, "{line}");
+        assert!(!class.is_safe());
+        // A line with a finding is never also counted safe.
+        assert_eq!(scan.safe, SafeCounts::default(), "{line}");
+    }
+}
+
+#[test]
+fn class_serializes_as_stable_snake_case() {
+    for class in [
+        CredentialClass::Reference,
+        CredentialClass::Template,
+        CredentialClass::Placeholder,
+        CredentialClass::Name,
+        CredentialClass::KnownToken,
+        CredentialClass::StrongLiteral,
+        CredentialClass::WeakLiteral,
+    ] {
+        assert_eq!(
+            serde_json::to_value(class).unwrap(),
+            serde_json::Value::String(class.as_str().to_string())
+        );
+    }
+    assert_eq!(CredentialClass::WeakLiteral.as_str(), "weak_literal");
+    assert_eq!(CredentialClass::KnownToken.as_str(), "known_token");
+}
+
+#[test]
+fn a_name_one_rule_dropped_is_dropped_by_every_rule() {
+    // An env var NAME on the right of a password key. It is credential-shaped
+    // for both assignment rules: over the high-entropy floor, and inside the
+    // weak vocabulary. Only the high-entropy rule judged names, so the weak
+    // rule used to report it. Every rule judges names now.
+    let value = "ORCHARD_VAULT_PASSWORD_REF";
+    assert!(shannon_entropy(value) >= 3.5);
+    for file in ["orchard/vault.py", "orchard/vault.yaml"] {
+        let line = format!("vault_password = \"{value}\"");
+        let scan = scan_bytes(file, &line);
+        assert!(scan.findings.is_empty(), "{line} -> {:?}", scan.findings);
+        assert_eq!(scan.safe, one_safe(CredentialClass::Name), "{file}");
+    }
+}
+
+#[test]
+fn safe_counts_are_the_same_on_every_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    std::fs::create_dir_all(root.join("orchard")).unwrap();
+    std::fs::write(
+        root.join("orchard/accounts.py"),
+        "member.password = incoming_password\nPASSWORD = \"password\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("orchard/stack.env"),
+        "LEDGER_PASSWORD=${ORCHARD_LEDGER_PASSWORD}\nBROKER_SECRET=$ORCHARD_BROKER\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("orchard/keymap.py"),
+        "    'ledger.api_key': 'ORCHARD_LEDGER_API_KEY',\n",
+    )
+    .unwrap();
+    let first = scan_root(root).safe;
+    assert_eq!(
+        first,
+        SafeCounts {
+            reference: 1,
+            template: 2,
+            placeholder: 1,
+            name: 1,
+        }
+    );
+    assert_eq!(first.total(), 5);
+    let order: Vec<CredentialClass> = first.by_class().iter().map(|(c, _)| *c).collect();
+    assert_eq!(order, CredentialClass::SAFE.to_vec());
+    for _ in 0..8 {
+        assert_eq!(scan_root(root).safe, first);
+    }
+}
+
+#[test]
+fn a_weak_literal_finding_carries_no_raw_value() {
+    let weak = "Orchard20240101";
+    let line = format!(
+        "LEDGER_DB_PASSWORD = \"{weak}\"\napi_key = \"{}\"\n",
+        generic_secret()
+    );
+    let found = scan_bytes("orchard/db.py", &line).findings;
+    assert_eq!(found.len(), 2, "{found:?}");
+    let serialized = serde_json::to_string(&found).unwrap();
+    assert!(
+        serialized.contains("\"class\":\"weak_literal\""),
+        "{serialized}"
+    );
+    assert!(
+        !serialized.contains(weak) && !serialized.contains(&generic_secret()),
+        "raw value leaked into serialized findings: {serialized}"
+    );
+    let sites = serde_json::to_string(&to_sites(&found, "snap")).unwrap();
+    assert!(!sites.contains(weak), "raw value leaked into packet sites");
 }

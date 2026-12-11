@@ -40,6 +40,109 @@ pub struct ContentFinding {
     pub entropy: f64,
     /// Masked preview: at most the first 4 chars + an ellipsis.
     pub masked: String,
+    /// What [`classify`] judged the value to be. Always an unsafe class: a
+    /// safe class makes no finding, only a count in [`SafeCounts`].
+    pub class: CredentialClass,
+}
+
+/// What one candidate value is, as decided by [`classify`]. Four classes are
+/// SAFE (the value is not a hardcoded credential) and three are UNSAFE (it is).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialClass {
+    /// An expression, not a literal: unquoted in a language that always
+    /// quotes its strings, or an unquoted dotted value.
+    Reference,
+    /// An environment or interpolation slot: `${X}`, `{{x}}`, `<X>`, `%s`,
+    /// an environment lookup.
+    Template,
+    /// A documented example or marker word, or a value equal to its own key
+    /// word (`password = "password"`).
+    Placeholder,
+    /// An env-var name, a config path, or a word phrase (see [`classify`]).
+    Name,
+    /// A provider token shape.
+    KnownToken,
+    /// A high-entropy literal in a secret-named setting.
+    StrongLiteral,
+    /// A weak, human-chosen literal in a secret-named setting.
+    WeakLiteral,
+}
+
+impl CredentialClass {
+    /// The safe classes, in the order [`SafeCounts`] reports them.
+    pub const SAFE: [CredentialClass; 4] = [
+        CredentialClass::Reference,
+        CredentialClass::Template,
+        CredentialClass::Placeholder,
+        CredentialClass::Name,
+    ];
+
+    pub fn is_safe(self) -> bool {
+        Self::SAFE.contains(&self)
+    }
+
+    /// The stable snake_case name, the same string serde writes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            CredentialClass::Reference => "reference",
+            CredentialClass::Template => "template",
+            CredentialClass::Placeholder => "placeholder",
+            CredentialClass::Name => "name",
+            CredentialClass::KnownToken => "known_token",
+            CredentialClass::StrongLiteral => "strong_literal",
+            CredentialClass::WeakLiteral => "weak_literal",
+        }
+    }
+}
+
+/// Lines judged safe, per safe class. A line with a finding is never counted,
+/// and a line counts once, under the class of its first safe candidate.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct SafeCounts {
+    pub reference: usize,
+    pub template: usize,
+    pub placeholder: usize,
+    pub name: usize,
+}
+
+impl SafeCounts {
+    fn add(&mut self, class: CredentialClass, n: usize) {
+        match class {
+            CredentialClass::Reference => self.reference += n,
+            CredentialClass::Template => self.template += n,
+            CredentialClass::Placeholder => self.placeholder += n,
+            CredentialClass::Name => self.name += n,
+            _ => {}
+        }
+    }
+
+    fn merge(&mut self, other: &SafeCounts) {
+        for (class, n) in other.by_class() {
+            self.add(class, n);
+        }
+    }
+
+    /// Every safe class with its count, in [`CredentialClass::SAFE`] order.
+    pub fn by_class(&self) -> [(CredentialClass, usize); 4] {
+        [
+            (CredentialClass::Reference, self.reference),
+            (CredentialClass::Template, self.template),
+            (CredentialClass::Placeholder, self.placeholder),
+            (CredentialClass::Name, self.name),
+        ]
+    }
+
+    pub fn total(&self) -> usize {
+        self.reference + self.template + self.placeholder + self.name
+    }
+}
+
+/// One scan's result: the findings, and the lines it judged safe.
+#[derive(Debug, Clone, Default)]
+pub struct ContentScan {
+    pub findings: Vec<ContentFinding>,
+    pub safe: SafeCounts,
 }
 
 /// One detection rule: a well-known token shape, or the generic high-entropy
@@ -57,20 +160,19 @@ struct Rule {
     /// where shape and entropy both say "uninteresting" and the words say
     /// otherwise.
     value_must_match: Option<Regex>,
-    /// Drop values whose SHAPE is a NAME rather than a generated credential
-    /// (see [`name_shaped`]). Set on the entropy-gated generic rule, whose
-    /// character-distribution score cannot tell an identifier from a token.
-    reject_name_shaped: bool,
-    /// The value must be a quoted string LITERAL when the file is written in
-    /// a language that always quotes them (see [`quoted_literal`] and
-    /// [`requires_quoted_literal`]). Set on the weak-credential rule, whose
-    /// unquoted branch exists for .ini/.env config and must not swallow a
-    /// bare identifier on the right-hand side of an assignment.
-    require_string_literal: bool,
+    /// The unsafe class a candidate gets when [`classify`] finds no safe
+    /// shape in it.
+    class: CredentialClass,
     /// The generic rule runs only where no specific rule matched the line:
     /// one secret is one finding, never one per overlapping rule.
     generic: bool,
 }
+
+/// A template or interpolation slot standing where a value would be: `${X}`,
+/// `{{ x }}`, `<X>`, `%X%`, `$X`, `%s`. An alternative in the assignment
+/// rules' value group, so a slot reaches [`classify`] and is counted.
+const SLOT: &str =
+    r"\$\{[^}\s]*\}|\{\{[^}]*\}\}|<[A-Za-z_][\w\-]*>|%[A-Za-z_]\w*%|\$[A-Za-z_]\w*|%s";
 
 /// The curated ruleset. Shapes follow the gitleaks-class canon: provider
 /// prefixes are stable public identifiers, so matching them is high-signal.
@@ -90,8 +192,7 @@ fn ruleset() -> &'static [Rule] {
                 secret_group: 1,
                 entropy_min: None,
                 value_must_match: None,
-                reject_name_shaped: false,
-                require_string_literal: false,
+                class: CredentialClass::KnownToken,
                 generic: false,
             },
             Rule {
@@ -102,8 +203,7 @@ fn ruleset() -> &'static [Rule] {
                 secret_group: 1,
                 entropy_min: Some(3.0),
                 value_must_match: None,
-                reject_name_shaped: false,
-                require_string_literal: false,
+                class: CredentialClass::KnownToken,
                 generic: false,
             },
             Rule {
@@ -114,8 +214,7 @@ fn ruleset() -> &'static [Rule] {
                 secret_group: 1,
                 entropy_min: None,
                 value_must_match: None,
-                reject_name_shaped: false,
-                require_string_literal: false,
+                class: CredentialClass::KnownToken,
                 generic: false,
             },
             Rule {
@@ -126,8 +225,7 @@ fn ruleset() -> &'static [Rule] {
                 secret_group: 1,
                 entropy_min: None,
                 value_must_match: None,
-                reject_name_shaped: false,
-                require_string_literal: false,
+                class: CredentialClass::KnownToken,
                 generic: false,
             },
             Rule {
@@ -138,8 +236,7 @@ fn ruleset() -> &'static [Rule] {
                 secret_group: 1,
                 entropy_min: None,
                 value_must_match: None,
-                reject_name_shaped: false,
-                require_string_literal: false,
+                class: CredentialClass::KnownToken,
                 generic: false,
             },
             Rule {
@@ -150,8 +247,7 @@ fn ruleset() -> &'static [Rule] {
                 secret_group: 1,
                 entropy_min: None,
                 value_must_match: None,
-                reject_name_shaped: false,
-                require_string_literal: false,
+                class: CredentialClass::KnownToken,
                 generic: false,
             },
             Rule {
@@ -162,23 +258,21 @@ fn ruleset() -> &'static [Rule] {
                 secret_group: 0,
                 entropy_min: None,
                 value_must_match: None,
-                reject_name_shaped: false,
-                require_string_literal: false,
+                class: CredentialClass::KnownToken,
                 generic: false,
             },
             Rule {
                 id: "generic_api_key",
                 description: "high-entropy literal assigned to a secret-named variable",
                 severity: "medium",
-                pattern: re(r#"(?i)\b(?:api[_\-]?key|apikey|secret|token|passwd|password|auth[_\-]?token|access[_\-]?token|client[_\-]?secret|private[_\-]?key)\b["']?\s*(?::=|=>|=|:)\s*["']([A-Za-z0-9+/_\-.=]{16,80})["']"#),
+                pattern: re(&r#"(?i)\b(?:api[_\-]?key|apikey|secret|token|passwd|password|auth[_\-]?token|access[_\-]?token|client[_\-]?secret|private[_\-]?key)\b["']?\s*(?::=|=>|=|:)\s*["']([A-Za-z0-9+/_\-.=]{16,80}|{SLOT})["']"#.replace("{SLOT}", SLOT)),
                 secret_group: 1,
-                entropy_min: Some(3.5),
-                value_must_match: None,
                 // Entropy is a character-distribution score, and IDENTIFIERS
                 // score well on it: `AUDIO_STT_AZURE_API_KEY` is 3.6
-                // bits/char.
-                reject_name_shaped: true,
-                require_string_literal: false,
+                // bits/char, which is why [`classify`] judges names.
+                entropy_min: Some(3.5),
+                value_must_match: None,
+                class: CredentialClass::StrongLiteral,
                 generic: true,
             },
             // WEAK AND SHIPPED BEATS STRONG AND COMMITTED. The generic rule
@@ -195,106 +289,31 @@ fn ruleset() -> &'static [Rule] {
             //   - the value had to be QUOTED and >=16 chars, excluding both
             //     .ini/.env/.properties style and short weak passwords
             //
-            // Severity stays medium/advisory.
+            // A weak password that ships is used: high severity, which blocks
+            // in runtime code (test support stays advisory, as for every rule).
             Rule {
                 id: "weak_default_credential",
                 description: "weak or default credential assigned to a secret-named setting",
-                severity: "medium",
+                severity: "high",
+                // The unquoted branch exists for .ini/.env/.properties, where
+                // an unquoted value IS the literal; [`classify`] judges an
+                // unquoted value in a language that always quotes its strings.
                 pattern: re(
-                    r#"(?i)[a-z0-9_.\-]*(?:passphrase|password|passwd|secret|api[_\-]?key|auth[_\-]?token|access[_\-]?token)\s*["']?\s*(?::=|=>|=|:)\s*["']?([A-Za-z0-9._\-]{4,80})["']?\s*$"#,
+                    &r#"(?i)[a-z0-9_.\-]*(?:passphrase|password|passwd|secret|api[_\-]?key|auth[_\-]?token|access[_\-]?token)\s*["']?\s*(?::=|=>|=|:)\s*["']?([A-Za-z0-9._\-]{4,80}|{SLOT})["']?\s*$"#
+                        .replace("{SLOT}", SLOT),
                 ),
                 secret_group: 1,
                 entropy_min: None,
-                // A dotted value is a CODE REFERENCE, not a literal:
-                // `password = request.authorization.password` reads a value, it
-                // does not set one, and the dotted form sailed through the
-                // character class on the first version of this rule. Requiring
-                // no interior dot also costs nothing, since real weak
-                // credentials do not contain them.
+                // Dots are allowed here so a dotted reference reaches
+                // [`classify`], which judges it.
                 value_must_match: Some(re(
-                    r#"(?i)^(?:[a-z0-9_\-]*(?:pass(?:word|wd|phrase)|letmein|qwerty|welcome|changeit|admin|root|default|insecure|notsecure)[a-z0-9_\-]*|[a-z_\-]*[0-9]{4,}[a-z0-9_\-]*)$"#,
+                    r#"(?i)^(?:[a-z0-9_.\-]*(?:pass(?:word|wd|phrase)|letmein|qwerty|welcome|changeit|admin|root|default|insecure|notsecure)[a-z0-9_.\-]*|[a-z_.\-]*[0-9]{4,}[a-z0-9_.\-]*)$"#,
                 )),
-                reject_name_shaped: false,
-                // The unquoted branch of the pattern above exists for
-                // .ini/.env/.properties, where an unquoted value IS the
-                // literal. In a language that always quotes its strings, an
-                // unquoted right-hand side is an EXPRESSION:
-                // `auth_row.password = new_password` sets a column from a
-                // parameter and contains no literal at all, yet it satisfied
-                // both the pattern and the `*password*` vocabulary.
-                require_string_literal: true,
+                class: CredentialClass::WeakLiteral,
                 generic: true,
             },
         ]
     })
-}
-
-/// Placeholder shapes that mean "this is not a real credential": documentation
-/// examples, template/interpolation slots, and masked-out runs. Checked against
-/// the matched VALUE and, for the textual markers, the whole line — AWS's
-/// documented `...EXAMPLE` key must never flag no matter which rule caught it.
-fn allowlisted(value: &str, line: &str) -> bool {
-    use std::sync::OnceLock;
-    static MARKERS: OnceLock<Regex> = OnceLock::new();
-    let markers = MARKERS.get_or_init(|| {
-        Regex::new(
-            r"(?i)example|placeholder|change[_\-]?me|dummy|sample|fake|deadbeef|your[_\-]|xxxx|\*\*\*",
-        )
-        .expect("static allowlist regex")
-    });
-    if markers.is_match(value) || markers.is_match(line) {
-        return true;
-    }
-    // Interpolation / template slots: ${VAR}, {{ var }}, <VAR>.
-    value.contains("${")
-        || (value.starts_with("{{") && value.ends_with("}}"))
-        || (value.starts_with('<') && value.ends_with('>'))
-}
-
-/// Values whose SHAPE is a NAME — an identifier, a config path, a phrase —
-/// rather than a generated credential. Shannon entropy scores character
-/// distribution, so it cannot make this distinction on its own: the env var
-/// name `AUDIO_STT_AZURE_API_KEY` scores 3.62 bits/char, over the generic
-/// rule's 3.5 gate.
-///
-/// Three shapes, each of which requires a SEPARATOR, so a single opaque run of
-/// characters — what base64, hex and every provider token actually look like —
-/// is never excluded by any of them:
-///
-///   1. SCREAMING_SNAKE_CASE with at least one underscore. An env var name.
-///      (`{'audio.stt.azure.api_key': 'AUDIO_STT_AZURE_API_KEY'}` — the dict
-///      KEY makes the site read as secret-named, the VALUE is a name.)
-///   2. A dotted path of lowercase identifier segments. A config path.
-///      (`{'API_KEY': 'audio.tts.api_key'}` — the same mapping table, read in
-///      the other direction.)
-///   3. Two or more purely ALPHABETIC tokens joined by `.`/`_`/`-`, with no
-///      digit anywhere. A name or a natural-language phrase: `current-password`
-///      in an HTML autocomplete attribute, `Anwendungs-DN-Passwort` in an i18n
-///      translation file.
-///
-/// The narrowing is bounded by the separator requirement and, for (3), by the
-/// absence of any digit: a generated credential is one opaque token, or it
-/// carries mixed case WITH digits. The residual miss is a word-list passphrase
-/// used as an api key (`api_key = "zebra-mango-tulip-quartz"`); a passphrase
-/// naming itself as one (`...-passphrase-...`) is still caught by the
-/// weak-credential rule's vocabulary, which does not use this check.
-fn name_shaped(value: &str) -> bool {
-    use std::sync::OnceLock;
-    static SHAPES: OnceLock<Vec<Regex>> = OnceLock::new();
-    let shapes = SHAPES.get_or_init(|| {
-        [
-            // 1. SCREAMING_SNAKE_CASE (>= 1 underscore).
-            r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$",
-            // 2. dotted lowercase config path (>= 1 dot).
-            r"^[a-z][a-z0-9]*(?:[_\-][a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:[_\-][a-z0-9]+)*)+$",
-            // 3. alphabetic word sequence, no digits (>= 2 tokens).
-            r"^[A-Za-z]+(?:[._\-][A-Za-z]+)+$",
-        ]
-        .iter()
-        .map(|p| Regex::new(p).expect("static name-shape regex"))
-        .collect()
-    });
-    shapes.iter().any(|re| re.is_match(value))
 }
 
 /// Extensions whose language ALWAYS quotes its string literals. In these files
@@ -306,24 +325,147 @@ const QUOTED_LITERAL_LANGS: &[&str] = &[
     "hpp", "hh", "m", "mm", "ex", "exs", "erl", "lua", "pl", "pm",
 ];
 
-/// Whether an unquoted value in this file can be a literal at all.
-fn requires_quoted_literal(rel_path: &str) -> bool {
-    Path::new(rel_path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| QUOTED_LITERAL_LANGS.contains(&e.to_ascii_lowercase().as_str()))
+/// Values equal to the secret word itself: `PASSWORD = "password"` names a
+/// config KEY, it does not set a credential.
+const KEY_WORDS: &[&str] = &[
+    "password",
+    "passwd",
+    "passphrase",
+    "secret",
+    "token",
+    "apikey",
+];
+
+/// The shapes [`classify`] reads, compiled once.
+struct Shapes {
+    /// Documentation and marker words, read on the value and the whole line:
+    /// AWS's documented `...EXAMPLE` key must never flag whichever rule
+    /// caught it.
+    markers: Regex,
+    /// An environment lookup written as a dotted value: `process.env.X`.
+    env_lookup: Regex,
+    /// SCREAMING_SNAKE_CASE with at least one underscore: an env var name.
+    env_name: Regex,
+    /// A dotted path of lowercase identifier segments: a config path.
+    config_path: Regex,
+    /// Two or more purely ALPHABETIC tokens joined by `.`/`_`/`-`, with no
+    /// digit anywhere: a name or a natural-language phrase.
+    phrase: Regex,
 }
 
-/// Whether the matched value is delimited by quotes on this line, i.e. it is a
-/// string literal rather than a bare token the rule's optional-quote branch
-/// picked up.
-fn quoted_literal(line: &str, span: std::ops::Range<usize>) -> bool {
-    let before = line[..span.start].chars().next_back();
-    let after = line[span.end..].chars().next();
-    matches!(
-        (before, after),
+fn shapes() -> &'static Shapes {
+    use std::sync::OnceLock;
+    static SHAPES: OnceLock<Shapes> = OnceLock::new();
+    SHAPES.get_or_init(|| {
+        let re = |p: &str| Regex::new(p).expect("static shape regex");
+        Shapes {
+            markers: re(
+                r"(?i)example|placeholder|change[_\-]?me|dummy|sample|fake|deadbeef|your[_\-]|xxxx|\*\*\*",
+            ),
+            env_lookup: re(r"^(?:process\.env|import\.meta\.env|ENV|env)\."),
+            env_name: re(r"^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$"),
+            config_path: re(
+                r"^[a-z][a-z0-9]*(?:[_\-][a-z0-9]+)*(?:\.[a-z][a-z0-9]*(?:[_\-][a-z0-9]+)*)+$",
+            ),
+            phrase: re(r"^[A-Za-z]+(?:[._\-][A-Za-z]+)+$"),
+        }
+    })
+}
+
+/// Decide what one candidate is. Every rule's match goes through here and is
+/// judged by the same shapes, in this order; only the gate that says whether a
+/// value is credential-shaped at all (the entropy floor, the weak vocabulary)
+/// stays the rule's own. `None` means the value failed that gate: no candidate.
+///
+/// The safe shapes:
+///
+///   - TEMPLATE: an env or interpolation slot (see [`SLOT`]) or an environment
+///     lookup. Decided before the gate: a slot holds no literal to judge.
+///   - PLACEHOLDER: a marker word on the value or the line, or a value equal
+///     to its own key word.
+///   - REFERENCE: an expression, not a literal. Unquoted in a language that
+///     always quotes its strings (`auth_row.password = new_password`), or an
+///     unquoted dotted value (`password = request.authorization.password`).
+///     The unquoted branch of the weak rule exists for .ini/.env/.properties,
+///     where an unquoted value IS the literal.
+///   - NAME: an env var name (`AUDIO_STT_AZURE_API_KEY`), a config path
+///     (`audio.tts.api_key`), or a word phrase (`current-password`). Entropy
+///     scores character distribution, so it cannot tell these from tokens: the
+///     env var name above is 3.62 bits/char. Each shape needs a SEPARATOR, so a
+///     single opaque run (base64, hex, a provider token) is never a name. A
+///     word phrase is a name only for a rule with no vocabulary: where the
+///     rule's own words matched it (`...-kek-passphrase-for-dev`), the phrase
+///     is the weak password.
+///
+/// A provider token shape is a literal wherever it stands: no expression or
+/// name looks like one, so only a template or placeholder overrides it.
+fn classify(
+    rule: &Rule,
+    line: &str,
+    span: std::ops::Range<usize>,
+    rel_path: &str,
+) -> Option<CredentialClass> {
+    let shapes = shapes();
+    let value = &line[span.clone()];
+
+    if value.contains("${")
+        || (value.starts_with("{{") && value.ends_with("}}"))
+        || (value.starts_with('<') && value.ends_with('>'))
+        || value.starts_with('%')
+        || value.starts_with('$')
+        || shapes.env_lookup.is_match(value)
+    {
+        return Some(CredentialClass::Template);
+    }
+
+    if rule
+        .entropy_min
+        .is_some_and(|min| shannon_entropy(value) < min)
+    {
+        return None;
+    }
+    if rule
+        .value_must_match
+        .as_ref()
+        .is_some_and(|vocab| !vocab.is_match(value))
+    {
+        return None;
+    }
+
+    if shapes.markers.is_match(value)
+        || shapes.markers.is_match(line)
+        || KEY_WORDS.contains(&value.to_ascii_lowercase().as_str())
+    {
+        return Some(CredentialClass::Placeholder);
+    }
+
+    if rule.class == CredentialClass::KnownToken {
+        return Some(CredentialClass::KnownToken);
+    }
+
+    let quoted = matches!(
+        (
+            line[..span.start].chars().next_back(),
+            line[span.end..].chars().next()
+        ),
         (Some('"'), Some('"')) | (Some('\''), Some('\''))
-    )
+    );
+    let always_quotes = Path::new(rel_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| QUOTED_LITERAL_LANGS.contains(&e.to_ascii_lowercase().as_str()));
+    if !quoted && (always_quotes || value.contains('.')) {
+        return Some(CredentialClass::Reference);
+    }
+
+    if shapes.env_name.is_match(value)
+        || shapes.config_path.is_match(value)
+        || (rule.value_must_match.is_none() && shapes.phrase.is_match(value))
+    {
+        return Some(CredentialClass::Name);
+    }
+
+    Some(rule.class)
 }
 
 /// Inline allow pragma. `rvl:allow` is the canonical form, chosen ahead of the
@@ -370,13 +512,15 @@ fn mask(secret: &str) -> String {
 /// findings. Line-oriented: token shapes and assignments are single-line
 /// constructs (a PEM body spans lines, but its HEADER — all we match — never
 /// does).
-pub fn scan_bytes(rel_path: &str, content: &str) -> Vec<ContentFinding> {
-    let mut out = Vec::new();
+pub fn scan_bytes(rel_path: &str, content: &str) -> ContentScan {
+    let mut out = ContentScan::default();
     for (idx, line) in content.lines().enumerate() {
         if inline_allow(line) {
             continue;
         }
         let mut specific_hit = false;
+        let mut line_hit = false;
+        let mut first_safe = None;
         for pass_generic in [false, true] {
             for rule in ruleset().iter().filter(|r| r.generic == pass_generic) {
                 // One secret is one finding: the generic rule yields to any
@@ -388,55 +532,33 @@ pub fn scan_bytes(rel_path: &str, content: &str) -> Vec<ContentFinding> {
                     let Some(m) = caps.get(rule.secret_group) else {
                         continue;
                     };
-                    let value = m.as_str();
-                    if allowlisted(value, line) {
+                    let Some(class) = classify(rule, line, m.range(), rel_path) else {
                         continue;
-                    }
-                    // A name is not a credential, and an expression is not a
-                    // literal: both checks read the VALUE's shape only.
-                    if rule.reject_name_shaped && name_shaped(value) {
+                    };
+                    if class.is_safe() {
+                        first_safe.get_or_insert(class);
                         continue;
-                    }
-                    if rule.require_string_literal
-                        && !quoted_literal(line, m.range())
-                        && requires_quoted_literal(rel_path)
-                    {
-                        continue;
-                    }
-                    let entropy = shannon_entropy(value);
-                    if let Some(min) = rule.entropy_min {
-                        if entropy < min {
-                            continue;
-                        }
-                    }
-                    if let Some(vocab) = &rule.value_must_match {
-                        if !vocab.is_match(value) {
-                            continue;
-                        }
-                        // `PASSWORD = "password"` names a config KEY, it does
-                        // not set a credential. A value identical to the
-                        // secret word itself is that shape, every time.
-                        if matches!(
-                            value.to_ascii_lowercase().as_str(),
-                            "password" | "passwd" | "passphrase" | "secret" | "token" | "apikey"
-                        ) {
-                            continue;
-                        }
                     }
                     if !rule.generic {
                         specific_hit = true;
                     }
-                    out.push(ContentFinding {
+                    line_hit = true;
+                    let value = m.as_str();
+                    out.findings.push(ContentFinding {
                         rule_id: rule.id.to_string(),
                         description: rule.description.to_string(),
                         severity: rule.severity.to_string(),
                         file: rel_path.to_string(),
                         line: (idx + 1) as u32,
-                        entropy,
+                        entropy: shannon_entropy(value),
                         masked: mask(value),
+                        class,
                     });
                 }
             }
+        }
+        if let (false, Some(class)) = (line_hit, first_safe) {
+            out.safe.add(class, 1);
         }
     }
     out
@@ -500,9 +622,10 @@ fn looks_binary(bytes: &[u8]) -> bool {
 
 /// Walk `root` and scan every non-binary, non-vendored, non-lockfile text
 /// file. Findings carry repo-relative forward-slash paths and are sorted
-/// (file, line, rule) so output is deterministic.
-pub fn scan_root(root: &Path) -> Vec<ContentFinding> {
-    let mut out = Vec::new();
+/// (file, line, rule) so output is deterministic; the safe counts are sums,
+/// so they are too.
+pub fn scan_root(root: &Path) -> ContentScan {
+    let mut out = ContentScan::default();
     // The shared walk honors .gitignore: a full-tree secret scan was
     // blocking commits on gitignored .env / debug material, which git never
     // commits, a false gate that reads as a scary leak on the first run.
@@ -523,9 +646,11 @@ pub fn scan_root(root: &Path) -> Vec<ContentFinding> {
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/");
-        out.extend(scan_bytes(&rel, &text));
+        let scan = scan_bytes(&rel, &text);
+        out.findings.extend(scan.findings);
+        out.safe.merge(&scan.safe);
     }
-    out.sort_by(|a, b| {
+    out.findings.sort_by(|a, b| {
         (a.file.as_str(), a.line, a.rule_id.as_str()).cmp(&(
             b.file.as_str(),
             b.line,
@@ -568,13 +693,15 @@ mod allow_token_tests {
         for token in ["rvl:allow", "rvlscan:allow", "gitleaks:allow"] {
             let line = format!("token: {key}  # {token} accepted, not a real secret");
             assert!(
-                scan_bytes("config.yaml", &line).is_empty(),
+                scan_bytes("config.yaml", &line).findings.is_empty(),
                 "`{token}` on the line must suppress the finding"
             );
         }
         // Without a marker, the same line still fires.
         assert!(
-            !scan_bytes("config.yaml", &format!("token: {key}\n")).is_empty(),
+            !scan_bytes("config.yaml", &format!("token: {key}\n"))
+                .findings
+                .is_empty(),
             "an unmarked secret must still fire"
         );
     }
@@ -622,7 +749,7 @@ mod gitignore_tests {
         )
         .unwrap();
 
-        let findings = scan_root(root);
+        let findings = scan_root(root).findings;
         let files: Vec<&str> = findings.iter().map(|f| f.file.as_str()).collect();
         assert!(
             files.iter().any(|f| f.contains("config.yaml")),
@@ -653,7 +780,7 @@ mod gitignore_tests {
             ),
         )
         .unwrap();
-        let findings = scan_root(root);
+        let findings = scan_root(root).findings;
         assert!(
             findings
                 .iter()
