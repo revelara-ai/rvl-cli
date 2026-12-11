@@ -35,7 +35,7 @@ pub fn run_login() -> ExitCode {
         api_url
     };
 
-    print!("{}", api_key_prompt(&cfg));
+    print!("{}", api_key_prompt(!cfg.api_key.is_empty()));
     let _ = std::io::stdout().flush();
     let api_key = match read_secret() {
         Ok(k) => k,
@@ -193,12 +193,13 @@ pub fn status_output(
 }
 
 /// The text `login` prints before reading the API key. With no key set
-/// yet it first says where to create one.
-fn api_key_prompt(cfg: &DataConfig) -> String {
-    if cfg.api_key.is_empty() {
-        format!("Create a key at {API_KEYS_URL}\nAPI Key: ")
-    } else {
+/// yet it first says where to create one. It takes only whether a key is
+/// set, never the config, so the key itself cannot reach the output.
+fn api_key_prompt(key_set: bool) -> String {
+    if key_set {
         "API Key [set] (Enter to keep): ".to_string()
+    } else {
+        format!("Create a key at {API_KEYS_URL}\nAPI Key: ")
     }
 }
 
@@ -277,20 +278,15 @@ mod tests {
 
     #[test]
     fn api_key_prompt_without_a_key_says_where_to_create_one() {
-        let cfg = DataConfig::default();
         assert_eq!(
-            api_key_prompt(&cfg),
+            api_key_prompt(false),
             "Create a key at https://app.revelara.ai/settings/api-keys\nAPI Key: "
         );
     }
 
     #[test]
-    fn api_key_prompt_with_a_key_adds_nothing() {
-        let cfg = DataConfig {
-            api_key: "pk_test_invented".into(),
-            ..DataConfig::default()
-        };
-        assert_eq!(api_key_prompt(&cfg), "API Key [set] (Enter to keep): ");
+    fn api_key_prompt_with_a_key_set_adds_nothing() {
+        assert_eq!(api_key_prompt(true), "API Key [set] (Enter to keep): ");
     }
 
     #[test]
