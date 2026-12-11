@@ -863,6 +863,105 @@ fn path_scoped_waiver_matches_the_finding_file() {
     );
 }
 
+/// A weak, human-chosen password in runtime code blocks, and its fix names
+/// both actions: a strong password, and a secret store. The same password
+/// in test support stays advisory, as every secret there does.
+#[test]
+fn a_weak_password_in_runtime_code_blocks_with_both_fixes() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("orchard")).unwrap();
+    std::fs::create_dir_all(repo.join("tests")).unwrap();
+    let line = "LEDGER_DB_PASSWORD = \"Orchard20240101\"\n";
+    std::fs::write(repo.join("orchard/db.py"), line).unwrap();
+    std::fs::write(repo.join("tests/test_ledger.py"), line).unwrap();
+    // The Python files need a spec set; an empty one keeps the secret lane alone.
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, r#"{"apis":[],"configs":[]}"#).unwrap();
+    let out_path = dir.path().join("out.json");
+    let out = bin()
+        .arg("scan")
+        .arg(&repo)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(EXIT_BLOCKED), "{stdout}");
+    assert!(!stdout.contains("Orchard20240101"), "{stdout}");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let rows: Vec<&serde_json::Value> = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| f["class"] == "secret.weak_default_credential")
+        .collect();
+    let runtime = rows
+        .iter()
+        .find(|f| f["site"] == "orchard/db.py:1")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_eq!(runtime["severity"], "blocking", "{rows:#?}");
+    let fix = runtime["fix"].as_str().unwrap();
+    assert!(
+        fix.contains("strong password") && fix.contains("secret store"),
+        "{fix}"
+    );
+    let test_row = rows
+        .iter()
+        .find(|f| f["site"] == "tests/test_ledger.py:1")
+        .unwrap_or_else(|| panic!("{rows:#?}"));
+    assert_ne!(test_row["severity"], "blocking", "{rows:#?}");
+}
+
+/// `--verbose` adds one stderr line: the credential-shaped lines the secret
+/// scan judged safe, by kind. Without it nothing new prints.
+#[test]
+fn verbose_prints_the_safe_count_line_and_only_with_the_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("orchard")).unwrap();
+    std::fs::write(
+        repo.join("orchard/accounts.py"),
+        "member.password = incoming_password\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("stack.env"),
+        "LEDGER_PASSWORD=${ORCHARD_LEDGER_PASSWORD}\nBROKER_SECRET=$ORCHARD_BROKER\n",
+    )
+    .unwrap();
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, r#"{"apis":[],"configs":[]}"#).unwrap();
+    let scan = |verbose: bool| {
+        let mut cmd = bin();
+        cmd.arg("scan").arg(&repo).arg("--specs-file").arg(&specs);
+        if verbose {
+            cmd.arg("--verbose");
+        }
+        let out = cmd
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .env("HOME", dir.path().join("home"))
+            .output()
+            .expect("failed to run rvl");
+        assert!(scan_reached_a_verdict(&out), "{out:?}");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    let loud = scan(true);
+    let lines: Vec<&str> = loud.lines().filter(|l| l.contains("judged safe")).collect();
+    assert_eq!(
+        lines,
+        vec!["3 credential-shaped lines judged safe: 1 reference, 2 templates"],
+        "{loud}"
+    );
+    let quiet = scan(false);
+    assert!(!quiet.contains("judged safe"), "{quiet}");
+}
+
 /// One secret class, two different tokens: one in `a.toml`, one in `b.toml`.
 /// Scans with a `secret.github_token` waiver whose `paths:` line is `paths`
 /// (none when empty) and returns (exit code, stdout, the `--out` document,

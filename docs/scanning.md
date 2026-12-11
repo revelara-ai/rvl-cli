@@ -674,6 +674,7 @@ channels precisely.
 | `rvl scan [path]` | Full deterministic scan |
 | `rvl scan --incremental` | Warm re-scan from the packet index |
 | `rvl scan --include-tests` | Full scan that also reads test code |
+| `rvl scan --verbose` | Also prints how many credential-shaped lines the secret scan judged safe, by kind |
 | `rvl explain <id>` | Expand one finding: sites, control, fix |
 | `rvl suppress <id>` | Waive a finding into `.revelara.yaml` |
 | `rvl report [--json]` | Privacy preview: the exact shape-only payload |

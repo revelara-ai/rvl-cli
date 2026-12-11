@@ -189,6 +189,10 @@ enum Cmd {
         /// re-parsed files alone.
         #[arg(long)]
         include_tests: bool,
+        /// Print more detail on stderr: how many credential-shaped lines the
+        /// secret scan judged safe, by kind.
+        #[arg(long)]
+        verbose: bool,
         // Delta gating is an earlier change; the changed set being git's rather
         // than the packet index's is an earlier change.
         /// Report and gate ONLY on findings in the files this change touched.
@@ -4606,11 +4610,17 @@ const SECRETS_CONTROL: &str = "RC-043";
 const SECRETS_FIX: &str = "remove the secret from source, rotate it immediately, and load it \
      from a centralized secret manager (RC-043)";
 
+/// Fix guidance for a weak password: it is guessable whether or not it leaked,
+/// so the fix is a stronger one as well as a safer place to keep it.
+const WEAK_SECRET_FIX: &str = "rotate it to a strong password, and store it in a secret store \
+     instead of source (RC-043)";
+
 /// Built-in class judgments for content findings, one per rule x scope class.
 /// Token shapes are high severity (blocking) everywhere except test support,
-/// where a planted fixture credential is the common case; the generic entropy
-/// rule stays medium (advisory) everywhere because shape alone is weak
-/// evidence. `verdict` is always `surface`: a matched secret is never spam.
+/// where a planted fixture credential is the common case; a weak password is
+/// high in runtime code only; the generic entropy rule stays medium
+/// (advisory) everywhere because shape alone is weak evidence. `verdict` is
+/// always `surface`: a matched secret is never spam.
 fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage::ClassJudgment> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -4625,7 +4635,11 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
             "dev_only",
             "backfill",
         ] {
-            let severity = if scope == "test_support" || f.severity != "high" {
+            let weak = f.class == rvl_content::CredentialClass::WeakLiteral;
+            let severity = if scope == "test_support"
+                || f.severity != "high"
+                || (weak && scope != "runtime")
+            {
                 "medium"
             } else {
                 "high"
@@ -4635,7 +4649,7 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
                 scope: scope.to_string(),
                 verdict: "surface".to_string(),
                 severity: severity.to_string(),
-                fix: SECRETS_FIX.to_string(),
+                fix: if weak { WEAK_SECRET_FIX } else { SECRETS_FIX }.to_string(),
                 control: SECRETS_CONTROL.to_string(),
                 provenance: Default::default(),
             });
@@ -4648,11 +4662,12 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
 /// Verdicts are pre-decided (`Violates`): a content-pattern match IS the
 /// evidence, there is no spec question to propagate. The waiver key downstream
 /// is the class rule `secret.<rule_id>`, so `rvl suppress` and hand-written
-/// `.revelara.yaml` waivers work unchanged.
-fn content_items(path: &Path) -> Vec<rvl_triage::TriagedItem> {
-    let findings = rvl_content::scan_root(path);
+/// `.revelara.yaml` waivers work unchanged. Also returns the lines the lane
+/// judged safe, for `--verbose`.
+fn content_items(path: &Path) -> (Vec<rvl_triage::TriagedItem>, rvl_content::SafeCounts) {
+    let rvl_content::ContentScan { findings, safe } = rvl_content::scan_root(path);
     if findings.is_empty() {
-        return Vec::new();
+        return (Vec::new(), safe);
     }
     let sites = rvl_content::to_sites(&findings, &snapshot_name(path));
     let rows: Vec<(String, rvl_core::Verdict, String)> = sites
@@ -4666,7 +4681,38 @@ fn content_items(path: &Path) -> Vec<rvl_triage::TriagedItem> {
             )
         })
         .collect();
-    rvl_triage::triage(&sites, &rows, &content_judgments(&findings))
+    (
+        rvl_triage::triage(&sites, &rows, &content_judgments(&findings)),
+        safe,
+    )
+}
+
+/// The `--verbose` line: how many credential-shaped lines the content lane
+/// judged safe, by class, e.g. "14 credential-shaped lines judged safe: 9
+/// references, 3 templates, 2 placeholders". A class with none is left out.
+fn safe_counts_line(safe: &rvl_content::SafeCounts) -> String {
+    let plural = |n: usize, word: &str| {
+        if n == 1 {
+            format!("{n} {word}")
+        } else {
+            format!("{n} {word}s")
+        }
+    };
+    let parts: Vec<String> = safe
+        .by_class()
+        .iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(class, n)| plural(*n, class.as_str()))
+        .collect();
+    let head = format!(
+        "{} judged safe",
+        plural(safe.total(), "credential-shaped line")
+    );
+    if parts.is_empty() {
+        head
+    } else {
+        format!("{head}: {}", parts.join(", "))
+    }
 }
 
 /// Resolve the color decision, honoring `--color` then NO_COLOR and a non-tty
@@ -4805,6 +4851,7 @@ fn run_scan(
     // Run under `--hook`: the scan budget bounds the whole scan.
     hook: bool,
     limits: budget::Limits,
+    verbose: bool,
 ) -> anyhow::Result<ExitCode> {
     let start = std::time::Instant::now();
     let progress = progress::scan();
@@ -4823,7 +4870,11 @@ fn run_scan(
     // is an escape-hatch replay of a prebuilt stream, possibly from another
     // tree entirely, so scanning PATH's content would mix two repos: skip.
     let citems = if retrieved.is_none() {
-        content_items(path)
+        let (items, safe) = content_items(path);
+        if verbose {
+            progress.suspend(|| eprintln!("{}", safe_counts_line(&safe)));
+        }
+        items
     } else {
         Vec::new()
     };
@@ -6687,6 +6738,7 @@ fn run_scan_incremental(
     base_chain: &base_ref::Chain,
     blend: bool,
     limits: budget::Limits,
+    verbose: bool,
 ) -> anyhow::Result<ExitCode> {
     let start = std::time::Instant::now();
     let progress = progress::scan();
@@ -6887,7 +6939,10 @@ fn run_scan_incremental(
     // scan rather than riding the packet index.
     // The content lane walks the live tree, so it needs the same scoping or a
     // secret in an untouched file reappears on every commit.
-    let mut content = content_items(path);
+    let (mut content, safe) = content_items(path);
+    if verbose {
+        progress.suspend(|| eprintln!("{}", safe_counts_line(&safe)));
+    }
     if changed_only {
         content.retain(|t| {
             t.example_sites
@@ -7109,7 +7164,7 @@ fn run_explain(
     // Mirror the scan's content lane so a `secret.*` finding id resolves in
     // the live fallback too (skipped for --retrieved, same as scan).
     if retrieved.is_none() {
-        items.extend(content_items(path));
+        items.extend(content_items(path).0);
     }
     let mut ladder_findings = triage_to_findings(&items, Some(&specs), Some(path));
     ladder_findings.extend(resolve_structure_findings(retrieved, &stream.text, path));
@@ -7184,7 +7239,7 @@ fn run_suppress(
                 )?;
                 // Same content-lane mirror as explain's live fallback.
                 if retrieved.is_none() {
-                    items.extend(content_items(scan_path));
+                    items.extend(content_items(scan_path).0);
                 }
                 let mut ladder_findings = triage_to_findings(&items, Some(&specs), Some(scan_path));
                 ladder_findings.extend(resolve_structure_findings(
@@ -8945,6 +9000,7 @@ fn run() -> anyhow::Result<ExitCode> {
             mode,
             hook,
             spec_version,
+            verbose,
             ..
         } => {
             autosync::set_pin(autosync::resolve_pin(spec_version));
@@ -9053,6 +9109,7 @@ fn run() -> anyhow::Result<ExitCode> {
                     &base_chain,
                     blend,
                     limits,
+                    verbose,
                 )
             } else {
                 // Hook adjudication is delta-scoped by definition; without
@@ -9081,6 +9138,7 @@ fn run() -> anyhow::Result<ExitCode> {
                     blend,
                     hook.is_some(),
                     limits,
+                    verbose,
                 )
             };
             // After the scan, never before: the check it starts can install
