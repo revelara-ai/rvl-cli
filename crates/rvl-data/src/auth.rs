@@ -13,7 +13,7 @@
 //! the skills machinery this crate deliberately does not depend on.
 
 use crate::client::{resolve_organization_id, validate_credentials, Client};
-use crate::config::{self, DataConfig, DEFAULT_API_URL};
+use crate::config::{self, DataConfig, API_KEYS_URL, DEFAULT_API_URL};
 use crate::{CmdResult, Failure, BIN};
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -35,11 +35,7 @@ pub fn run_login() -> ExitCode {
         api_url
     };
 
-    if !cfg.api_key.is_empty() {
-        print!("API Key [set] (Enter to keep): ");
-    } else {
-        print!("API Key: ");
-    }
+    print!("{}", api_key_prompt(&cfg));
     let _ = std::io::stdout().flush();
     let api_key = match read_secret() {
         Ok(k) => k,
@@ -196,6 +192,16 @@ pub fn status_output(
     Ok(out)
 }
 
+/// The text `login` prints before reading the API key. With no key set
+/// yet it first says where to create one.
+fn api_key_prompt(cfg: &DataConfig) -> String {
+    if cfg.api_key.is_empty() {
+        format!("Create a key at {API_KEYS_URL}\nAPI Key: ")
+    } else {
+        "API Key [set] (Enter to keep): ".to_string()
+    }
+}
+
 fn prompt(msg: &str) -> String {
     print!("{msg}");
     let _ = std::io::stdout().flush();
@@ -267,6 +273,24 @@ mod tests {
             !out.contains("pk_live_abcdef123456"),
             "full key must never print"
         );
+    }
+
+    #[test]
+    fn api_key_prompt_without_a_key_says_where_to_create_one() {
+        let cfg = DataConfig::default();
+        assert_eq!(
+            api_key_prompt(&cfg),
+            "Create a key at https://app.revelara.ai/settings/api-keys\nAPI Key: "
+        );
+    }
+
+    #[test]
+    fn api_key_prompt_with_a_key_adds_nothing() {
+        let cfg = DataConfig {
+            api_key: "pk_test_invented".into(),
+            ..DataConfig::default()
+        };
+        assert_eq!(api_key_prompt(&cfg), "API Key [set] (Enter to keep): ");
     }
 
     #[test]

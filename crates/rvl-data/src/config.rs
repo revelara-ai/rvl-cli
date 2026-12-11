@@ -35,6 +35,9 @@ use std::sync::OnceLock;
 /// The production default API endpoint, matching rvl-cli's `DefaultAPIURL`.
 pub const DEFAULT_API_URL: &str = "https://api.revelara.ai";
 
+/// The web page where a user creates or replaces an API key.
+pub const API_KEYS_URL: &str = "https://app.revelara.ai/settings/api-keys";
+
 /// The context that holds the profile of a file written before named
 /// contexts, and the one `login` and `config set` write when none is
 /// selected.
