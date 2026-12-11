@@ -2550,12 +2550,24 @@ def is_test_path(rel):
             and base.endswith(".py"))
 
 
-def discover(root, files_arg):
+def read_file_list(path):
+    """The repo-relative paths in a --file-list file, each ended by a NUL."""
+    with open(path, "rb") as f:
+        data = f.read()
+    return [p.decode("utf-8", "surrogateescape")
+            for p in data.split(b"\0") if p]
+
+
+def discover(root, files_arg, listed=None):
     """Yield (abs_path, emit_relative_path) for the files to index.
 
     With --files, only the listed (repo-relative) files are processed -- the
     incremental reload path. Matching is exact-path (via normpath), never a
     prefix, so a shallow reload of db.py does not pull in db_extra.py.
+
+    `listed` is the --file-list: the source files the caller chose. It
+    replaces the walk of `root`, so it is the whole tree as far as this run
+    knows.
     """
     if files_arg:
         for raw in files_arg.split(","):
@@ -2564,6 +2576,12 @@ def discover(root, files_arg):
                 continue
             abs_path = name if os.path.isabs(name) else os.path.join(root, name)
             abs_path = os.path.normpath(abs_path)
+            if os.path.isfile(abs_path) and abs_path.endswith(".py"):
+                yield abs_path, _rel(root, abs_path)
+        return
+    if listed is not None:
+        for name in listed:
+            abs_path = os.path.normpath(os.path.join(root, name))
             if os.path.isfile(abs_path) and abs_path.endswith(".py"):
                 yield abs_path, _rel(root, abs_path)
         return
@@ -2576,13 +2594,18 @@ def discover(root, files_arg):
                 yield abs_path, _rel(root, abs_path)
 
 
-def run_retrieve(root, snapshot, files_arg, include_tests=False):
+def run_retrieve(root, snapshot, files_arg, include_tests=False, listed=None):
     """Retrieve every discovered file. Returns (records, stats) where stats
     counts what was attempted: {"files_total", "files_parsed", "files_failed"}
     plus "test_files_skipped", which is NOT in files_total: a skipped file was
     never attempted, and counting it would make a tests-only tree read as
     "every file failed to parse".
+
+    With `listed` (--file-list) the caller has already chosen which files are
+    test material, so no file is skipped here.
     """
+    if listed is not None:
+        include_tests = True
     records = []
     graph = CallGraph()
     seen = set()
@@ -2590,7 +2613,7 @@ def run_retrieve(root, snapshot, files_arg, include_tests=False):
     # NAMED, not just counted: rvl's packet index flags each skipped file so
     # a warm scan can report the repository-wide number from reused entries.
     skipped = []
-    for abs_path, file_path in discover(root, files_arg):
+    for abs_path, file_path in discover(root, files_arg, listed):
         if not include_tests and is_test_path(file_path):
             skipped.append(file_path)
             continue
@@ -2608,7 +2631,7 @@ def run_retrieve(root, snapshot, files_arg, include_tests=False):
         # reloaded file gets the packets a full run would give it. The other
         # files are read for their edges and nothing else. They are not in
         # the stats, and one that fails to parse costs only its own edges.
-        for abs_path, file_path in discover(root, ""):
+        for abs_path, file_path in discover(root, "", listed):
             if file_path in seen:
                 continue
             if not include_tests and is_test_path(file_path):
@@ -2691,6 +2714,10 @@ def build_parser():
     p.add_argument("--files", default="",
                    help="comma-separated repo-relative .py files; emit packets "
                         "only for these (incremental reload path)")
+    p.add_argument("--file-list", default=None,
+                   help="file of NUL-separated repo-relative paths: read "
+                        "these files instead of walking --root, and skip "
+                        "none of them as test material")
     p.add_argument("--include-tests", action="store_true",
                    help="also retrieve test paths (tests/, test/, testing/, "
                         "fixtures/, conftest.py, test_*.py, *_test.py), "
@@ -2717,8 +2744,10 @@ def main(argv=None):
                   file=sys.stderr)
             return 2
         snapshot = args.name or os.path.basename(root.rstrip(os.sep)) or root
+        listed = (read_file_list(args.file_list)
+                  if args.file_list is not None else None)
         records, stats = run_retrieve(root, snapshot, args.files,
-                                      args.include_tests)
+                                      args.include_tests, listed)
         emit(records)
         emit_stats(snapshot, stats, len(records))
         print("{}: {} retrieved sites ({} files, {} failed, {} test files "

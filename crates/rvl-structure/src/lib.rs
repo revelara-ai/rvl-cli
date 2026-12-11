@@ -45,6 +45,7 @@ mod sast;
 mod synthetic_monitoring;
 mod terraform_state;
 
+pub use evidence::is_test_material;
 pub use golden_signals::GoldenSignalsFacts;
 pub use ingress_limits::{IngressLimitsFacts, LIMITER_VOCABULARY};
 pub use inventory::inventory;

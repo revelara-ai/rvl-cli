@@ -7,7 +7,14 @@ decides nothing about reliability, it only says what the code is.
     node tsindex.js --retrieve --root <repo> --name <snapshot>     # full load
     node tsindex.js --retrieve --root <repo> --files a.ts,b.ts     # incremental reload
     node tsindex.js --retrieve --root <repo> --include-tests       # also read test paths
+    node tsindex.js --retrieve --root <repo> --file-list <file>    # read these files, no walk
     node tsindex.js --packet-schema                                # negotiate before loading
+
+`--file-list` names a file of repo-relative paths, each ended by a NUL. The
+listed files are the program's root files and the only ones read for
+packets; `tsconfig.json` is read for its options and its file globs are not
+expanded. None of them is skipped as test material: the caller decided. rvl
+passes one on every scan.
 
 `--packet-schema` prints two lines: the contract version, then
 `content-version <12 hex digits>`, the start of a sha256 of `tsindex.js` itself. The first

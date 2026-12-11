@@ -76,31 +76,7 @@ fn scan_out_lists_the_rate_limiter_decision_in_a_handler_as_a_protective_site() 
         repo.path(),
     );
     let work = tempfile::tempdir().unwrap();
-    let specs = work.path().join("specs.json");
-    std::fs::write(&specs, r#"{"apis":[]}"#).unwrap();
-    let out_path = work.path().join("scan.json");
-    let out = Command::new(env!("CARGO_BIN_EXE_rvl"))
-        .arg("scan")
-        .arg(repo.path())
-        .arg("--specs-file")
-        .arg(&specs)
-        .arg("--out")
-        .arg(&out_path)
-        .env("RVL_GOINDEX", &goindex)
-        .env("RVL_CACHE_DIR", work.path().join("cache"))
-        .env_remove("RVL_BASE_REF")
-        .env_remove("GITHUB_BASE_REF")
-        .env_remove("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
-        .output()
-        .expect("failed to run rvl");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        out_path.is_file(),
-        "scan wrote no --out document: {stdout}\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let doc: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let (doc, stdout) = scan(repo.path(), work.path(), &goindex, &[]);
     let rows = doc["protective_sites"]
         .as_array()
         .expect("protective_sites must be a JSON array");
@@ -125,13 +101,12 @@ fn scan_out_lists_the_rate_limiter_decision_in_a_handler_as_a_protective_site() 
         "the enclosing function is the handler with its refusal: {body}"
     );
 
-    // The test file's call is reported, scoped as test material.
-    let test: Vec<&serde_json::Value> = rows
-        .iter()
-        .filter(|r| r["file"] == "main_test.go")
-        .collect();
-    assert_eq!(test.len(), 1, "{rows:#?}");
-    assert_eq!(test[0]["scope"], "test_support");
+    // Test material is not read by default, so the test file's call is not
+    // reported.
+    assert!(
+        !rows.iter().any(|r| r["file"] == "main_test.go"),
+        "{rows:#?}"
+    );
 
     // Never judged: no eval row is a limiter's.
     let judged = doc["sites"].as_array().unwrap().iter().any(|r| {
@@ -145,7 +120,55 @@ fn scan_out_lists_the_rate_limiter_decision_in_a_handler_as_a_protective_site() 
     );
     // And COVERAGE counts the sites beside the census.
     assert!(
+        stdout.contains("go protective sites (rate limiter decisions, not judged): 3"),
+        "{stdout}"
+    );
+
+    // With test material asked for, the test file's call is reported, scoped
+    // as test material.
+    let (doc, stdout) = scan(repo.path(), work.path(), &goindex, &["--include-tests"]);
+    let rows = doc["protective_sites"].as_array().unwrap();
+    let test: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|r| r["file"] == "main_test.go")
+        .collect();
+    assert_eq!(test.len(), 1, "{rows:#?}");
+    assert_eq!(test[0]["scope"], "test_support");
+    assert!(
         stdout.contains("go protective sites (rate limiter decisions, not judged): 4"),
         "{stdout}"
     );
+}
+
+/// Scan `repo` with `goindex` and `extra` arguments; the `--out` document and
+/// stdout.
+fn scan(repo: &Path, work: &Path, goindex: &Path, extra: &[&str]) -> (serde_json::Value, String) {
+    let specs = work.join("specs.json");
+    std::fs::write(&specs, r#"{"apis":[]}"#).unwrap();
+    let out_path = work.join("scan.json");
+    let _ = std::fs::remove_file(&out_path);
+    let out = Command::new(env!("CARGO_BIN_EXE_rvl"))
+        .arg("scan")
+        .arg(repo)
+        .args(extra)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_GOINDEX", goindex)
+        .env("RVL_CACHE_DIR", work.join("cache"))
+        .env_remove("RVL_BASE_REF")
+        .env_remove("GITHUB_BASE_REF")
+        .env_remove("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out_path.is_file(),
+        "scan wrote no --out document: {stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    (doc, stdout.into_owned())
 }

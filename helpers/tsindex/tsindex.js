@@ -1604,19 +1604,28 @@ function isTestPath(rel) {
 // replaced: a project may legitimately exclude .js from its build while still
 // shipping .js that makes I/O calls, and this is a reliability scan, not a
 // compile.
-function buildProgram(root) {
+//
+// With `listed` (--file-list, repo-relative paths) the caller chose the files:
+// they are the root files, the tsconfig is read for its options only, and
+// nothing under root is globbed or walked.
+function buildProgram(root, listed) {
   const tsconfigPath = path.join(root, 'tsconfig.json');
+  const listedAbs = listed ? listed.map((f) => path.join(root, f)) : null;
   if (fs.existsSync(tsconfigPath)) {
     const configFile = ts.readConfigFile(tsconfigPath, ts.sys.readFile);
+    const host = listedAbs
+      ? Object.assign({}, ts.sys, { readDirectory: () => [] })
+      : ts.sys;
     const parsed = ts.parseJsonConfigFileContent(
       configFile.config || {},
-      ts.sys,
+      host,
       root,
     );
     const options = Object.assign({}, parsed.options, {
       noEmit: true,
       allowJs: true,
     });
+    if (listedAbs) return ts.createProgram({ rootNames: listedAbs, options });
     const known = new Set(parsed.fileNames);
     for (const f of discoverSources(root)) {
       if (!known.has(f)) known.add(f);
@@ -1632,7 +1641,7 @@ function buildProgram(root) {
     noEmit: true,
     strict: false,
   };
-  const rootNames = discoverSources(root);
+  const rootNames = listedAbs || discoverSources(root);
   return ts.createProgram({ rootNames, options });
 }
 
@@ -1672,8 +1681,22 @@ function siteKey(rec) {
 // Retrieval
 // ---------------------------------------------------------------------------
 
-function runRetrieve(root, snapshot, filesArg, includeTests) {
-  const program = buildProgram(root);
+// readFileList returns the repo-relative paths in a --file-list file, each
+// ended by a NUL.
+function readFileList(file) {
+  return fs
+    .readFileSync(file, 'utf8')
+    .split('\0')
+    .filter(Boolean)
+    .map((p) => p.split(path.sep).join('/'));
+}
+
+// With `listed` (--file-list) only those files are read for sites and
+// constructions, and none is skipped as test material: the caller decided.
+function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
+  const program = buildProgram(root, listed);
+  const listedSet = listed ? new Set(listed) : null;
+  if (listedSet) includeTests = true;
   const checker = program.getTypeChecker();
   // Syntactic attribution reads the program's `paths` plus every workspace
   // tsconfig's, so a repo with no tsconfig anywhere simply has no aliases. Reset per run rather than per process: the
@@ -1694,7 +1717,8 @@ function runRetrieve(root, snapshot, filesArg, includeTests) {
     const fn = sf.fileName.replace(/\\/g, '/');
     if (fn.includes('/node_modules/')) return false;
     const real = realOr(sf.fileName);
-    return real.startsWith(rootReal + path.sep) || real === rootReal;
+    if (!(real.startsWith(rootReal + path.sep) || real === rootReal)) return false;
+    return !listedSet || listedSet.has(relPathOf(sf.fileName));
   };
 
   // Incremental filter: restrict emitted files to this exact-path set.
@@ -2506,6 +2530,7 @@ function parseArgs(argv) {
     root: '.',
     name: null,
     files: '',
+    fileList: null,
     includeTests: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -2525,6 +2550,9 @@ function parseArgs(argv) {
         break;
       case '--files':
         args.files = argv[++i] || '';
+        break;
+      case '--file-list':
+        args.fileList = argv[++i] || '';
         break;
       case '--include-tests':
         args.includeTests = true;
@@ -2641,6 +2669,7 @@ function main(argv) {
       snapshot,
       args.files,
       args.includeTests,
+      args.fileList !== null ? readFileList(args.fileList) : null,
     );
     if (
       repoConfig.dependency_trees_uninstalled > 0 &&
@@ -2687,7 +2716,7 @@ function main(argv) {
 
   process.stderr.write(
     'usage: tsindex --packet-schema | --retrieve --root <dir> [--name <snap>] ' +
-      '[--files a.ts,b.ts] [--include-tests]\n',
+      '[--files a.ts,b.ts] [--file-list <file>] [--include-tests]\n',
   );
   return 2;
 }

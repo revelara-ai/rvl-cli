@@ -128,6 +128,16 @@ pub(crate) fn not_evidence(rp: &str, name: &str, head: &str) -> Option<NotEviden
     }
 }
 
+/// Whether the file at repo-relative, forward-slashed `rp` is test
+/// material: a test file by name, or a file in a test, fixture or mock
+/// directory. The same answer [`not_evidence`] gives as
+/// [`NotEvidence::TestMaterial`], for a caller that only asks this.
+pub fn is_test_material(rp: &str) -> bool {
+    let (dirs, name) = rp.rsplit_once('/').unwrap_or(("", rp));
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name, ""));
+    test_file(stem, &ext.to_ascii_lowercase(), name) || dirs.split('/').any(test_dir)
+}
+
 /// Whether directory segment `d` is a test, fixture or mock directory.
 pub(crate) fn test_dir(d: &str) -> bool {
     TEST_DIRS.contains(&d.to_ascii_lowercase().as_str())
@@ -263,6 +273,28 @@ mod tests {
             "mocks/server.go",
         ] {
             assert_eq!(reason(rp, ""), Some(NotEvidence::TestMaterial), "{rp}");
+        }
+    }
+
+    #[test]
+    fn test_material_reads_names_and_directories() {
+        for rp in [
+            "testdata/client.py",
+            "web/testdata/client.ts",
+            "pkg/store_test.go",
+            "tests/test_pool.py",
+            "src/Ledger/LedgerTests.cs",
+            "app/queue.spec.ts",
+        ] {
+            assert!(is_test_material(rp), "{rp}");
+        }
+        for rp in [
+            "client.py",
+            "contest/score.py",
+            "src/attestation.ts",
+            "Testament.java",
+        ] {
+            assert!(!is_test_material(rp), "{rp}");
         }
     }
 

@@ -108,11 +108,11 @@ func TestProtectiveSitesNeedNoTestLoadWithoutALimiter(t *testing.T) {
 	// The fixture module imports no listed package, so no package's tests
 	// are loaded a second time.
 	pkgs := loadFixture(t, "testdata/fixture")
-	if p := protectiveTestPatterns("testdata/fixture", pkgs); len(p) != 0 {
+	if p := protectiveTestPatterns("testdata/fixture", pkgs, nil); len(p) != 0 {
 		t.Fatalf("test patterns %v, want none", p)
 	}
 	pkgs = loadFixture(t, "testdata/protectivefixture")
-	if p := protectiveTestPatterns("testdata/protectivefixture", pkgs); len(p) != 1 || p[0] != "./." {
+	if p := protectiveTestPatterns("testdata/protectivefixture", pkgs, nil); len(p) != 1 || p[0] != "./." {
 		t.Fatalf("test patterns %v, want the root package", p)
 	}
 }

@@ -68,7 +68,7 @@ internal static class Program
     private static int Main(string[] args)
     {
         bool packetSchema = false, retrieve = false;
-        string root = ".", name = null, files = "";
+        string root = ".", name = null, files = "", fileList = null;
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -78,6 +78,7 @@ internal static class Program
                 case "--root": root = Next(args, ref i); break;
                 case "--name": name = Next(args, ref i); break;
                 case "--files": files = Next(args, ref i); break;
+                case "--file-list": fileList = Next(args, ref i); break;
                 default:
                     Console.Error.WriteLine($"csindex: unknown argument {args[i]}");
                     return 2;
@@ -106,7 +107,7 @@ internal static class Program
             }
             var snapshot = name ?? Path.GetFileName(absRoot.TrimEnd(Path.DirectorySeparatorChar));
             if (string.IsNullOrEmpty(snapshot)) snapshot = absRoot;
-            var result = Retriever.Run(absRoot, snapshot, files);
+            var result = Retriever.Run(absRoot, snapshot, files, fileList);
             Emit(result.Records);
             EmitStats(snapshot, result);
             Console.Error.WriteLine(
@@ -133,7 +134,8 @@ internal static class Program
         }
 
         Console.Error.WriteLine(
-            "usage: csindex --packet-schema | --retrieve --root <dir> [--name <snapshot>] [--files a,b]");
+            "usage: csindex --packet-schema | --retrieve --root <dir> [--name <snapshot>] [--files a,b] " +
+            "[--file-list <file>]");
         return 2;
     }
 
@@ -465,12 +467,13 @@ internal static class Retriever
         ".git", "bin", "obj", "node_modules", "packages", ".vs", "TestResults", "artifacts",
     };
 
-    public static RetrievalResult Run(string root, string snapshot, string filesArg)
+    public static RetrievalResult Run(string root, string snapshot, string filesArg, string fileList = null)
     {
         // Discover every .cs file (the whole tree feeds the semantic model
         // even when --files narrows what is EMITTED, so an incremental reload
-        // still resolves receivers declared in unchanged files).
-        var all = Discover(root).ToList();
+        // still resolves receivers declared in unchanged files). A
+        // --file-list names the files instead, and the root is not walked.
+        var all = (fileList != null ? ReadFileList(root, fileList) : Discover(root)).ToList();
         var emitOnly = ParseFilesArg(root, filesArg);
         var result = new RetrievalResult
         {
@@ -583,6 +586,18 @@ internal static class Retriever
                     yield return (entry, Rel(root, entry));
                 }
             }
+        }
+    }
+
+    /// The .cs files a --file-list names: repo-relative paths, each ended by a
+    /// NUL, that exist under the root.
+    private static IEnumerable<(string Abs, string Rel)> ReadFileList(string root, string fileList)
+    {
+        foreach (var rel in File.ReadAllText(fileList).Split('\0', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (!rel.EndsWith(".cs", StringComparison.Ordinal)) continue;
+            var abs = Path.GetFullPath(Path.Combine(root, rel));
+            if (File.Exists(abs)) yield return (abs, Rel(root, abs));
         }
     }
 

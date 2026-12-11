@@ -395,6 +395,7 @@ class JavaIndex {
         String root = ".";
         String name = null;
         String files = "";
+        String fileList = null;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--packet-schema":
@@ -411,6 +412,9 @@ class JavaIndex {
                     break;
                 case "--files":
                     files = i + 1 < args.length ? args[++i] : "";
+                    break;
+                case "--file-list":
+                    fileList = i + 1 < args.length ? args[++i] : "";
                     break;
                 default:
                     // ignore unknown flags for forward-compat with siblings
@@ -430,7 +434,8 @@ class JavaIndex {
 
         if (!retrieve) {
             System.err.println("usage: java javaindex.java --packet-schema | "
-                    + "--retrieve --root <dir> [--name <snap>] [--files A.java,B.java]");
+                    + "--retrieve --root <dir> [--name <snap>] [--files A.java,B.java] "
+                    + "[--file-list <file>]");
             System.exit(2);
         }
 
@@ -444,8 +449,10 @@ class JavaIndex {
             }
         }
 
+        List<Path> listed = fileList == null ? null : readFileList(rootPath, Paths.get(fileList));
+
         JavaIndex ix = new JavaIndex(rootPath, snapshot);
-        List<Map<String, Object>> records = ix.run(only);
+        List<Map<String, Object>> records = ix.run(only, listed);
 
         java.io.BufferedWriter w = new java.io.BufferedWriter(
                 new java.io.OutputStreamWriter(System.out, StandardCharsets.UTF_8), 1 << 20);
@@ -468,6 +475,23 @@ class JavaIndex {
         w.flush();
         System.err.println(snapshot + ": " + records.size() + " retrieved sites, "
                 + ix.repoConfig.size() + " config constructions");
+    }
+
+    // The .java files a --file-list names: repo-relative paths, each ended by
+    // a NUL, resolved against the root.
+    static List<Path> readFileList(Path root, Path list) throws java.io.IOException {
+        String text = new String(Files.readAllBytes(list), StandardCharsets.UTF_8);
+        List<Path> out = new ArrayList<>();
+        for (String rel : text.split("\0")) {
+            if (rel.isEmpty() || !rel.endsWith(".java")) {
+                continue;
+            }
+            Path p = root.resolve(rel).normalize();
+            if (Files.isRegularFile(p)) {
+                out.add(p);
+            }
+        }
+        return out;
     }
 
     static String siteKey(Map<String, Object> rec) {
@@ -503,7 +527,8 @@ class JavaIndex {
         this.snapshot = snapshot;
     }
 
-    List<Map<String, Object>> run(Set<String> only) throws Exception {
+    // Every .java file under the root, for a run given no --file-list.
+    List<Path> walkSources() throws java.io.IOException {
         List<Path> files = new ArrayList<>();
         Files.walkFileTree(root, new SimpleFileVisitor<Path>() {
             @Override
@@ -522,6 +547,13 @@ class JavaIndex {
                 return FileVisitResult.CONTINUE;
             }
         });
+        return files;
+    }
+
+    // `listed` (--file-list) is the set of files the caller chose; null walks
+    // the root.
+    List<Map<String, Object>> run(Set<String> only, List<Path> listed) throws Exception {
+        List<Path> files = listed != null ? new ArrayList<>(listed) : walkSources();
         files.sort(null);
         if (files.isEmpty()) {
             return new ArrayList<>();

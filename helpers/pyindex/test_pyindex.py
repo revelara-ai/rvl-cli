@@ -1005,6 +1005,33 @@ class TestTestPathSkip(unittest.TestCase):
         self.assertEqual(stats["test_files_skipped"], 0)
 
 
+    def test_a_file_list_is_read_instead_of_the_tree(self):
+        # The caller chose the files: one production file and one test file.
+        # The walk is not consulted, so no other file is read, and no listed
+        # file is skipped as test material.
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            f.write(b"svc/app.py\0tests/test_app.py\0")
+            listed = f.name
+        try:
+            sites, stats = self._retrieve("--file-list", listed)
+        finally:
+            os.unlink(listed)
+        self.assertEqual(sorted({r["file_path"] for r in sites}),
+                         ["svc/app.py", "tests/test_app.py"])
+        self.assertEqual(stats["files_total"], 2)
+        self.assertEqual(stats["test_files_skipped"], 0)
+
+    def test_an_empty_file_list_reads_nothing(self):
+        with tempfile.NamedTemporaryFile(delete=False) as f:
+            listed = f.name
+        try:
+            sites, stats = self._retrieve("--file-list", listed)
+        finally:
+            os.unlink(listed)
+        self.assertEqual(sites, [])
+        self.assertEqual(stats["files_total"], 0)
+
+
 GRAPH_ROOT = os.path.join(HERE, "testdata", "fixture_graph")
 
 

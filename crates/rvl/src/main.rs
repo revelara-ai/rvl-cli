@@ -1332,12 +1332,14 @@ impl Lang {
             Lang::CCpp => "cindex",
         }
     }
-    /// Whether this language's helper implements the test-path skip and so
-    /// accepts `--include-tests`. goindex does not: its `_test.go`
-    /// skip is unconditional, and the Go `flag` package rejects an unknown
-    /// flag outright, so sending it one fails the whole Go lane.
-    fn helper_skips_tests(self) -> bool {
-        matches!(self, Lang::Python | Lang::TypeScript)
+    /// Whether this language's helper reads the source files rvl lists for it
+    /// (`--file-list`) instead of walking the root itself. rustindex and
+    /// cindex take their files from the cargo workspace and the compile db.
+    fn helper_reads_file_list(self) -> bool {
+        matches!(
+            self,
+            Lang::Go | Lang::Python | Lang::TypeScript | Lang::Java | Lang::CSharp
+        )
     }
     /// The env var that overrides helper discovery for this language.
     fn env_override(self) -> &'static str {
@@ -2034,6 +2036,8 @@ fn resolve_helper(lang: Lang) -> anyhow::Result<ResolvedHelper> {
 /// `root`, tagging the snapshot `name`. When `files` is non-empty, append
 /// `--files a,b,c` (repo-relative paths) so the helper emits packets ONLY for
 /// those files, the incremental reload path both goindex and pyindex support.
+/// `file_list` names the file holding the source files the helper reads
+/// ([`FileList`]); without one the helper walks `root` itself.
 /// Pure, so command construction is unit-testable without spawning a process.
 /// The largest `--files` payload one invocation may carry, in bytes.
 ///
@@ -2083,7 +2087,7 @@ fn helper_argv(
     root: &Path,
     name: &str,
     files: &[String],
-    include_tests: bool,
+    file_list: Option<&Path>,
 ) -> Vec<String> {
     let root = root.display().to_string();
     let helper_path = helper.path.display().to_string();
@@ -2098,8 +2102,9 @@ fn helper_argv(
         tail.push("--files".to_string());
         tail.push(files.join(","));
     }
-    if include_tests {
-        tail.push("--include-tests".to_string());
+    if let Some(list) = file_list {
+        tail.push("--file-list".to_string());
+        tail.push(list.display().to_string());
     }
     match helper.kind {
         HelperKind::Executable => std::iter::once(helper_path).chain(tail).collect(),
@@ -2366,12 +2371,18 @@ fn run_helper(
     root: &Path,
     name: &str,
     files: &[String],
-    include_tests: bool,
+    listed: Option<&[String]>,
     limits: &budget::Limits,
 ) -> anyhow::Result<Result<String, (DegradeKind, String)>> {
-    // Only the helpers that implement the skip are told to lift it; the rest
-    // would reject the flag (see `Lang::helper_skips_tests`).
-    let include_tests = include_tests && lang.helper_skips_tests();
+    // The source files rvl chose for this helper, written once and read by
+    // every batch. Removed when this function returns.
+    let file_list = match listed {
+        Some(listed) => Some(
+            FileList::write(listed)
+                .with_context(|| format!("writing the file list for {}", lang.helper_base()))?,
+        ),
+        None => None,
+    };
     // BATCHED so the `--files` payload cannot exceed the per-argument exec
     // limit. A whole-repo changed set on a large repository is
     // megabytes of paths in one argv entry, and the spawn fails before the
@@ -2412,7 +2423,13 @@ fn run_helper(
                 ),
             )));
         }
-        let argv = helper_argv(helper, root, name, batch, include_tests);
+        let argv = helper_argv(
+            helper,
+            root,
+            name,
+            batch,
+            file_list.as_ref().map(FileList::path),
+        );
         let (program, args) = argv.split_first().expect("argv always has a program");
         let mut cmd = std::process::Command::new(program);
         if let Some(mb) = node_heap_mb {
@@ -2894,6 +2911,94 @@ fn is_c_header(path: &Path) -> bool {
     )
 }
 
+/// The source files rvl lists for one helper, and the test material it held
+/// back, each repo-relative and forward-slashed, in walk order.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct HelperSources {
+    files: Vec<String>,
+    tests: Vec<String>,
+}
+
+/// What each helper in `langs` that reads a list
+/// ([`Lang::helper_reads_file_list`]) is given: the files of its language
+/// from the shared walk ([`rvl_core::walk`]), so a gitignored, vendored or
+/// build file never reaches it. Test material
+/// ([`rvl_structure::is_test_material`]) is held back unless `include_tests`.
+fn helper_sources(
+    root: &Path,
+    langs: &[Lang],
+    include_tests: bool,
+) -> std::collections::BTreeMap<Lang, HelperSources> {
+    let mut out: std::collections::BTreeMap<Lang, HelperSources> = langs
+        .iter()
+        .filter(|l| l.helper_reads_file_list())
+        .map(|l| (*l, HelperSources::default()))
+        .collect();
+    if out.is_empty() {
+        return out;
+    }
+    for path in rvl_core::walk::walker(root).files() {
+        let Some(entry) = lang_of_path(&path).and_then(|l| out.get_mut(&l)) else {
+            continue;
+        };
+        let rel = repo_relative(root, &path);
+        if !include_tests && rvl_structure::is_test_material(&rel) {
+            entry.tests.push(rel);
+        } else {
+            entry.files.push(rel);
+        }
+    }
+    out
+}
+
+/// A helper's `--file-list`: repo-relative paths, each ended by a NUL, in a
+/// file of its own. A file and not an argument, because a whole repository's
+/// paths overrun the per-argument exec limit ([`MAX_FILES_ARG_BYTES`]), and
+/// NUL because a path may hold any other byte. The file is created new, so
+/// it is never one that something else owns, and removed on drop.
+struct FileList {
+    path: PathBuf,
+}
+
+impl FileList {
+    fn write(files: &[String]) -> std::io::Result<Self> {
+        use std::io::Write as _;
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let dir = std::env::temp_dir();
+        let (path, file) = loop {
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = dir.join(format!("rvl-files-{}-{n}", std::process::id()));
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
+                Ok(f) => break (path, f),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        };
+        let list = FileList { path };
+        let mut w = std::io::BufWriter::new(file);
+        for f in files {
+            w.write_all(f.as_bytes())?;
+            w.write_all(b"\0")?;
+        }
+        w.flush()?;
+        Ok(list)
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for FileList {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// The candidate list for a reindex, with every TU the index knows to
 /// include a listed C/C++ header appended. A caller that names changed files
 /// (`index reindex --files`, the background warm behind a commit) names the
@@ -3145,6 +3250,10 @@ struct RetrievedStream {
     /// Languages whose helper read the whole tree, so every walked file of
     /// theirs can seed the packet index: see [`seed_packet_index`].
     seedable: Vec<Lang>,
+    /// The test material rvl held back from a helper that read what rvl
+    /// listed, repo-relative: seeded into the index as skipped, like the test
+    /// files a helper reports skipping itself.
+    tests_not_listed: Vec<String>,
 }
 
 /// Resolve the packet-stream TEXT feeding the pipeline. With `--retrieved`,
@@ -3198,6 +3307,7 @@ fn resolve_packet_stream(
             // A captured stream may describe another tree, or another
             // revision of this one: it never seeds the index.
             seedable: Vec::new(),
+            tests_not_listed: Vec::new(),
         });
     }
     let mut langs = detect_languages(path);
@@ -3244,6 +3354,7 @@ fn resolve_packet_stream(
                 .collect(),
             degraded: Vec::new(),
             seedable: Vec::new(),
+            tests_not_listed: Vec::new(),
         });
     }
     // DISCOVERY PROBE. Resolve every detected language's helper
@@ -3305,6 +3416,11 @@ fn resolve_packet_stream(
     let mut retrievers: Vec<render::RetrieverInfo> = Vec::new();
     let mut retrieval: Vec<rvl_core::RetrievalCensus> = Vec::new();
     let mut seedable: Vec<Lang> = Vec::new();
+    let mut tests_not_listed: Vec<String> = Vec::new();
+    // ONE WALK DECIDES WHAT EVERY HELPER READS. The shared walk honors
+    // .gitignore and skips vendored and build trees, and test material is
+    // held back here, by one rule, rather than by each helper's own list.
+    let mut sources = helper_sources(path, &langs, include_tests);
     for lang in langs {
         // A helper that cannot be FOUND is a degradation of that language too,
         // not a fatal error: an unrelated language's toolchain being absent is
@@ -3335,7 +3451,16 @@ fn resolve_packet_stream(
             source: helper.source.clone(),
             drift: helper_drift(lang, &helper),
         });
-        match run_helper(lang, &helper, path, &name, &[], include_tests, limits)? {
+        let listed = sources.remove(&lang);
+        match run_helper(
+            lang,
+            &helper,
+            path,
+            &name,
+            &[],
+            listed.as_ref().map(|l| l.files.as_slice()),
+            limits,
+        )? {
             Ok(out) => {
                 // Drop machine-generated files BEFORE counting. Filtering after
                 // the roll-call was built left "Java 33744 sites" printed above
@@ -3345,8 +3470,8 @@ fn resolve_packet_stream(
                 generated_skipped += gen;
                 let (out, builders) = proto_builders::strip_proto_builder_packets(&out, path);
                 proto_builders_skipped += builders;
-                // The helper says how many test files it declined to read, on
-                // its repo-scoped record. Read per language HERE,
+                // The test files rvl held back, plus any the helper declined
+                // to read itself, on its repo-scoped record. Read per language HERE,
                 // where the stream is still one language's, so COVERAGE can
                 // name the lane; the merged stream only knows the total.
                 let cfg = rvl_core::parse_stream(&out).1;
@@ -3357,7 +3482,9 @@ fn resolve_packet_stream(
                     .extend(dependencies_uninstalled_of(&lang.to_string(), &cfg));
                 retrieval.extend(cfg.retrieval.clone());
                 parse_incomplete.extend(parse_incomplete_of(&lang.to_string(), &cfg));
-                let skipped = cfg.test_files_skipped;
+                let held_back = listed.map(|l| l.tests).unwrap_or_default();
+                let skipped = cfg.test_files_skipped + held_back.len();
+                tests_not_listed.extend(held_back);
                 if skipped > 0 {
                     test_files_skipped.push(render::TestFilesSkipped {
                         lang: lang.to_string(),
@@ -3437,6 +3564,7 @@ fn resolve_packet_stream(
         retrievers,
         retrieval,
         seedable,
+        tests_not_listed,
     })
 }
 
@@ -5354,7 +5482,25 @@ impl HelperRetriever {
         }
         let mut sites = Vec::new();
         let mut repo_cfg = rvl_core::RepoConfig::default();
-        for (lang, files) in by_lang {
+        // The same lists a full scan gives the helpers, so a file reads the
+        // same here as there: a changed test file is recorded as skipped
+        // without a helper, and a helper's neighbours come from the list.
+        let langs: Vec<Lang> = by_lang.keys().copied().collect();
+        let mut sources = helper_sources(&self.root, &langs, false);
+        for (lang, mut files) in by_lang {
+            let listed = sources.remove(&lang);
+            if listed.is_some() {
+                let (tests, rest): (Vec<String>, Vec<String>) = files
+                    .into_iter()
+                    .partition(|f| rvl_structure::is_test_material(f));
+                files = rest;
+                repo_cfg.test_files_skipped += tests.len();
+                repo_cfg.test_files_skipped_paths.extend(tests);
+                // An empty `--files` asks for the whole tree, not for none.
+                if files.is_empty() {
+                    continue;
+                }
+            }
             let helper = match resolve_helper(lang) {
                 Ok(h) => h,
                 Err(e) => {
@@ -5377,7 +5523,7 @@ impl HelperRetriever {
                 &self.root,
                 &self.name,
                 &files,
-                false,
+                listed.as_ref().map(|l| l.files.as_slice()),
                 &self.limits,
             )? {
                 Ok(s) => s,
@@ -6167,7 +6313,8 @@ fn seed_packet_index(index_dir: &Path, root: &Path, stream: &RetrievedStream) {
         let paths = |v: &[String]| -> std::collections::HashSet<String> {
             v.iter().map(|f| normalize_rel(f)).collect()
         };
-        let skipped = paths(&cfg.test_files_skipped_paths);
+        let mut skipped = paths(&cfg.test_files_skipped_paths);
+        skipped.extend(stream.tests_not_listed.iter().cloned());
         let incomplete = paths(&cfg.parse_incomplete_paths);
         // Grouped once: `shard_of` per file would scan every site per file.
         let mut by_file: std::collections::HashMap<&str, Vec<rvl_core::Site>> =
@@ -11052,7 +11199,7 @@ mod tests {
             kind: HelperKind::Executable,
             source: "test".into(),
         };
-        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], false);
+        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], None);
         assert_eq!(
             argv,
             vec![
@@ -11066,29 +11213,84 @@ mod tests {
         );
     }
 
-    /// `--include-tests` reaches ONLY the helpers that implement the skip
-    ///. goindex parses its flags with the Go `flag` package, which
-    /// rejects an unknown flag outright, and its `_test.go` skip is
-    /// unconditional by design; sending it the flag would turn every
-    /// `--include-tests` scan of a Go repo into a failed Go lane.
+    /// The five helpers that read a list are told where it is, and the two
+    /// that take their files from a build system are not.
     #[test]
-    fn include_tests_reaches_only_the_helpers_that_own_the_skip() {
-        assert!(Lang::Python.helper_skips_tests());
-        assert!(Lang::TypeScript.helper_skips_tests());
-        assert!(!Lang::Go.helper_skips_tests());
-        assert!(!Lang::Rust.helper_skips_tests());
-        assert!(!Lang::Java.helper_skips_tests());
-        assert!(!Lang::CSharp.helper_skips_tests());
-        assert!(!Lang::CCpp.helper_skips_tests());
+    fn the_file_list_reaches_the_helpers_that_read_one() {
+        for lang in [
+            Lang::Go,
+            Lang::Python,
+            Lang::TypeScript,
+            Lang::Java,
+            Lang::CSharp,
+        ] {
+            assert!(lang.helper_reads_file_list(), "{lang}");
+        }
+        assert!(!Lang::Rust.helper_reads_file_list());
+        assert!(!Lang::CCpp.helper_reads_file_list());
         let helper = ResolvedHelper {
             path: PathBuf::from("/opt/pyindex.py"),
             kind: HelperKind::PyScript,
             source: "test".into(),
         };
-        let with = helper_argv(&helper, Path::new("/repo"), "repo", &[], true);
-        assert_eq!(with.last().map(String::as_str), Some("--include-tests"));
-        let without = helper_argv(&helper, Path::new("/repo"), "repo", &[], false);
-        assert!(!without.contains(&"--include-tests".to_string()));
+        let with = helper_argv(
+            &helper,
+            Path::new("/repo"),
+            "repo",
+            &[],
+            Some(Path::new("/tmp/list")),
+        );
+        assert_eq!(with[with.len() - 2..], ["--file-list", "/tmp/list"]);
+        let without = helper_argv(&helper, Path::new("/repo"), "repo", &[], None);
+        assert!(!without.contains(&"--file-list".to_string()));
+    }
+
+    /// The list holds each path once, NUL-ended, and is gone after use.
+    #[test]
+    fn a_file_list_is_nul_separated_and_removed_on_drop() {
+        let files = vec!["svc/a b.py".to_string(), "svc/c.py".to_string()];
+        let list = FileList::write(&files).unwrap();
+        let path = list.path().to_path_buf();
+        assert_eq!(std::fs::read(&path).unwrap(), b"svc/a b.py\0svc/c.py\0");
+        drop(list);
+        assert!(!path.exists());
+    }
+
+    /// The shared walk decides what a helper reads: no gitignored file, and
+    /// test material held back unless asked for.
+    #[test]
+    fn helper_sources_hold_back_ignored_files_and_test_material() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir(root.join(".git")).unwrap();
+        for f in [
+            ".gitignore",
+            "svc/app.py",
+            "svc/testdata/sample.py",
+            "scratch/app.py",
+            "web/main.ts",
+            "web/testdata/sample.ts",
+            "pkg/run.go",
+        ] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, if f == ".gitignore" { "scratch/\n" } else { "" }).unwrap();
+        }
+        let got = helper_sources(root, &[Lang::Python, Lang::TypeScript, Lang::Rust], false);
+        assert_eq!(
+            got.keys().copied().collect::<Vec<_>>(),
+            [Lang::Python, Lang::TypeScript]
+        );
+        assert_eq!(got[&Lang::Python].files, ["svc/app.py"]);
+        assert_eq!(got[&Lang::Python].tests, ["svc/testdata/sample.py"]);
+        assert_eq!(got[&Lang::TypeScript].files, ["web/main.ts"]);
+        assert_eq!(got[&Lang::TypeScript].tests, ["web/testdata/sample.ts"]);
+        let all = helper_sources(root, &[Lang::Python], true);
+        assert_eq!(
+            all[&Lang::Python].files,
+            ["svc/app.py", "svc/testdata/sample.py"]
+        );
+        assert!(all[&Lang::Python].tests.is_empty());
     }
 
     #[test]
@@ -11098,7 +11300,7 @@ mod tests {
             kind: HelperKind::PyScript,
             source: "test".into(),
         };
-        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], false);
+        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], None);
         assert_eq!(
             argv,
             vec![
@@ -11184,7 +11386,7 @@ mod tests {
             kind: HelperKind::NodeScript,
             source: "test".into(),
         };
-        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], false);
+        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], None);
         assert_eq!(
             argv,
             vec![
@@ -11206,7 +11408,7 @@ mod tests {
             kind: HelperKind::DotnetAssembly,
             source: "test".into(),
         };
-        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], false);
+        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], None);
         assert_eq!(
             argv,
             vec![
@@ -11234,7 +11436,7 @@ mod tests {
             Path::new("/repo"),
             "repo",
             &[],
-            false,
+            None,
         );
         assert_eq!(
             argv,
@@ -11290,7 +11492,7 @@ mod tests {
             kind: HelperKind::JavaSource,
             source: "test".into(),
         };
-        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], false);
+        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], None);
         assert_eq!(
             argv,
             vec![
@@ -11400,7 +11602,7 @@ mod tests {
             source: "test".into(),
         };
         let changed = vec!["svc/db.go".to_string(), "svc/http.go".to_string()];
-        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &changed, false);
+        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &changed, None);
         assert_eq!(
             argv,
             vec![
@@ -11416,10 +11618,8 @@ mod tests {
             "the incremental path passes only the changed files via --files"
         );
         // The full path (no --files) is unchanged.
-        assert!(
-            !helper_argv(&helper, Path::new("/repo"), "repo", &[], false)
-                .contains(&"--files".to_string())
-        );
+        assert!(!helper_argv(&helper, Path::new("/repo"), "repo", &[], None)
+            .contains(&"--files".to_string()));
     }
 
     #[test]
@@ -12630,7 +12830,7 @@ mod tests {
             root,
             "repo",
             &[],
-            false,
+            None,
             &budget::Limits::none(),
         );
         std::env::remove_var(embedded_helpers::HELPER_DIR_ENV);

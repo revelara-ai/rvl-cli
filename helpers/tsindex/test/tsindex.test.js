@@ -813,6 +813,38 @@ function scannedFiles(sites) {
   return [...new Set(sites.map((r) => r.file_path))].sort();
 }
 
+// A --file-list file holding `files`, NUL-ended, removed by the caller.
+function writeFileList(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsindex-list-'));
+  const file = path.join(dir, 'list');
+  fs.writeFileSync(file, files.map((f) => f + '\0').join(''));
+  return { file, dir };
+}
+
+test('--file-list is read instead of the tree, and skips none of it', () => {
+  // One production file and one test file: no other file is read, and the
+  // listed test file is not skipped, because the caller chose it.
+  const list = writeFileList(['src/service.ts', 'testdata/d.ts']);
+  try {
+    const { sites, cfg } = callSitesFrom(TESTS_FIXTURE_ROOT, '--file-list', list.file);
+    assert.deepStrictEqual(scannedFiles(sites), ['src/service.ts', 'testdata/d.ts']);
+    assert.strictEqual(cfg.test_files_skipped, 0);
+  } finally {
+    fs.rmSync(list.dir, { recursive: true, force: true });
+  }
+});
+
+test('an empty --file-list reads nothing', () => {
+  const list = writeFileList([]);
+  try {
+    const { sites, cfg } = retrieveFrom(TESTS_FIXTURE_ROOT, '--file-list', list.file);
+    assert.strictEqual(sites.length, 0);
+    assert.deepStrictEqual(cfg.constructions, []);
+  } finally {
+    fs.rmSync(list.dir, { recursive: true, force: true });
+  }
+});
+
 test('isTestPath matches the documented conventions and nothing else', () => {
   const { isTestPath } = require('../tsindex.js');
   for (const p of FIXTURE_TEST_FILES) {

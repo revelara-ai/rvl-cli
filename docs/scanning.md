@@ -271,13 +271,11 @@ so they are in no other number in the report. It prints each such function with
 its count, or `none`. The line is yellow when that
 count is not zero. `--out` carries the same numbers as `coverage.retrieval`.
 
-Test code is not scanned for API surfaces. The Python and TypeScript
-retrievers skip test paths (`tests/`, `e2e/`, `*.test.ts`, `conftest.py`,
-the Playwright, Cypress, Vitest and Jest config files, and the rest of the
-list in [How a scan finds your code](retrievers.md#what-a-retriever-skips))
-the way the Go retriever has always skipped `_test.go`, because a
-Playwright `page.goto` inside an E2E test is not a production call and a
-wall of advisory rows about your tests hides the rows about your product.
+Test code is not scanned for API surfaces. A scan reads no test file,
+test-data file, fixture or mock of Go, Python, TypeScript, Java or C#,
+because a Playwright `page.goto` inside an E2E test is not a production call
+and a wall of advisory rows about your tests hides the rows about your
+product. Nor does it read a file your `.gitignore` excludes.
 The skip is never silent: COVERAGE prints one line per language,
 
 ```

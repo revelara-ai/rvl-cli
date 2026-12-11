@@ -76,8 +76,11 @@ and the list of identities are in "Misuse shapes" in `docs/retrievers.md`.
 
 ```
 csindex --packet-schema
-csindex --retrieve --root <repo> --name <snapshot> [--files a.cs,b.cs]
+csindex --retrieve --root <repo> --name <snapshot> [--files a.cs,b.cs] [--file-list <file>]
 ```
+
+`--file-list` names a file of repo-relative paths, each ended by a NUL; the
+listed files replace the walk of `--root`. rvl passes one on every scan.
 
 `--packet-schema` prints two lines: the contract version, then
 `content-version <12 hex digits>`, the start of a sha256 of `Program.cs`, which the assembly embeds. The first
