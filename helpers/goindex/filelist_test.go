@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -89,5 +90,52 @@ func TestRetrieveFromAListReadsNoUnlistedPackage(t *testing.T) {
 		if s.File != "dock/crane.go" {
 			t.Fatalf("a record from an unlisted file: %q", s.File)
 		}
+	}
+}
+
+func writeList(t *testing.T, entries ...string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "files.lst")
+	var b []byte
+	for _, e := range entries {
+		b = append(append(b, e...), 0)
+	}
+	if err := os.WriteFile(p, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestReadFileListRefusesAnEntryOutsideTheRoot(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "lantern", "wick.go")
+	for _, bad := range []string{"../lantern/wick.go", "dock/../../lantern/wick.go", outside} {
+		_, err := readFileList(root, writeList(t, "dock/crane.go", bad))
+		if err == nil {
+			t.Fatalf("entry %q was accepted", bad)
+		}
+		if !strings.Contains(err.Error(), bad) {
+			t.Fatalf("the error does not name the entry %q: %v", bad, err)
+		}
+	}
+}
+
+func TestReadFileListGroupsRelativeEntries(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"go.mod":          "module example.invalid/orchard\n",
+		"press/cider.go":  "package press\n",
+		"barn/./stall.go": "package barn\n",
+	})
+	g, err := readFileList(root, writeList(t, "press/cider.go", "barn/./stall.go", "notes.txt"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"press/cider.go", "barn/stall.go"}; !reflect.DeepEqual(g.rel, want) {
+		t.Fatalf("got %v, want %v", g.rel, want)
+	}
+	want := []string{filepath.Join(root, "press", "cider.go"), filepath.Join(root, "barn", "stall.go")}
+	if !reflect.DeepEqual(g.modules, []string{root}) || !reflect.DeepEqual(g.byModule[root], want) {
+		t.Fatalf("got modules %v, files %v", g.modules, g.byModule[root])
 	}
 }

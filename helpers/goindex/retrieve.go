@@ -1463,9 +1463,16 @@ func readFileList(root, path string) (*givenFiles, error) {
 	}
 	var rel []string
 	for _, p := range strings.Split(string(b), "\x00") {
-		if strings.HasSuffix(p, ".go") {
-			rel = append(rel, filepath.ToSlash(filepath.Clean(p)))
+		if !strings.HasSuffix(p, ".go") {
+			continue
 		}
+		c := filepath.ToSlash(filepath.Clean(p))
+		// rvl writes this list itself, so an entry outside root is a bug in
+		// rvl: fail on it rather than read a file the scan does not cover.
+		if filepath.IsAbs(p) || strings.HasPrefix(c, "/") || c == ".." || strings.HasPrefix(c, "../") {
+			return nil, fmt.Errorf("file list %s: entry %q is not inside the scan root", path, p)
+		}
+		rel = append(rel, c)
 	}
 	return groupByModule(root, rel), nil
 }
@@ -1481,6 +1488,8 @@ func groupByModule(root string, rel []string) *givenFiles {
 	modAt := func(dir string) bool {
 		has, ok := hasMod[dir]
 		if !ok {
+			// #nosec G703 -- dir is root joined with segments of a repo-relative
+			// entry, and readFileList refuses an entry that leaves root.
 			_, err := os.Stat(filepath.Join(dir, "go.mod"))
 			has = err == nil
 			hasMod[dir] = has
