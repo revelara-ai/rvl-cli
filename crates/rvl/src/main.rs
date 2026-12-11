@@ -102,7 +102,8 @@ enum Cmd {
     /// itself; `--retrieved` is an escape hatch for a prebuilt packet stream.
     ///
     /// Exit codes: 0 = clean, 3 = BLOCKING findings remain (the gate fires),
-    /// 1 = the scan could not complete, 2 = usage error.
+    /// 1 = the scan could not complete, 2 = usage error, 4 = an
+    /// `--incremental` scan read no code site or ran out of scan budget.
     ///
     /// SUBMISSION MODE: when `--scan-dir`, `--file`, `--stdin`, or
     /// `--service` is present, this command instead submits risk findings to

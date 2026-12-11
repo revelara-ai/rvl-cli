@@ -120,3 +120,27 @@ fn issue_id_matcher_finds_ids_and_only_ids() {
     // Not ids: wrong length, part of a longer word, uppercase.
     assert!(issue_ids("po-tab repo-a1b2c typo-a1b2c po-a1b2cx PO-AV01J po-").is_empty());
 }
+
+#[test]
+fn scan_help_lists_every_exit_code() {
+    let mut root = Cli::command();
+    root.build();
+    let scan = root
+        .find_subcommand("scan")
+        .expect("`rvl scan` exists")
+        .clone()
+        .render_long_help()
+        .to_string();
+    for code in [
+        "0 = clean",
+        "1 = the scan could not complete",
+        "2 = usage error",
+        "3 = BLOCKING findings remain",
+        "4 = an `--incremental` scan read no code site or ran out of scan budget",
+    ] {
+        assert!(
+            scan.contains(code),
+            "`rvl scan --help` does not list exit code `{code}`:\n{scan}"
+        );
+    }
+}
