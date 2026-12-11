@@ -268,8 +268,9 @@ fn ruleset() -> &'static [Rule] {
                 pattern: re(&r#"(?i)\b(?:api[_\-]?key|apikey|secret|token|passwd|password|auth[_\-]?token|access[_\-]?token|client[_\-]?secret|private[_\-]?key)\b["']?\s*(?::=|=>|=|:)\s*["']([A-Za-z0-9+/_\-.=]{16,80}|{SLOT})["']"#.replace("{SLOT}", SLOT)),
                 secret_group: 1,
                 // Entropy is a character-distribution score, and IDENTIFIERS
-                // score well on it: `AUDIO_STT_AZURE_API_KEY` is 3.6
-                // bits/char, which is why [`classify`] judges names.
+                // score well on it: an env var name such as
+                // `ORCHARD_LEDGER_API_KEY` can clear this floor, which is why
+                // [`classify`] judges names.
                 entropy_min: Some(3.5),
                 value_must_match: None,
                 class: CredentialClass::StrongLiteral,
@@ -384,18 +385,18 @@ fn shapes() -> &'static Shapes {
 ///   - PLACEHOLDER: a marker word on the value or the line, or a value equal
 ///     to its own key word.
 ///   - REFERENCE: an expression, not a literal. Unquoted in a language that
-///     always quotes its strings (`auth_row.password = new_password`), or an
-///     unquoted dotted value (`password = request.authorization.password`).
+///     always quotes its strings (`member.password = incoming_password`), or an
+///     unquoted dotted value (`password = member.credentials.password`).
 ///     The unquoted branch of the weak rule exists for .ini/.env/.properties,
 ///     where an unquoted value IS the literal.
-///   - NAME: an env var name (`AUDIO_STT_AZURE_API_KEY`), a config path
-///     (`audio.tts.api_key`), or a word phrase (`current-password`). Entropy
-///     scores character distribution, so it cannot tell these from tokens: the
-///     env var name above is 3.62 bits/char. Each shape needs a SEPARATOR, so a
-///     single opaque run (base64, hex, a provider token) is never a name. A
-///     word phrase is a name only for a rule with no vocabulary: where the
-///     rule's own words matched it (`...-kek-passphrase-for-dev`), the phrase
-///     is the weak password.
+///   - NAME: an env var name (`ORCHARD_LEDGER_API_KEY`), a config path
+///     (`ledger.api_key`), or a word phrase (`current-password`). Entropy
+///     scores character distribution, so it cannot tell these from tokens: an
+///     env var name can score above the entropy floor. Each shape needs a
+///     SEPARATOR, so a single opaque run (base64, hex, a provider token) is
+///     never a name. A word phrase is a name only for a rule with no
+///     vocabulary: where the rule's own words matched it
+///     (`orchard-ledger-passphrase-for-dev`), the phrase is the weak password.
 ///
 /// A provider token shape is a literal wherever it stands: no expression or
 /// name looks like one, so only a template or placeholder overrides it.
