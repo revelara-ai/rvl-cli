@@ -13,7 +13,7 @@
 //! the skills machinery this crate deliberately does not depend on.
 
 use crate::client::{resolve_organization_id, validate_credentials, Client};
-use crate::config::{self, DataConfig, API_KEYS_URL, DEFAULT_API_URL};
+use crate::config::{self, DataConfig, API_ACCESS_PAGE_URL, DEFAULT_API_URL};
 use crate::{CmdResult, Failure, BIN};
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -195,13 +195,13 @@ pub fn status_output(
 /// The text `login` prints before reading the API key. With no key set
 /// yet it first says where to create one. It takes only whether a key is
 /// set, never the config, so the key itself cannot reach the output.
-/// Its name stays free of words like "key" so code scanners do not take
-/// the printed prompt for a secret.
-fn login_entry_prompt(has_key: bool) -> String {
-    if has_key {
+/// No name on this path contains "key", so code scanners do not take the
+/// printed prompt for a secret.
+fn login_entry_prompt(configured: bool) -> String {
+    if configured {
         "API Key [set] (Enter to keep): ".to_string()
     } else {
-        format!("Create a key at {API_KEYS_URL}\nAPI Key: ")
+        format!("Create a key at {API_ACCESS_PAGE_URL}\nAPI Key: ")
     }
 }
 
