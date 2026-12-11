@@ -918,6 +918,54 @@ fn a_weak_password_in_runtime_code_blocks_with_both_fixes() {
     assert_ne!(test_row["severity"], "blocking", "{rows:#?}");
 }
 
+/// A secret in an example, sample, docs or demo directory is advisory, as in
+/// test support; the same secret elsewhere keeps its grade. A directory only
+/// counts by its whole name: `my-examples/` and `docstring_utils.py` do not.
+#[test]
+fn secrets_in_demonstration_directories_are_advisory() {
+    // Fake token, assembled so no token-shaped literal sits in this source.
+    let token = concat!("ghp", "_", "Zq7Wm3Kx9Lp2Rt5Vb8Nc4Hd6Jf1Gs0YuEaTo");
+    let token_line = format!("quillmere_token: \"{token}\"\n");
+    let weak_line = "BRAMBLE_DB_PASSWORD = \"Bramble20230615\"\n";
+    // One file per scan: findings of one class and grade fold into one row.
+    let severity = |file: &str, line: &str| {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let path = repo.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, line).unwrap();
+        let specs = dir.path().join("specs.json");
+        std::fs::write(&specs, r#"{"apis":[],"configs":[]}"#).unwrap();
+        let out_path = dir.path().join("out.json");
+        let out = bin()
+            .arg("scan")
+            .arg(&repo)
+            .arg("--specs-file")
+            .arg(&specs)
+            .arg("--out")
+            .arg(&out_path)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .env("HOME", dir.path().join("home"))
+            .output()
+            .expect("failed to run rvl");
+        assert!(scan_reached_a_verdict(&out), "{out:?}");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        let rows = doc["findings"].as_array().unwrap().clone();
+        let row = rows
+            .iter()
+            .find(|f| f["site"] == format!("{file}:1"))
+            .unwrap_or_else(|| panic!("no finding at {file}: {rows:#?}"));
+        row["severity"].as_str().unwrap().to_string()
+    };
+    assert_eq!(severity("examples/config.yaml", &token_line), "advisory");
+    assert_eq!(severity("src/config.yaml", &token_line), "blocking");
+    assert_eq!(severity("my-examples/config.yaml", &token_line), "blocking");
+    assert_eq!(severity("demo/app.py", weak_line), "advisory");
+    assert_eq!(severity("app/settings.py", weak_line), "blocking");
+    assert_eq!(severity("kit/docstring_utils.py", weak_line), "blocking");
+}
+
 /// `--verbose` adds one stderr line: the credential-shaped lines the secret
 /// scan judged safe, by kind. Without it nothing new prints.
 #[test]
