@@ -1045,6 +1045,23 @@ pub struct DecoratorSpec {
     pub rationale: String,
 }
 
+/// The top-level keys a spec payload may carry: the [`SpecFile`] sections and
+/// the `frames` section [`frames::parse`] reads. A key outside this list is
+/// skipped by the loader, so a file built in another shape loads as empty.
+pub const SECTIONS: &[&str] = &[
+    "apis",
+    "configs",
+    "scopes",
+    "config_keys",
+    "server",
+    "emissions",
+    "construction_bounds",
+    "decorators",
+    "misuse_shapes",
+    "control_factors",
+    "frames",
+];
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SpecFile {
     #[serde(default)]
@@ -1644,6 +1661,18 @@ mod tests {
             family: None,
             capacity_arg: None,
         }
+    }
+
+    #[test]
+    fn sections_name_every_spec_file_key() {
+        let v = serde_json::to_value(SpecFile::default()).unwrap();
+        for key in v.as_object().unwrap().keys() {
+            assert!(
+                SECTIONS.contains(&key.as_str()),
+                "{key} missing from SECTIONS"
+            );
+        }
+        assert!(SECTIONS.contains(&"frames"));
     }
 
     #[test]

@@ -3552,7 +3552,7 @@ fn resolve_judgments(
                 String::new()
             }
         );
-        return Ok(serde_json::from_str(&std::fs::read_to_string(p)?)?);
+        return load_judgments_override(p);
     }
     let Some(raw) = cache_judgments else {
         // An older artifact, or a deployment that publishes no corpus. Silent
@@ -3578,6 +3578,76 @@ fn resolve_judgments(
             Ok(Vec::new())
         }
     }
+}
+
+/// Read the `--specs-file` override, refusing a file that loads nothing.
+///
+/// The loader skips keys it does not know, so a file of another shape (a
+/// whole cache artifact rather than its specs object) used to load as zero
+/// specs and scan on. A file must name at least one spec section and no key
+/// outside them; an empty section inside such a file is the author's choice.
+/// A key that starts with `_` (`_comment`) is the author's note, not a section.
+fn load_specs_override(p: &std::path::Path) -> anyhow::Result<String> {
+    let text = std::fs::read_to_string(p)
+        .with_context(|| format!("reading --specs-file {}", p.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("--specs-file {} is not JSON", p.display()))?;
+    let keys: Vec<&str> = value
+        .as_object()
+        .map(|o| {
+            o.keys()
+                .map(String::as_str)
+                .filter(|k| !k.starts_with('_'))
+                .collect()
+        })
+        .unwrap_or_default();
+    let unknown: Vec<&str> = keys
+        .iter()
+        .copied()
+        .filter(|k| !rvl_spec::SECTIONS.contains(k))
+        .collect();
+    if value.is_object() && unknown.is_empty() && !keys.is_empty() {
+        return Ok(text);
+    }
+    let loaded = rvl_spec::SpecCache::load(&text).map_or(0, |c| c.len());
+    let why = if !value.is_object() {
+        "the file is not a JSON object".to_string()
+    } else if keys.is_empty() {
+        "the file holds no spec section".to_string()
+    } else {
+        format!("unknown top-level keys: {}", unknown.join(", "))
+    };
+    anyhow::bail!(
+        "--specs-file {} loaded {loaded} specs: {why} (a specs file is an object whose keys are {})",
+        p.display(),
+        rvl_spec::SECTIONS.join(", ")
+    )
+}
+
+/// Read the `--judgments` override, refusing a file that yields no judgment:
+/// the only shape it takes is a non-empty JSON array of judgments.
+fn load_judgments_override(p: &std::path::Path) -> anyhow::Result<Vec<rvl_triage::ClassJudgment>> {
+    let text = std::fs::read_to_string(p)
+        .with_context(|| format!("reading --judgments {}", p.display()))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("--judgments {} is not JSON", p.display()))?;
+    let why = match value {
+        serde_json::Value::Array(a) if !a.is_empty() => {
+            return serde_json::from_value(serde_json::Value::Array(a))
+                .with_context(|| format!("--judgments {}", p.display()));
+        }
+        serde_json::Value::Array(_) => "the array is empty".to_string(),
+        serde_json::Value::Object(o) if o.is_empty() => "the file is an empty object".to_string(),
+        serde_json::Value::Object(o) => format!(
+            "unknown top-level keys: {}",
+            o.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
+        ),
+        _ => "the file is not a JSON array".to_string(),
+    };
+    anyhow::bail!(
+        "--judgments {} loaded 0 judgments: {why} (a judgments file is a JSON array of judgments)",
+        p.display()
+    )
 }
 
 /// The load filter `--oss-only` and the configured key select. Without a
@@ -3649,7 +3719,7 @@ fn findings_from_sites(
             // A dev spec file plus `--judgments` is the full offline pairing.
             // No tier loaded either, so an empty dev file is the author's
             // choice, not an empty publish.
-            (std::fs::read_to_string(p)?, None, None, false)
+            (load_specs_override(p)?, None, None, false)
         }
         None => {
             // Tiered load: the OSS vocabulary baseline plus the
