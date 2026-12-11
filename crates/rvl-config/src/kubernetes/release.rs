@@ -80,10 +80,7 @@ impl<'a> RepoFacts<'a> {
                 rewrite: None,
             };
             let mut files: Vec<(String, std::path::PathBuf)> = crate::walk(root)
-                .flatten()
-                .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-                .map(|e| {
-                    let path = e.into_path();
+                .map(|path| {
                     let rel = path
                         .strip_prefix(root)
                         .unwrap_or(&path)

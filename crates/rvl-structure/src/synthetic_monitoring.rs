@@ -43,7 +43,7 @@
 
 use crate::error_reporting::MAX_PATHS;
 use crate::evidence::{not_evidence, NotEvidence};
-use crate::inventory::{read_capped, rel, SKIP_DIRS};
+use crate::inventory::{read_capped, rel};
 use crate::{RepoStructure, StructureFinding};
 use rvl_config::non_production;
 use rvl_core::Verdict;
@@ -334,70 +334,55 @@ pub fn synthetic_monitoring(root: &Path) -> SyntheticMonitoringFacts {
     let mut ingress = BTreeSet::new();
     let mut terraform = BTreeSet::new();
     let mut checks = Checks::default();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    for path in rvl_core::walk::walker(root).files() {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let rp = rel(root, &path);
+        let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+        let ext = ext.to_ascii_lowercase();
+        if !CHECK_EXTS.contains(&ext.as_str()) {
             continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push(entry.path());
+        }
+        let text = read_capped(&path);
+        let excluded = not_evidence(&rp, &name, &text);
+        let production = excluded.is_none();
+        // `canary` names a synthetic canary as often as a release stage.
+        let check = production || excluded == Some(NotEvidence::NonProduction("canary"));
+        match ext.as_str() {
+            "yaml" | "yml" if workflow_file(&rp) => {
+                if let Some(t) = scheduled_probe(&text) {
+                    checks.add(&rp, &[(Kind::Schedule, t)]);
                 }
-                continue;
             }
-            if !ft.is_file() {
-                continue;
+            "yaml" | "yml" => {
+                if production && !text.contains("{{") && ingress_host(&text) {
+                    ingress.insert(rp.clone());
+                }
+                if check {
+                    checks.add(&rp, &yaml_checks(&rp, &text));
+                }
             }
-            let path = entry.path();
-            let rp = rel(root, &path);
-            let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
-            let ext = ext.to_ascii_lowercase();
-            if !CHECK_EXTS.contains(&ext.as_str()) {
-                continue;
+            "tf" => {
+                if production && !in_modules(&rp) && terraform_host(&text) {
+                    terraform.insert(rp.clone());
+                }
+                if check {
+                    let found: Vec<_> = terraform_checks(&text)
+                        .into_iter()
+                        .map(|t| (Kind::Resource, t))
+                        .collect();
+                    checks.add(&rp, &found);
+                }
             }
-            let text = read_capped(&path);
-            let excluded = not_evidence(&rp, &name, &text);
-            let production = excluded.is_none();
-            // `canary` names a synthetic canary as often as a release stage.
-            let check = production || excluded == Some(NotEvidence::NonProduction("canary"));
-            match ext.as_str() {
-                "yaml" | "yml" if workflow_file(&rp) => {
-                    if let Some(t) = scheduled_probe(&text) {
-                        checks.add(&rp, &[(Kind::Schedule, t)]);
-                    }
+            _ if check => {
+                if let Some(t) = checkly_check(&text) {
+                    checks.add(&rp, &[(Kind::Resource, t)]);
                 }
-                "yaml" | "yml" => {
-                    if production && !text.contains("{{") && ingress_host(&text) {
-                        ingress.insert(rp.clone());
-                    }
-                    if check {
-                        checks.add(&rp, &yaml_checks(&rp, &text));
-                    }
-                }
-                "tf" => {
-                    if production && !in_modules(&rp) && terraform_host(&text) {
-                        terraform.insert(rp.clone());
-                    }
-                    if check {
-                        let found: Vec<_> = terraform_checks(&text)
-                            .into_iter()
-                            .map(|t| (Kind::Resource, t))
-                            .collect();
-                        checks.add(&rp, &found);
-                    }
-                }
-                _ if check => {
-                    if let Some(t) = checkly_check(&text) {
-                        checks.add(&rp, &[(Kind::Resource, t)]);
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
     }
     let cap = |s: BTreeSet<String>| s.into_iter().take(MAX_PATHS).collect();

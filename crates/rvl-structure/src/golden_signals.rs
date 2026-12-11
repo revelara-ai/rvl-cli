@@ -38,7 +38,7 @@
 
 use crate::error_reporting::MAX_PATHS;
 use crate::evidence::not_evidence;
-use crate::inventory::{read_capped, rel, SKIP_DIRS};
+use crate::inventory::{read_capped, rel};
 use crate::repo_kind::{in_service_code, is_source, is_test_source, k8s_workload};
 use crate::{RepoStructure, StructureFinding};
 use rvl_config::non_production;
@@ -276,65 +276,50 @@ pub fn golden_signals(root: &Path) -> GoldenSignalsFacts {
     let mut alerting = BTreeSet::new();
     let mut unread = BTreeSet::new();
     let mut watched: [BTreeSet<SignalSource>; 4] = Default::default();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
+    for path in rvl_core::walk::walker(root).files() {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let rp = rel(root, &path);
+        let ext = Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let yaml = matches!(ext.as_str(), "yaml" | "yml");
+        if yaml || ext == "tf" {
+            let text = read_capped(&path);
+            if !production(&rp, &name, &text) {
                 continue;
+            }
+            let read = if yaml {
+                yaml_alerts(&rp, &text)
+            } else {
+                terraform_alerts(&text)
             };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if ft.is_dir() {
-                if !SKIP_DIRS.contains(&name.as_str()) {
-                    stack.push(entry.path());
-                }
-                continue;
+            if read.rules {
+                alerting.insert(rp.clone());
             }
-            if !ft.is_file() {
-                continue;
+            if read.unread {
+                unread.insert(rp.clone());
             }
-            let path = entry.path();
-            let rp = rel(root, &path);
-            let ext = Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            let yaml = matches!(ext.as_str(), "yaml" | "yml");
-            if yaml || ext == "tf" {
-                let text = read_capped(&path);
-                if !production(&rp, &name, &text) {
-                    continue;
-                }
-                let read = if yaml {
-                    yaml_alerts(&rp, &text)
-                } else {
-                    terraform_alerts(&text)
-                };
-                if read.rules {
-                    alerting.insert(rp.clone());
-                }
-                if read.unread {
-                    unread.insert(rp.clone());
-                }
-                for (signal, setting) in read.watched {
-                    watched[signal as usize].insert(SignalSource {
-                        path: rp.clone(),
-                        setting,
-                    });
-                }
-                if yaml && (name == "Chart.yaml" || k8s_workload(&text)) {
-                    deploy.insert(rp);
-                }
-            } else if is_source(&ext)
-                && !is_test_source(&name)
-                && in_service_code(&rp)
-                && uses_metrics(&read_capped(&path))
-            {
-                metrics.insert(rp);
+            for (signal, setting) in read.watched {
+                watched[signal as usize].insert(SignalSource {
+                    path: rp.clone(),
+                    setting,
+                });
             }
+            if yaml && (name == "Chart.yaml" || k8s_workload(&text)) {
+                deploy.insert(rp);
+            }
+        } else if is_source(&ext)
+            && !is_test_source(&name)
+            && in_service_code(&rp)
+            && uses_metrics(&read_capped(&path))
+        {
+            metrics.insert(rp);
         }
     }
     let cap = |s: BTreeSet<String>| s.into_iter().take(MAX_PATHS).collect();

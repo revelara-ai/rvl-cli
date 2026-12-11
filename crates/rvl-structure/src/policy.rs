@@ -46,7 +46,7 @@
 
 use crate::error_reporting::MAX_PATHS;
 use crate::evidence::{not_evidence, NotEvidence};
-use crate::inventory::{read_capped, rel, SKIP_DIRS};
+use crate::inventory::{read_capped, rel};
 use crate::{RepoStructure, StructureFinding};
 use rvl_config::non_production;
 use rvl_core::Verdict;
@@ -209,12 +209,6 @@ pub const ENVIRONMENT_DIRS: &[&str] = &[
     "gitops",
 ];
 
-/// Build output directories the walk skips: [`SKIP_DIRS`] less the vendored
-/// trees, which it reads for policy objects.
-fn skipped(dir: &str) -> bool {
-    SKIP_DIRS.contains(&dir) && !VENDORED_DIRS.contains(&dir)
-}
-
 /// What a file says when it names an admission or CI policy engine:
 /// Kyverno, OPA Gatekeeper and conftest, Binary Authorization, the Sigstore
 /// policy controller, Kubewarden, jsPolicy, Ratify, Connaisseur, Portieris
@@ -311,93 +305,80 @@ pub fn policy(root: &Path) -> PolicyFacts {
     let mut policies = BTreeSet::new();
     let mut engines = BTreeSet::new();
     let mut pending = Pending::default();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
+    // The shared walk, less its vendored trees, which this reads for policy
+    // objects.
+    for path in rvl_core::walk::walker(root).keep(VENDORED_DIRS).files() {
+        let name = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let rp = rel(root, &path);
+        let vendored = dirs(&rp).any(|d| VENDORED_DIRS.contains(&d));
+        let ext = Path::new(&name)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if ext == "rego" {
+            facts.rego_files += 1;
+        }
+        let manifest = matches!(ext.as_str(), "yaml" | "yml" | "tpl");
+        if vendored && !manifest {
             continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if ft.is_dir() {
-                if !skipped(&name) {
-                    stack.push(entry.path());
-                }
-                continue;
-            }
-            if !ft.is_file() {
-                continue;
-            }
-            let path = entry.path();
-            let rp = rel(root, &path);
-            let vendored = dirs(&rp).any(|d| VENDORED_DIRS.contains(&d));
-            let ext = Path::new(&name)
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            if ext == "rego" {
-                facts.rego_files += 1;
-            }
-            let manifest = matches!(ext.as_str(), "yaml" | "yml" | "tpl");
-            if vendored && !manifest {
-                continue;
-            }
-            let text = read_capped(&path);
-            let excluded = not_evidence(&rp, &name, &text);
-            let counts = excluded.is_none();
-            if ext == "rego" && counts {
-                pending.rego.push((rp.clone(), text.clone()));
-            }
-            if ci_file(&rp) {
-                pending.ci.push((rp.clone(), text.clone()));
-            }
-            if manifest {
-                let template = ext == "tpl" || dirs(&rp).any(|d| d == "templates");
-                let mut workload = false;
-                for doc in documents(&text) {
-                    let kind = top_level(doc, "kind:");
-                    if WORKLOAD_KINDS.contains(&kind) {
-                        workload = true;
-                    } else if admission_policy(kind, top_level(doc, "apiVersion:")) {
-                        facts.admission_policy_objects += 1;
-                        policies.insert(rp.clone());
-                        if counts {
-                            pending.docs.push(PolicyDoc {
-                                path: rp.clone(),
-                                kind: kind.to_string(),
-                                api: top_level(doc, "apiVersion:").to_string(),
-                                text: doc.to_string(),
-                            });
-                        }
-                        if template || holds(&doc.to_lowercase(), IMAGE_MARKERS) {
-                            facts.admission_policy_reads_image = true;
-                        }
+        }
+        let text = read_capped(&path);
+        let excluded = not_evidence(&rp, &name, &text);
+        let counts = excluded.is_none();
+        if ext == "rego" && counts {
+            pending.rego.push((rp.clone(), text.clone()));
+        }
+        if ci_file(&rp) {
+            pending.ci.push((rp.clone(), text.clone()));
+        }
+        if manifest {
+            let template = ext == "tpl" || dirs(&rp).any(|d| d == "templates");
+            let mut workload = false;
+            for doc in documents(&text) {
+                let kind = top_level(doc, "kind:");
+                if WORKLOAD_KINDS.contains(&kind) {
+                    workload = true;
+                } else if admission_policy(kind, top_level(doc, "apiVersion:")) {
+                    facts.admission_policy_objects += 1;
+                    policies.insert(rp.clone());
+                    if counts {
+                        pending.docs.push(PolicyDoc {
+                            path: rp.clone(),
+                            kind: kind.to_string(),
+                            api: top_level(doc, "apiVersion:").to_string(),
+                            text: doc.to_string(),
+                        });
                     }
-                }
-                if workload && !vendored && production(&rp) {
-                    facts.delivery_workloads += 1;
-                    workloads.insert(rp.clone());
-                    if dirs(&rp).any(|d| ENVIRONMENT_DIRS.contains(&d.to_lowercase().as_str())) {
-                        facts.environment_workloads += 1;
+                    if template || holds(&doc.to_lowercase(), IMAGE_MARKERS) {
+                        facts.admission_policy_reads_image = true;
                     }
                 }
             }
-            if vendored || excluded == Some(NotEvidence::LockFile) || text.contains('\0') {
-                continue;
+            if workload && !vendored && production(&rp) {
+                facts.delivery_workloads += 1;
+                workloads.insert(rp.clone());
+                if dirs(&rp).any(|d| ENVIRONMENT_DIRS.contains(&d.to_lowercase().as_str())) {
+                    facts.environment_workloads += 1;
+                }
             }
-            let lower = text.to_lowercase();
-            let engine = holds(&lower, ENGINE_MARKERS);
-            facts.policy_engine_named |= engine;
-            facts.registry_allowlist_vocabulary |= holds(&lower, REGISTRY_MARKERS);
-            if engine && counts && matches!(ext.as_str(), "yaml" | "yml" | "tpl" | "tf") {
-                engines.insert(rp.clone());
-            }
-            if ext == "tf" && counts && lower.contains("google_binary_authorization_policy") {
-                pending.binauthz.push((rp.clone(), text.clone()));
-            }
+        }
+        if vendored || excluded == Some(NotEvidence::LockFile) || text.contains('\0') {
+            continue;
+        }
+        let lower = text.to_lowercase();
+        let engine = holds(&lower, ENGINE_MARKERS);
+        facts.policy_engine_named |= engine;
+        facts.registry_allowlist_vocabulary |= holds(&lower, REGISTRY_MARKERS);
+        if engine && counts && matches!(ext.as_str(), "yaml" | "yml" | "tpl" | "tf") {
+            engines.insert(rp.clone());
+        }
+        if ext == "tf" && counts && lower.contains("google_binary_authorization_policy") {
+            pending.binauthz.push((rp.clone(), text.clone()));
         }
     }
     let reads = read_enforcement(root, &pending);

@@ -10,6 +10,7 @@ pub mod authoring;
 pub mod civil;
 pub mod flag;
 pub mod redact;
+pub mod walk;
 
 use serde::{Deserialize, Serialize};
 

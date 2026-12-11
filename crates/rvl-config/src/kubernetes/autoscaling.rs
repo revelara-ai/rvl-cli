@@ -186,16 +186,14 @@ struct Workload<'a> {
 impl<'a> Tree<'a> {
     fn read(root: &'a Path) -> Self {
         let mut files: Vec<YamlFile> = crate::walk(root)
-            .flatten()
-            .filter(|e| e.file_type().is_some_and(|t| t.is_file()))
-            .filter(|e| {
-                let name = e.file_name().to_string_lossy();
+            .filter(|p| {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
                 name.ends_with(".yaml") || name.ends_with(".yml")
             })
-            .filter_map(|e| {
-                let text = std::fs::read_to_string(e.path()).ok()?;
+            .filter_map(|p| {
+                let text = std::fs::read_to_string(&p).ok()?;
                 Some(YamlFile {
-                    rel: crate::repo_relative(root, e.path()),
+                    rel: crate::repo_relative(root, &p),
                     text,
                     docs: OnceCell::new(),
                 })

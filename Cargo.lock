@@ -218,6 +218,7 @@ version = "1.18.0"
 dependencies = [
  "anyhow",
  "clang-sys",
+ "rvl-core",
  "rvl-testgate",
  "serde",
  "serde_json",
@@ -1326,7 +1327,6 @@ dependencies = [
  "ed25519-dalek",
  "flate2",
  "hex",
- "ignore",
  "indicatif",
  "libc",
  "rand 0.10.4",
@@ -1385,7 +1385,6 @@ name = "rvl-config"
 version = "1.18.0"
 dependencies = [
  "anyhow",
- "ignore",
  "rvl-core",
  "rvl-spec",
  "serde",
@@ -1399,7 +1398,6 @@ dependencies = [
 name = "rvl-content"
 version = "1.18.0"
 dependencies = [
- "ignore",
  "regex",
  "rvl-core",
  "serde",
@@ -1412,9 +1410,11 @@ name = "rvl-core"
 version = "1.18.0"
 dependencies = [
  "anyhow",
+ "ignore",
  "regex",
  "serde",
  "serde_json",
+ "tempfile",
 ]
 
 [[package]]

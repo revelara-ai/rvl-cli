@@ -337,19 +337,6 @@ const VARIANTS_OF_SUPPORTED: &[&str] = &[
     "kustomize",
 ];
 
-/// Directory names never worth descending into (mirrors the code lane).
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "vendor",
-    "__pycache__",
-    "testdata",
-    // `terraform init`'s cache: vendored third-party modules/providers whose
-    // .tf files are not this repo's configuration.
-    ".terraform",
-];
-
 /// Everything the config lane retrieved from a repo.
 #[derive(Debug, Default)]
 pub struct LaneRetrieval {
@@ -516,21 +503,13 @@ fn sight_format(rel: &str, head: &str) -> Option<&'static str> {
     None
 }
 
-/// The lane's walk of `root`: every file the config lane may read, the
-/// gitignored and [`SKIP_DIRS`] trees left out (see [`retrieve_repo`]).
-pub(crate) fn walk(root: &Path) -> ignore::Walk {
-    ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(false)
-        .parents(true)
-        .require_git(false)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !SKIP_DIRS.contains(&name.as_ref())
-        })
-        .build()
+/// The lane's walk of `root`: every file the config lane may read, in the
+/// shared walk's order ([`rvl_core::walk`]). Test data is left out too: a
+/// fixture's config is not this repository's configuration.
+pub(crate) fn walk(root: &Path) -> impl Iterator<Item = std::path::PathBuf> {
+    rvl_core::walk::walker(root)
+        .prune(|d| d.file_name().is_some_and(|n| n == "testdata"))
+        .files()
 }
 
 /// Walk `root` for config files: run every matching [`registry`] retriever
@@ -567,17 +546,8 @@ pub fn retrieve_repo(root: &Path, snapshot_id: &str) -> LaneRetrieval {
         }
     }
 
-    // The `ignore` walker applies .gitignore / .git/info/exclude / parent
-    // ignores and treats a nested .git as its own boundary. hidden(false)
-    // keeps .github and other non-ignored dotdirs in scope; git_global(false)
-    // keeps output independent of whose machine ran it. SKIP_DIRS stays as a
-    // belt-and-suspenders filter (vendor/.terraform are not always
-    // gitignored). Mirrors rvl-content::scan_root.
-    for entry in walk(root).flatten() {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let path = entry.path();
+    for path in walk(root) {
+        let path = path.as_path();
         let rel = repo_relative(root, path);
         if let Some(idx) = retrievers.iter().position(|r| r.matches(&rel)) {
             let Ok(contents) = std::fs::read_to_string(path) else {

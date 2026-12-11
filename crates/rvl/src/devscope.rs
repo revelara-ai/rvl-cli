@@ -33,19 +33,6 @@ use rvl_core::{ScopeClass, Site};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Directories that are never repo evidence. Belt and suspenders next to the
-/// gitignore-aware walk: `vendor/` and `testdata/` are not always ignored.
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    "node_modules",
-    "target",
-    "vendor",
-    "__pycache__",
-    ".venv",
-    "venv",
-    "dist",
-];
-
 const HATCH_DEFAULT_HOOK: &str = "hatch_build.py";
 
 /// The pyproject table suffix that declares a custom build hook, under either
@@ -125,37 +112,18 @@ fn base_of(rel: &str) -> &str {
     rel.rsplit('/').next().unwrap_or(rel)
 }
 
-/// Repo-relative file paths, gitignore-aware. Mirrors the config lane's walk:
-/// gitignored output is not repo evidence, `hidden(false)` keeps `.github`
-/// in scope, `git_global(false)` keeps the answer independent of whose
-/// machine ran it.
+/// Repo-relative file paths, from the shared walk: gitignored output is not
+/// repo evidence.
 fn walk(root: &Path) -> Vec<String> {
-    let mut out = Vec::new();
-    let walker = ignore::WalkBuilder::new(root)
-        .hidden(false)
-        .git_ignore(true)
-        .git_exclude(true)
-        .git_global(false)
-        .parents(true)
-        .require_git(false)
-        .filter_entry(|e| {
-            let name = e.file_name().to_string_lossy();
-            !SKIP_DIRS.contains(&name.as_ref())
+    rvl_core::walk::files(root)
+        .iter()
+        .map(|p| {
+            p.strip_prefix(root)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
         })
-        .build();
-    for entry in walker.flatten() {
-        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-            continue;
-        }
-        let rel = entry
-            .path()
-            .strip_prefix(root)
-            .unwrap_or(entry.path())
-            .to_string_lossy()
-            .replace('\\', "/");
-        out.push(rel);
-    }
-    out
+        .collect()
 }
 
 /// Build-hook files a pyproject.toml DECLARES, as repo-relative paths.

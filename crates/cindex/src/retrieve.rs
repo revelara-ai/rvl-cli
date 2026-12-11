@@ -1514,36 +1514,13 @@ unsafe fn walk_tu(
 /// Bounded walk for no-db mode: `.c` sources parsed with the allowlist tier,
 /// C++ sources counted as the documented abstention class.
 fn walk_no_db(root: &Path) -> (Vec<PathBuf>, u32) {
-    const SKIP_DIRS: &[&str] = &[
-        ".git",
-        "node_modules",
-        "target",
-        "vendor",
-        "build",
-        "__pycache__",
-    ];
     let mut c_files = Vec::new();
     let mut cpp_skipped = 0u32;
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let path = entry.path();
-            if ft.is_dir() {
-                let name = entry.file_name();
-                if !SKIP_DIRS.contains(&name.to_string_lossy().as_ref()) {
-                    stack.push(path);
-                }
-            } else if ft.is_file() {
-                match path.extension().and_then(|e| e.to_str()) {
-                    Some("c") => c_files.push(path),
-                    Some("cc" | "cpp" | "cxx") => cpp_skipped += 1,
-                    _ => {}
-                }
-            }
+    for path in rvl_core::walk::walker(root).files() {
+        match path.extension().and_then(|e| e.to_str()) {
+            Some("c") => c_files.push(path),
+            Some("cc" | "cpp" | "cxx") => cpp_skipped += 1,
+            _ => {}
         }
     }
     c_files.sort();

@@ -79,23 +79,11 @@ fn builder_chain_message(client_type: &str) -> Option<&str> {
 /// The Java class of every message declared by a `.proto` file under `root`.
 fn proto_message_classes(root: &Path) -> HashSet<String> {
     let mut out = HashSet::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else { continue };
-            let path = entry.path();
-            if ft.is_dir() {
-                if !crate::SKIP_DIRS.contains(&entry.file_name().to_string_lossy().as_ref()) {
-                    stack.push(path);
-                }
-            } else if ft.is_file() && path.extension().is_some_and(|e| e == "proto") {
-                let stem = path.file_stem().unwrap_or_default().to_string_lossy();
-                if let Ok(src) = std::fs::read_to_string(&path) {
-                    out.extend(java_message_classes(&stem, &src));
-                }
+    for path in rvl_core::walk::walker(root).files() {
+        if path.extension().is_some_and(|e| e == "proto") {
+            let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+            if let Ok(src) = std::fs::read_to_string(&path) {
+                out.extend(java_message_classes(&stem, &src));
             }
         }
     }

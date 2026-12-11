@@ -8,11 +8,6 @@
 
 use std::path::{Path, PathBuf};
 
-/// Directory names the walk never descends into: build output, vendored
-/// dependency copies, and other languages' dependency trees. A `Cargo.toml`
-/// inside any of them belongs to a dependency, not to this repo's code.
-const SKIP_DIRS: &[&str] = &["target", "vendor", "node_modules", "dist", "build"];
-
 /// The cargo workspace roots to index under `root`, sorted, each the directory
 /// holding a `Cargo.toml`.
 ///
@@ -29,40 +24,22 @@ pub fn discover_workspaces(root: &Path) -> Vec<PathBuf> {
     if root.join("Cargo.toml").is_file() {
         return vec![root.to_path_buf()];
     }
-    let mut found = Vec::new();
-    walk(root, &mut found);
+    let mut found: Vec<PathBuf> = rvl_core::walk::walker(root)
+        .prune(|dir| {
+            // Dot-directories hold caches and VCS internals (.cargo registry
+            // sources), never a workspace this repo is asked about. The walk
+            // does NOT descend past a manifest it finds: the crates below it
+            // are that workspace's members.
+            dir.file_name()
+                .is_some_and(|n| n.to_string_lossy().starts_with('.'))
+                || dir.parent().is_some_and(|p| p.join("Cargo.toml").is_file())
+        })
+        .entries()
+        .filter(|e| e.is_dir && e.path.join("Cargo.toml").is_file())
+        .map(|e| e.path)
+        .collect();
     found.sort();
     found
-}
-
-/// Depth-first walk collecting manifest directories. Symlinked directories are
-/// not followed: a link can point out of the repo or back into it, and either
-/// indexes code twice or code that is not here.
-fn walk(dir: &Path, found: &mut Vec<PathBuf>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return; // unreadable directory: degrade coverage, never fail the walk
-    };
-    for entry in entries.flatten() {
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if !kind.is_dir() {
-            continue;
-        }
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        // Dot-directories hold caches and VCS internals (.git, .cargo
-        // registry sources), never a workspace this repo is asked about.
-        if name.starts_with('.') || SKIP_DIRS.contains(&name.as_ref()) {
-            continue;
-        }
-        let path = entry.path();
-        if path.join("Cargo.toml").is_file() {
-            found.push(path);
-            continue; // members below belong to this workspace, not beside it
-        }
-        walk(&path, found);
-    }
 }
 
 /// Rewrite a SCIP index's document paths from workspace-relative to
