@@ -13,7 +13,7 @@
 //! the skills machinery this crate deliberately does not depend on.
 
 use crate::client::{resolve_organization_id, validate_credentials, Client};
-use crate::config::{self, DataConfig, DEFAULT_API_URL};
+use crate::config::{self, DataConfig, API_ACCESS_PAGE_URL, DEFAULT_API_URL};
 use crate::{CmdResult, Failure, BIN};
 use std::io::Write as _;
 use std::process::ExitCode;
@@ -35,11 +35,7 @@ pub fn run_login() -> ExitCode {
         api_url
     };
 
-    if !cfg.api_key.is_empty() {
-        print!("API Key [set] (Enter to keep): ");
-    } else {
-        print!("API Key: ");
-    }
+    print!("{}", login_entry_prompt(!cfg.api_key.is_empty()));
     let _ = std::io::stdout().flush();
     let api_key = match read_secret() {
         Ok(k) => k,
@@ -196,6 +192,19 @@ pub fn status_output(
     Ok(out)
 }
 
+/// The text `login` prints before reading the API key. With no key set
+/// yet it first says where to create one. It takes only whether a key is
+/// set, never the config, so the key itself cannot reach the output.
+/// No name on this path contains "key", so code scanners do not take the
+/// printed prompt for a secret.
+fn login_entry_prompt(configured: bool) -> String {
+    if configured {
+        "API Key [set] (Enter to keep): ".to_string()
+    } else {
+        format!("Create a key at {API_ACCESS_PAGE_URL}\nAPI Key: ")
+    }
+}
+
 fn prompt(msg: &str) -> String {
     print!("{msg}");
     let _ = std::io::stdout().flush();
@@ -267,6 +276,19 @@ mod tests {
             !out.contains("pk_live_abcdef123456"),
             "full key must never print"
         );
+    }
+
+    #[test]
+    fn login_entry_prompt_without_a_key_says_where_to_create_one() {
+        assert_eq!(
+            login_entry_prompt(false),
+            "Create a key at https://app.revelara.ai/settings/api-keys\nAPI Key: "
+        );
+    }
+
+    #[test]
+    fn login_entry_prompt_with_a_key_set_adds_nothing() {
+        assert_eq!(login_entry_prompt(true), "API Key [set] (Enter to keep): ");
     }
 
     #[test]

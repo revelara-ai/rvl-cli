@@ -3,7 +3,7 @@
 //! user-facing error messages (401 vs 403 are deliberately distinct; the
 //! spec's `{error, message}` envelope is preferred over raw bodies).
 
-use crate::config::{DataConfig, Resolved};
+use crate::config::{DataConfig, Resolved, API_ACCESS_PAGE_URL};
 use crate::{Failure, BIN};
 use serde::Deserialize;
 use std::time::Duration;
@@ -228,13 +228,12 @@ pub fn resolve_organization_id(cfg: &DataConfig) -> Result<Option<String>, Strin
         }
     }
     if orgs.organizations.is_empty() {
-        return Err(
+        return Err(format!(
             "no organizations are accessible with this API key. Your account may not \
              be associated with an organization, or the API key was issued for a \
-             different environment. Visit https://app.revelara.ai/settings/api-keys \
+             different environment. Visit {API_ACCESS_PAGE_URL} \
              to reconfigure, or contact support@revelara.ai"
-                .to_string(),
-        );
+        ));
     }
     let names: Vec<&str> = orgs.organizations.iter().map(|o| o.name.as_str()).collect();
     Err(format!(
