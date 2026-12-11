@@ -31,6 +31,7 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"golang.org/x/mod/modfile"
@@ -618,8 +619,19 @@ var lastRepoConfig RepoConfig
 // The census is this module's retrieval denominator (see RetrievalCensus),
 // counted in the same walk that emits the sites so the two cannot disagree
 // about which functions were visited.
-func runRetrieveModule(moduleDir, root, name string, repoMods []string) (sites []RetrievedSite, census RetrievalCensus, loaded bool, err error) {
-	pkgs, err := packages.Load(loadConfig(moduleDir), "./...")
+//
+// `given` is the module's files from a --file-list (absolute paths), or nil to
+// load every package of the module. Given files, only the packages of their
+// directories load, and no directory is walked.
+func runRetrieveModule(moduleDir, root, name string, repoMods []string, given []string) (sites []RetrievedSite, census RetrievalCensus, loaded bool, err error) {
+	patterns := []string{"./..."}
+	if given != nil {
+		patterns = packagePatterns(moduleDir, given)
+		if len(patterns) == 0 {
+			return nil, census, false, nil
+		}
+	}
+	pkgs, err := packages.Load(loadConfig(moduleDir), patterns...)
 	// A LOAD THAT FAILED IS NOT A SCAN THAT FOUND NOTHING.
 	// This arm used to print "load failed:" and return nil, and main then
 	// exited 0 -- so on a machine with no Go toolchain rvl recorded a
@@ -1165,7 +1177,7 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string) (sites [
 	// files that can reach a limiter (protective.go). A test load that fails
 	// costs the test sites only, and says so.
 	protective := collectProtective(pkgs, src, root, name, false)
-	if tpkgs, terr := loadProtectiveTests(moduleDir, pkgs); terr != nil {
+	if tpkgs, terr := loadProtectiveTests(moduleDir, pkgs, given); terr != nil {
 		fmt.Fprintf(os.Stderr, "goindex: protective sites in the tests of %s not read: %v\n", moduleDir, terr)
 	} else {
 		protective = append(protective, collectProtective(tpkgs, src, root, name, true)...)
@@ -1395,11 +1407,27 @@ func repoConfigFor(scan moduleScan, name string) RepoConfig {
 // going after a genuine error too, but only to finish counting: the error is
 // retained and main still treats it as fatal.
 func runRetrieveAll(root, name string) ([]RetrievedSite, moduleScan) {
-	scan := moduleScan{Discovered: discoverModules(root), Census: newRetrievalCensus()}
+	return runRetrieveFrom(root, name, nil)
+}
+
+// runRetrieveFrom is runRetrieveAll over the modules of `given` (a
+// --file-list) when it is not nil: only the given files' packages load, and
+// only the given files' records are kept.
+func runRetrieveFrom(root, name string, given *givenFiles) ([]RetrievedSite, moduleScan) {
+	scan := moduleScan{Census: newRetrievalCensus()}
+	if given == nil {
+		scan.Discovered = discoverModules(root)
+	} else {
+		scan.Discovered = given.modules
+	}
 	repoMods := modulePaths(scan.Discovered)
 	var all []RetrievedSite
 	for _, m := range scan.Discovered {
-		sites, census, loaded, err := runRetrieveModule(m, root, name, repoMods)
+		var files []string
+		if given != nil {
+			files = given.byModule[m]
+		}
+		sites, census, loaded, err := runRetrieveModule(m, root, name, repoMods, files)
 		switch {
 		case err != nil:
 			if scan.Err == nil {
@@ -1413,7 +1441,104 @@ func runRetrieveAll(root, name string) ([]RetrievedSite, moduleScan) {
 			scan.Census.add(census)
 		}
 	}
+	if given != nil {
+		all = filterToFiles(all, given.rel)
+	}
 	return all, scan
+}
+
+// givenFiles is a --file-list: the Go files the caller chose, by module.
+type givenFiles struct {
+	modules  []string            // module roots that hold a given file, sorted
+	byModule map[string][]string // module root -> its given files, absolute
+	rel      []string            // every given file, repo-relative
+}
+
+// readFileList reads a --file-list: repo-relative paths, each ended by a NUL.
+func readFileList(root, path string) (*givenFiles, error) {
+	// #nosec G304 -- the caller names the list it wrote for this run.
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var rel []string
+	for _, p := range strings.Split(string(b), "\x00") {
+		if strings.HasSuffix(p, ".go") {
+			rel = append(rel, filepath.ToSlash(filepath.Clean(p)))
+		}
+	}
+	return groupByModule(root, rel), nil
+}
+
+// groupByModule assigns each given file to the module discoverModules would
+// load it from: the OUTERMOST directory from root down that holds a go.mod.
+// A file under a go.mod nested below that one belongs to no module here, as
+// "./..." never reaches it. Only the go.mod files on each file's own path are
+// read; nothing is walked.
+func groupByModule(root string, rel []string) *givenFiles {
+	g := &givenFiles{byModule: map[string][]string{}, rel: rel}
+	hasMod := map[string]bool{}
+	modAt := func(dir string) bool {
+		has, ok := hasMod[dir]
+		if !ok {
+			_, err := os.Stat(filepath.Join(dir, "go.mod"))
+			has = err == nil
+			hasMod[dir] = has
+		}
+		return has
+	}
+	for _, r := range rel {
+		dir := root
+		outer, nearest := "", ""
+		if modAt(dir) {
+			outer, nearest = dir, dir
+		}
+		parts := strings.Split(r, "/")
+		for _, seg := range parts[:len(parts)-1] {
+			dir = filepath.Join(dir, seg)
+			if modAt(dir) {
+				if outer == "" {
+					outer = dir
+				}
+				nearest = dir
+			}
+		}
+		if outer == "" || outer != nearest {
+			continue
+		}
+		if _, seen := g.byModule[outer]; !seen {
+			g.modules = append(g.modules, outer)
+		}
+		g.byModule[outer] = append(g.byModule[outer], filepath.Join(root, filepath.FromSlash(r)))
+	}
+	sort.Strings(g.modules)
+	return g
+}
+
+// packagePatterns names the package directories of the given files that are
+// not tests, relative to the module root: the packages to load.
+func packagePatterns(moduleDir string, given []string) []string {
+	seen := map[string]bool{}
+	var out []string
+	for _, f := range given {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		r, err := filepath.Rel(moduleDir, filepath.Dir(f))
+		if err != nil {
+			continue
+		}
+		p := "./" + filepath.ToSlash(r)
+		if r == "." {
+			p = "."
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // packageReceiver reports the import path when sel.X names an imported package,

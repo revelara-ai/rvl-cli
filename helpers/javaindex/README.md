@@ -6,7 +6,11 @@ decides nothing about reliability, it only says what the code is.
 
     java javaindex.java --retrieve --root <repo> --name <snapshot>      # full load
     java javaindex.java --retrieve --root <repo> --files A.java,B.java  # incremental reload
+    java javaindex.java --retrieve --root <repo> --file-list <file>     # read these files, no walk
     java javaindex.java --packet-schema                                 # negotiate before loading
+
+`--file-list` names a file of repo-relative paths, each ended by a NUL; the
+listed files replace the walk of `--root`. rvl passes one on every scan.
 
 `--packet-schema` prints two lines: the contract version, then
 `content-version <12 hex digits>`, the start of a sha256 of `javaindex.java` itself. The first

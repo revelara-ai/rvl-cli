@@ -107,6 +107,12 @@ in `docs/retrievers.md`.
 A cold full load is paid at explicit init, never on the hook path; the
 incremental path (`-files`) reloads only what changed.
 
+`-file-list` names a file of repo-relative paths, each ended by a NUL. Only
+the packages of the listed files load (no `./...`, no walk for `go.mod`: each
+file's module is read off the `go.mod` files on its own path), only the
+listed test files are read for protective sites, and only the listed files'
+records are emitted. rvl passes one on every scan.
+
 ## Retrieval budgets
 
 These flags bound how much of the search reaches a packet:

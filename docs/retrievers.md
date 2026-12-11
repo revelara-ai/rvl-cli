@@ -589,16 +589,13 @@ that was scanned:
   `hipstershop.Demo.Ad.newBuilder.setText`). A `newBuilder` on a class no
   `.proto` declares stays a site. It prints `N generated protobuf builder sites
   excluded`; `--out` carries `coverage.proto_builders_skipped`.
-- **Test files**, decided by path convention inside the helper. `goindex`
-  has always skipped `_test.go` and `vendor/`. `pyindex` and `tsindex` skip
-  the conventions below, count what they skipped, and report the count on
-  the repo-scoped record every helper writes (`test_files_skipped`, with
-  the paths beside it as `test_files_skipped_paths`, on tsindex's
-  `repo_config` and pyindex's `retrieval_stats`). `rvl` prints one
+- **Test files**, decided by `rvl` before any helper runs. The Go, Python,
+  TypeScript, Java and C# helpers are given the source files to read, so no
+  test file and no gitignored file reaches them. `rvl` prints one
   COVERAGE line per language, `TypeScript: 12 test files skipped (tests are
   not scanned for API surfaces)`, and `--out` carries the total as
   `coverage.test_files_skipped`. A zero prints nothing. The packet index
-  flags each named file, so a warm scan reports the repository-wide count
+  flags each skipped file, so a warm scan reports the repository-wide count
   from reused entries rather than the files it happened to re-parse.
 
 `cindex` writes one `tu_includes` record per translation unit it parsed:
@@ -629,18 +626,6 @@ installed dependencies (client types resolved from import syntax: medium
 tier, no client versions)` in COVERAGE; `--out` carries the total as
 `coverage.dependency_trees_uninstalled`.
 
-| Retriever | Skipped by default |
-| --- | --- |
-| `goindex` | `*_test.go`, anything under `vendor/` |
-| `pyindex` | a path segment named `tests`, `test`, `testing` or `fixtures`; `conftest.py`; `test_*.py`; `*_test.py` |
-| `tsindex` | a path segment named `tests`, `test`, `__tests__`, `__mocks__`, `e2e`, `spec`, `fixtures`, `testdata` or `cypress`; `*.test.*`, `*.spec.*`, `*.cy.*`; `playwright.config.*`, `cypress.config.*`, `vitest.config.*`, `vitest.workspace.*`, `vitest.setup.*`, `jest.config.*`, `jest.setup.*`, `setupTests.*` |
-
-Segments and basenames match exactly, never as substrings: `attestation.ts`,
-`lib/contest/`, `packages/test-utils/` and `src/latest.py` are production
-code. The segment rule has one known false positive: a directory literally
-named `spec` is treated as test material, so an `openapi/spec/` tree of
-TypeScript is skipped and counted. `--include-tests` is the escape hatch.
-
 A deliberate change to bound crediting rides along in tsindex: a test
 file's client constructions are left out of the repo-scoped construction
 facts too, so a timeout set in test scaffolding cannot credit a bound to a
@@ -653,8 +638,7 @@ test material while another language is really present; the roll-call
 names it as `skipped`. See [scanning.md](scanning.md) for the rule.
 
 `rvl scan --include-tests` turns that language skip off and lifts the
-file skip for the Python and TypeScript
-lanes on a full scan (`goindex` is unchanged). It is refused together with
+file skip on a full scan. It is refused together with
 `--incremental`: the packet index is built with the skip in place, so a warm
 scan could only honor the flag for the files it re-parsed and would report
 that partial answer as the repository's.

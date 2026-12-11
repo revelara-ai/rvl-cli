@@ -7,7 +7,12 @@ reliability, it only says what the code is.
     pyindex --retrieve --root <repo> --name <snapshot>     # full load
     pyindex --retrieve --root <repo> --files a.py,b.py     # incremental reload
     pyindex --retrieve --root <repo> --include-tests       # also read test paths
+    pyindex --retrieve --root <repo> --file-list <file>    # read these files, no walk
     pyindex --packet-schema                                # negotiate before loading
+
+`--file-list` names a file of repo-relative paths, each ended by a NUL. The
+listed files replace the walk of `--root`, and none of them is skipped as
+test material: the caller decided. rvl passes one on every scan.
 
 `--packet-schema` prints two lines: the contract version, then
 `content-version <12 hex digits>`, the start of a sha256 of `pyindex.py` itself. The first

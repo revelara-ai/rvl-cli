@@ -471,6 +471,7 @@ func main() {
 	typed := flag.Bool("typed", false, "type-accurate resolution via go/packages (repo must build)")
 	retrieve := flag.Bool("retrieve", false, "emit retrieved SOURCE (callers, construction) instead of verdict-ish facts")
 	files := flag.String("files", "", "comma-separated repo-relative files; emit packets only for these (incremental reload path)")
+	fileList := flag.String("file-list", "", "file of NUL-separated repo-relative files: read these instead of walking root")
 	schemaOnly := flag.Bool("packet-schema", false, "print the emitted packet schema version and exit")
 	flag.IntVar(&maxCallersEmitted, "max-callers", 4, "callers to include per site (sweep axis)")
 	flag.IntVar(&maxCtorsEmitted, "max-ctors", 2, "construction sites to include (sweep axis)")
@@ -491,7 +492,16 @@ func main() {
 		if snap == "" {
 			snap = filepath.Base(abs2)
 		}
-		sites, scan := runRetrieveAll(abs2, snap)
+		var given *givenFiles
+		if *fileList != "" {
+			g, err := readFileList(abs2, *fileList)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "goindex: reading --file-list: %v\n", err)
+				os.Exit(2)
+			}
+			given = g
+		}
+		sites, scan := runRetrieveFrom(abs2, snap, given)
 		// ABSTAIN, never a silent zero. No module means goindex
 		// had nothing to load, which is a different claim from "loaded the code
 		// and found no client calls". Returning an empty stream with exit 0 for
@@ -500,6 +510,13 @@ func main() {
 		// rustindex already does this for an unloadable cargo
 		// workspace and this is the same charter: no heuristic tier, abstain
 		// rather than guess.
+		if len(scan.Discovered) == 0 && given != nil {
+			fmt.Fprintf(os.Stderr,
+				"goindex: none of the %d Go file(s) listed under %s is in a module, so there is "+
+					"nothing to load; goindex abstains rather than reporting an empty scan as a "+
+					"clean one.\n", len(given.rel), abs2)
+			os.Exit(3)
+		}
 		if len(scan.Discovered) == 0 {
 			fmt.Fprintf(os.Stderr,
 				"goindex: no go.mod under %s, so there is no module to load; goindex abstains "+

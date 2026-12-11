@@ -270,6 +270,23 @@ class JavaIndexTest {
                 "full-load and --files retrieval agree per file (invariance): full="
                         + fullServiceKeys + " inc=" + incServiceKeys);
 
+        // --- --file-list: the listed files are read, and no other ---
+        java.nio.file.Path list = Files.createTempFile("javaindex-list", "");
+        Files.write(list, "src/com/example/Service.java\0".getBytes(StandardCharsets.UTF_8));
+        Set<String> listedFiles = new HashSet<>();
+        try {
+            for (Map<String, Object> rec : retrieve("--retrieve", "--root", "testdata/fixture",
+                    "--name", "fx", "--file-list", list.toString())) {
+                if (!rec.containsKey("kind")) {
+                    listedFiles.add((String) rec.get("file_path"));
+                }
+            }
+        } finally {
+            Files.deleteIfExists(list);
+        }
+        check(listedFiles.equals(Set.of("src/com/example/Service.java")),
+                "--file-list reads only the listed file, got " + listedFiles);
+
         // --- misuse shapes: overbroad_catch ---
         List<Map<String, Object>> misuse = new ArrayList<>();
         for (Map<String, Object> rec : retrieve("--retrieve", "--root",

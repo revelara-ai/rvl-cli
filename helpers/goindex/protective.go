@@ -169,7 +169,10 @@ func functionProtective(p *packages.Package, src *srcIndex, fd *ast.FuncDecl, re
 // moduleDir, whose test files can hold a protective site: a directory with a
 // _test.go file whose package reaches a listed package, or whose test files
 // import one. Nil when there is none, and then there is no second load.
-func protectiveTestPatterns(moduleDir string, pkgs []*packages.Package) []string {
+//
+// `given` is the module's files from a --file-list, or nil. Given files, only
+// the given test files are candidates and the module is not walked.
+func protectiveTestPatterns(moduleDir string, pkgs []*packages.Package, given []string) []string {
 	listed := map[string]bool{}
 	for _, k := range extractor.ProtectiveCalls {
 		listed[k.Package] = true
@@ -203,7 +206,19 @@ func protectiveTestPatterns(moduleDir string, pkgs []*packages.Package) []string
 		return nil
 	}
 	want := map[string]bool{}
-	_ = filepath.WalkDir(abs, func(path string, d fs.DirEntry, err error) error {
+	consider := func(path string) {
+		dir := filepath.Dir(path)
+		if !strings.HasSuffix(path, "_test.go") || want[dir] {
+			return
+		}
+		if reachDirs[dir] || importsListed(path, listed) {
+			want[dir] = true
+		}
+	}
+	for _, f := range given {
+		consider(f)
+	}
+	walk := func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return nil
 		}
@@ -219,15 +234,12 @@ func protectiveTestPatterns(moduleDir string, pkgs []*packages.Package) []string
 			}
 			return nil
 		}
-		dir := filepath.Dir(path)
-		if !strings.HasSuffix(path, "_test.go") || want[dir] {
-			return nil
-		}
-		if reachDirs[dir] || importsListed(path, listed) {
-			want[dir] = true
-		}
+		consider(path)
 		return nil
-	})
+	}
+	if given == nil {
+		_ = filepath.WalkDir(abs, walk)
+	}
 	var patterns []string
 	for dir := range want {
 		r, err := filepath.Rel(abs, dir)
@@ -256,8 +268,8 @@ func importsListed(path string, listed map[string]bool) bool {
 
 // loadProtectiveTests loads the packages protectiveTestPatterns names, with
 // their tests. Nil, nil when there is nothing to load.
-func loadProtectiveTests(moduleDir string, pkgs []*packages.Package) ([]*packages.Package, error) {
-	patterns := protectiveTestPatterns(moduleDir, pkgs)
+func loadProtectiveTests(moduleDir string, pkgs []*packages.Package, given []string) ([]*packages.Package, error) {
+	patterns := protectiveTestPatterns(moduleDir, pkgs, given)
 	if len(patterns) == 0 {
 		return nil, nil
 	}
