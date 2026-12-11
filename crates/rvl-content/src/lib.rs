@@ -22,7 +22,7 @@
 //! and every finding is born control-mapped to RC-043 downstream.
 
 use regex::Regex;
-use rvl_core::Site;
+use rvl_core::{ScopeClass, Site};
 use std::path::Path;
 
 /// One content finding, redacted at birth. There is deliberately NO field the
@@ -664,6 +664,10 @@ pub fn scan_root(root: &Path) -> ContentScan {
 /// the rule id, `snippet` the masked preview ONLY. Everything else stays at
 /// its zero value — a content site must never carry source (see the module
 /// PRIVACY CONTRACT).
+///
+/// A finding under an example, sample, docs or demo directory is filed as
+/// test support, whatever the path rules say: a key planted there is a value
+/// nobody deploys, so it is advisory like a test fixture's.
 pub fn to_sites(findings: &[ContentFinding], snapshot_id: &str) -> Vec<Site> {
     findings
         .iter()
@@ -675,9 +679,61 @@ pub fn to_sites(findings: &[ContentFinding], snapshot_id: &str) -> Vec<Site> {
             client_type: "secret".to_string(),
             snippet: f.masked.clone(),
             lang: "content".to_string(),
+            scope_override: in_support_dir(&f.file).then_some(ScopeClass::TestSupport),
             ..Default::default()
         })
         .collect()
+}
+
+/// Directory names whose contents are demonstration material, not deployed
+/// code. Content lane only: the call-site lanes keep `rvl_core::scope_of`.
+const SUPPORT_DIRS: &[&str] = &[
+    "examples", "example", "samples", "sample", "docs", "doc", "demo", "demos",
+];
+
+/// Whether any directory of the repo-relative `path` is a [`SUPPORT_DIRS`]
+/// name. Whole segments, case-insensitive: `docs/` counts, `docstring.py` and
+/// `my-examples/` do not. The file name itself is not a directory.
+fn in_support_dir(path: &str) -> bool {
+    let mut segments: Vec<&str> = path.split(['/', '\\']).collect();
+    segments.pop();
+    segments
+        .iter()
+        .any(|seg| SUPPORT_DIRS.iter().any(|d| seg.eq_ignore_ascii_case(d)))
+}
+
+#[cfg(test)]
+mod support_dir_tests {
+    use super::*;
+
+    #[test]
+    fn support_directories_match_whole_segments_at_any_depth() {
+        for path in [
+            "examples/config.yaml",
+            "Example/settings.toml",
+            "pkg/samples/app.env",
+            "sample/app.py",
+            "DOCS/setup.md",
+            "lib/doc/howto.txt",
+            "demo/app.py",
+            "web/Demos/seed.json",
+        ] {
+            assert!(in_support_dir(path), "{path} sits in a support directory");
+        }
+        for path in [
+            "src/config.yaml",
+            "app/docstring_utils.py",
+            "my-examples/config.yaml",
+            "demo_app/settings.py",
+            "docs",
+            "src/examples.py",
+        ] {
+            assert!(
+                !in_support_dir(path),
+                "{path} is not in a support directory"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
