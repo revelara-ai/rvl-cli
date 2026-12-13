@@ -263,6 +263,9 @@ pub struct Coverage {
     /// read but the scan still took longer than its budget. Sets `budget_cut`
     /// too, so the verdict is never "clean"; this names the step.
     pub budget_ran_over: Option<String>,
+    /// No API key, so the commercial tier was not loaded. When sites
+    /// abstained for want of a spec, the footer says a key loads more specs.
+    pub keyless: bool,
     /// Languages that contributed no packets at all. Distinct
     /// from the abstain buckets above, which count SITES the scanner reached
     /// and could not decide. These are languages it never got to look at, so
@@ -1282,6 +1285,18 @@ pub fn render_ladder(
             // judge (a docs-only change, code with no call sites), and the
             // line says that rather than vouching for code it never saw.
             let _ = writeln!(o, "{foot} \u{00b7} 0 code sites scanned (none in scope)");
+        } else if cov.abstain_no_spec > 0 {
+            // A call site with no spec was never checked, so the line does
+            // not vouch for it. The exit code is unchanged.
+            let n = cov.abstain_no_spec;
+            let mut line = format!(
+                "{foot} \u{00b7} {n} API call site{} not checked (no spec)",
+                if n == 1 { "" } else { "s" }
+            );
+            if cov.keyless {
+                line.push_str("; an API key loads more specs");
+            }
+            let _ = writeln!(o, "{line}");
         } else {
             let _ = writeln!(o, "{foot} \u{00b7} commit clean");
         }

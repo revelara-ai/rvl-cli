@@ -138,11 +138,10 @@ it is still on disk: not the commercial tier in `current/`, not the one in
 `rvl report`, `rvl explain`, `rvl suppress` and `rvl cache keys`.
 
 The cached files are not deleted, so adding the key back loads them again
-with no re-sync. While a commercial tier sits on disk unread, each keyless
-scan says so on stderr, in the same words `--oss-only` uses:
+with no re-sync. Each keyless scan says once on stderr what it did not load:
 
 ```text
-note: no API key: the commercial tier was not loaded; this scan uses the OSS vocabulary tier alone, so API surfaces are unjudged and findings are advisory
+note: no API key: the commercial spec tier and its judgments were not loaded, so API calls with no open spec are not checked; run `rvl login` or set RVL_API_KEY to load them
 ```
 
 When `.revelara.yaml` turns the decision model on, a keyless scan prints
@@ -220,6 +219,11 @@ Three things about severity:
 - Waived findings are not deleted. The footer counts them
   (`… · 2 suppressed`) and the machine-readable `--out` document carries
   them flagged.
+
+When an API call site has no spec, the footer does not say `commit clean`. It
+says how many were not checked, for example
+`✓ 0 advisory · 3 API call sites not checked (no spec)`, and without an API
+key adds that a key loads more specs. The exit code is the same.
 
 ### The COVERAGE section
 
