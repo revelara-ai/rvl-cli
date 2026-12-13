@@ -22,7 +22,7 @@
 //! and every finding is born control-mapped to RC-043 downstream.
 
 use regex::Regex;
-use rvl_core::Site;
+use rvl_core::{ScopeClass, Site};
 use std::path::Path;
 
 /// One content finding, redacted at birth. There is deliberately NO field the
@@ -268,8 +268,9 @@ fn ruleset() -> &'static [Rule] {
                 pattern: re(&r#"(?i)\b(?:api[_\-]?key|apikey|secret|token|passwd|password|auth[_\-]?token|access[_\-]?token|client[_\-]?secret|private[_\-]?key)\b["']?\s*(?::=|=>|=|:)\s*["']([A-Za-z0-9+/_\-.=]{16,80}|{SLOT})["']"#.replace("{SLOT}", SLOT)),
                 secret_group: 1,
                 // Entropy is a character-distribution score, and IDENTIFIERS
-                // score well on it: `AUDIO_STT_AZURE_API_KEY` is 3.6
-                // bits/char, which is why [`classify`] judges names.
+                // score well on it: an env var name such as
+                // `ORCHARD_LEDGER_API_KEY` can clear this floor, which is why
+                // [`classify`] judges names.
                 entropy_min: Some(3.5),
                 value_must_match: None,
                 class: CredentialClass::StrongLiteral,
@@ -384,18 +385,18 @@ fn shapes() -> &'static Shapes {
 ///   - PLACEHOLDER: a marker word on the value or the line, or a value equal
 ///     to its own key word.
 ///   - REFERENCE: an expression, not a literal. Unquoted in a language that
-///     always quotes its strings (`auth_row.password = new_password`), or an
-///     unquoted dotted value (`password = request.authorization.password`).
+///     always quotes its strings (`member.password = incoming_password`), or an
+///     unquoted dotted value (`password = member.credentials.password`).
 ///     The unquoted branch of the weak rule exists for .ini/.env/.properties,
 ///     where an unquoted value IS the literal.
-///   - NAME: an env var name (`AUDIO_STT_AZURE_API_KEY`), a config path
-///     (`audio.tts.api_key`), or a word phrase (`current-password`). Entropy
-///     scores character distribution, so it cannot tell these from tokens: the
-///     env var name above is 3.62 bits/char. Each shape needs a SEPARATOR, so a
-///     single opaque run (base64, hex, a provider token) is never a name. A
-///     word phrase is a name only for a rule with no vocabulary: where the
-///     rule's own words matched it (`...-kek-passphrase-for-dev`), the phrase
-///     is the weak password.
+///   - NAME: an env var name (`ORCHARD_LEDGER_API_KEY`), a config path
+///     (`ledger.api_key`), or a word phrase (`current-password`). Entropy
+///     scores character distribution, so it cannot tell these from tokens: an
+///     env var name can score above the entropy floor. Each shape needs a
+///     SEPARATOR, so a single opaque run (base64, hex, a provider token) is
+///     never a name. A word phrase is a name only for a rule with no
+///     vocabulary: where the rule's own words matched it
+///     (`orchard-ledger-passphrase-for-dev`), the phrase is the weak password.
 ///
 /// A provider token shape is a literal wherever it stands: no expression or
 /// name looks like one, so only a template or placeholder overrides it.
@@ -664,6 +665,10 @@ pub fn scan_root(root: &Path) -> ContentScan {
 /// the rule id, `snippet` the masked preview ONLY. Everything else stays at
 /// its zero value — a content site must never carry source (see the module
 /// PRIVACY CONTRACT).
+///
+/// A finding under an example, sample, docs or demo directory is filed as
+/// test support, whatever the path rules say: a key planted there is a value
+/// nobody deploys, so it is advisory like a test fixture's.
 pub fn to_sites(findings: &[ContentFinding], snapshot_id: &str) -> Vec<Site> {
     findings
         .iter()
@@ -675,9 +680,61 @@ pub fn to_sites(findings: &[ContentFinding], snapshot_id: &str) -> Vec<Site> {
             client_type: "secret".to_string(),
             snippet: f.masked.clone(),
             lang: "content".to_string(),
+            scope_override: in_support_dir(&f.file).then_some(ScopeClass::TestSupport),
             ..Default::default()
         })
         .collect()
+}
+
+/// Directory names whose contents are demonstration material, not deployed
+/// code. Content lane only: the call-site lanes keep `rvl_core::scope_of`.
+const SUPPORT_DIRS: &[&str] = &[
+    "examples", "example", "samples", "sample", "docs", "doc", "demo", "demos",
+];
+
+/// Whether any directory of the repo-relative `path` is a [`SUPPORT_DIRS`]
+/// name. Whole segments, case-insensitive: `docs/` counts, `docstring.py` and
+/// `my-examples/` do not. The file name itself is not a directory.
+fn in_support_dir(path: &str) -> bool {
+    let mut segments: Vec<&str> = path.split(['/', '\\']).collect();
+    segments.pop();
+    segments
+        .iter()
+        .any(|seg| SUPPORT_DIRS.iter().any(|d| seg.eq_ignore_ascii_case(d)))
+}
+
+#[cfg(test)]
+mod support_dir_tests {
+    use super::*;
+
+    #[test]
+    fn support_directories_match_whole_segments_at_any_depth() {
+        for path in [
+            "examples/config.yaml",
+            "Example/settings.toml",
+            "pkg/samples/app.env",
+            "sample/app.py",
+            "DOCS/setup.md",
+            "lib/doc/howto.txt",
+            "demo/app.py",
+            "web/Demos/seed.json",
+        ] {
+            assert!(in_support_dir(path), "{path} sits in a support directory");
+        }
+        for path in [
+            "src/config.yaml",
+            "app/docstring_utils.py",
+            "my-examples/config.yaml",
+            "demo_app/settings.py",
+            "docs",
+            "src/examples.py",
+        ] {
+            assert!(
+                !in_support_dir(path),
+                "{path} is not in a support directory"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
