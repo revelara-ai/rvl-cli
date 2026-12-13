@@ -655,3 +655,100 @@ fn a_weak_literal_finding_carries_no_raw_value() {
     let sites = serde_json::to_string(&to_sites(&found, "snap")).unwrap();
     assert!(!sites.contains(weak), "raw value leaked into packet sites");
 }
+
+// --- connection URL passwords ---
+
+/// A 20-char inline URL password over the high-entropy floor. Assembled so
+/// no credential-shaped URL sits whole in this source.
+fn strong_url_password() -> String {
+    ["Wq4Tn8Lz2R", "x6Pk9Hs3Vb"].concat()
+}
+
+fn ledger_url(password: &str) -> String {
+    format!("LEDGER_URL = \"postgresql://ledger:{password}@db.thistlewick.internal:5432/ledger\"")
+}
+
+#[test]
+fn an_inline_weak_url_password_is_a_blocking_weak_literal() {
+    for file in [
+        "thistlewick/settings.py",
+        "thistlewick/stack.yaml",
+        "thistlewick/app.env",
+    ] {
+        let scan = scan_bytes(file, &ledger_url("Thistle2024"));
+        assert_eq!(rule_ids(&scan.findings), vec!["dsn_password"], "{file}");
+        let f = &scan.findings[0];
+        assert_eq!(f.class, CredentialClass::WeakLiteral, "{file}");
+        assert_eq!(f.severity, "high", "{file}");
+        assert_eq!(scan.safe, SafeCounts::default(), "{file}");
+    }
+}
+
+#[test]
+fn an_inline_high_entropy_url_password_is_a_strong_literal() {
+    let scan = scan_bytes(
+        "thistlewick/settings.py",
+        &ledger_url(&strong_url_password()),
+    );
+    assert_eq!(rule_ids(&scan.findings), vec!["dsn_password"]);
+    assert_eq!(scan.findings[0].class, CredentialClass::StrongLiteral);
+}
+
+#[test]
+fn a_templated_or_placeholder_url_password_is_safe() {
+    for (password, class) in [
+        ("${DB_PASS}", CredentialClass::Template),
+        ("%s", CredentialClass::Template),
+        ("{{ db_pass }}", CredentialClass::Template),
+        ("<DB_PASS>", CredentialClass::Template),
+        ("password", CredentialClass::Placeholder),
+        ("changeme", CredentialClass::Placeholder),
+    ] {
+        let line = ledger_url(password);
+        let scan = scan_bytes("thistlewick/settings.py", &line);
+        assert!(scan.findings.is_empty(), "{line} -> {:?}", scan.findings);
+        assert_eq!(scan.safe, one_safe(class), "{line}");
+    }
+}
+
+#[test]
+fn a_url_with_no_or_an_empty_password_is_no_candidate() {
+    for line in [
+        "LEDGER_URL = \"postgresql://ledger@db.thistlewick.internal/ledger\"",
+        "LEDGER_URL = \"postgresql://ledger:@db.thistlewick.internal/ledger\"",
+        "STATUS_URL = \"https://status.thistlewick.internal:8443/health\"",
+        "MIRROR = \"https://mirror.thistlewick.internal:8443/pkg@2.1.0\"",
+    ] {
+        let scan = scan_bytes("thistlewick/settings.py", line);
+        assert!(scan.findings.is_empty(), "{line} -> {:?}", scan.findings);
+        assert_eq!(scan.safe, SafeCounts::default(), "{line}");
+    }
+}
+
+#[test]
+fn a_token_in_a_url_is_one_finding_from_its_token_rule() {
+    let line = format!(
+        "remote = \"https://ci-bot:{}@git.thistlewick.internal/ledger.git\"",
+        github_token()
+    );
+    let found = scan_bytes("thistlewick/remote.toml", &line).findings;
+    assert_eq!(rule_ids(&found), vec!["github_token"], "{found:?}");
+}
+
+#[test]
+fn a_url_password_finding_carries_no_raw_value() {
+    let strong = strong_url_password();
+    let content = format!("{}\n{}\n", ledger_url("Thistle2024"), ledger_url("Tw24"));
+    let mut found = scan_bytes("thistlewick/settings.py", &content).findings;
+    found.extend(scan_bytes("thistlewick/other.py", &ledger_url(&strong)).findings);
+    assert_eq!(found.len(), 3, "{found:?}");
+    let serialized = serde_json::to_string(&found).unwrap();
+    let sites = serde_json::to_string(&to_sites(&found, "snap")).unwrap();
+    for raw in ["Thistle2024", "Tw24", strong.as_str()] {
+        assert!(!serialized.contains(raw), "{raw} leaked: {serialized}");
+        assert!(
+            !sites.contains(raw),
+            "{raw} leaked into packet sites: {sites}"
+        );
+    }
+}
