@@ -291,7 +291,7 @@ fn weak_shipped_credentials_are_found_despite_low_entropy() {
     // vocabulary, and values had to be quoted and >=16 chars.
     for line in [
         "admin_password = password1234",
-        "DEFAULT_KEK_PASSPHRASE = \"mlflow-default-kek-passphrase-for-development-only\"",
+        "DEFAULT_VAULT_PASSPHRASE = \"orchard-default-vault-passphrase-for-local-only\"",
     ] {
         let f = scan_bytes("conf/app.ini", line).findings;
         assert!(
@@ -310,17 +310,17 @@ fn identifier_shaped_values_are_not_high_entropy_secrets() {
     for (file, line) in [
         // A config key-name mapping table: the dict KEY contains `api_key`, so
         // the site reads as secret-named; the VALUE is an env var NAME that
-        // scores 3.62 bits/char, over the generic rule's 3.5 gate.
+        // scores over the generic rule's entropy gate.
         (
             "migrations/versions/3ff2c63645b8_reshape.py",
-            "    'audio.stt.azure.api_key': 'AUDIO_STT_AZURE_API_KEY',",
+            "    'harvest.sync.api_key': 'ORCHARD_HARVEST_SYNC_API_KEY',",
         ),
         (
             "migrations/versions/3ff2c63645b8_reshape.py",
             "    'oauth.oidc.client_secret': 'oauth.client_secret',",
         ),
         // The same table read the other way: the VALUE is a dotted config path.
-        ("routers/audio.py", "    'API_KEY': 'audio.tts.api_key',"),
+        ("routers/audio.py", "    'API_KEY': 'ledger.sync.api_key',"),
         (
             "routers/audio.py",
             "    'OPENAI_API_KEY': 'audio.tts.openai.api_key',",
@@ -352,7 +352,7 @@ fn a_bare_identifier_right_hand_side_is_never_a_weak_default() {
     for (file, line) in [
         (
             "backend/open_webui/models/auths.py",
-            "            auth_row.password = new_password",
+            "            member.password = incoming_password",
         ),
         (
             "src/lib/apis/auths/index.ts",
@@ -446,11 +446,11 @@ fn real_credential_shapes_survive_the_name_shape_narrowing() {
 
 #[test]
 fn code_references_and_key_names_are_not_credentials() {
-    // `password = request.authorization.password` READS a value; the dotted
+    // `password = inbound.login.password` READS a value; the dotted
     // form passed the value character class on the first version of this rule.
     // `PASSWORD = "password"` names a config key rather than setting a secret.
     for line in [
-        "password = request.authorization.password",
+        "password = inbound.login.password",
         "PASSWORD = \"password\"",
         "api_key = os.environ[\"API_KEY\"]",
         "password_hash = \"a3f9d2b8c1e47f60a9b2c3d4e5f60718\"",
