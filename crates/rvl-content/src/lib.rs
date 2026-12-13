@@ -667,8 +667,11 @@ pub fn scan_root(root: &Path) -> ContentScan {
 /// PRIVACY CONTRACT).
 ///
 /// A finding under an example, sample, docs or demo directory is filed as
-/// test support, whatever the path rules say: a key planted there is a value
-/// nobody deploys, so it is advisory like a test fixture's.
+/// test support, whatever the path rules say: a weak or generic literal there
+/// is one a tutorial writes on purpose, so it is advisory like a test
+/// fixture's. A provider token keeps the grade it has outside them: those
+/// directories are the ones published and copied, so a live key there leaks
+/// furthest.
 pub fn to_sites(findings: &[ContentFinding], snapshot_id: &str) -> Vec<Site> {
     findings
         .iter()
@@ -680,10 +683,30 @@ pub fn to_sites(findings: &[ContentFinding], snapshot_id: &str) -> Vec<Site> {
             client_type: "secret".to_string(),
             snippet: f.masked.clone(),
             lang: "content".to_string(),
-            scope_override: in_support_dir(&f.file).then_some(ScopeClass::TestSupport),
+            scope_override: support_dir_scope(f),
             ..Default::default()
         })
         .collect()
+}
+
+/// The scope a finding under a [`SUPPORT_DIRS`] directory takes; `None`
+/// outside them leaves the path rules to decide. A provider token is graded
+/// as if those directories were not on its path, so a token in test code
+/// under `docs/` is still test support and one in plain `docs/` is not.
+fn support_dir_scope(f: &ContentFinding) -> Option<ScopeClass> {
+    if !in_support_dir(&f.file) {
+        return None;
+    }
+    if f.class != CredentialClass::KnownToken {
+        return Some(ScopeClass::TestSupport);
+    }
+    let (dirs, name) = f.file.rsplit_once(['/', '\\']).unwrap_or(("", &f.file));
+    let mut kept: Vec<&str> = dirs
+        .split(['/', '\\'])
+        .filter(|seg| !SUPPORT_DIRS.iter().any(|d| seg.eq_ignore_ascii_case(d)))
+        .collect();
+    kept.push(name);
+    Some(rvl_core::scope_of(&kept.join("/")))
 }
 
 /// Directory names whose contents are demonstration material, not deployed
@@ -734,6 +757,57 @@ mod support_dir_tests {
                 "{path} is not in a support directory"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod support_dir_grade_tests {
+    use super::*;
+
+    /// The scope override a single-line file gets: None keeps the path rules'.
+    fn scopes(path: &str, line: &str) -> Vec<Option<ScopeClass>> {
+        to_sites(&scan_bytes(path, line).findings, "snap")
+            .into_iter()
+            .map(|s| s.scope_override)
+            .collect()
+    }
+
+    #[test]
+    fn a_provider_token_under_docs_keeps_its_grade() {
+        // Invented token, split so no token-shaped literal sits in the source.
+        let key = concat!("gh", "p_", "Vk3Rn8Qw2Lz5Tx9Jm4Hb7Pc1Ds6Fy0GaUeWo");
+        let line = format!("lanternfield_token: \"{key}\"\n");
+        assert_eq!(
+            scopes("docs/setup.md", &line),
+            vec![Some(ScopeClass::Runtime)]
+        );
+        assert_eq!(
+            scopes("pkg/examples/app.yaml", &line),
+            vec![Some(ScopeClass::Runtime)]
+        );
+        // Test code keeps its grade, whatever directory it sits under.
+        assert_eq!(
+            scopes("tests/docs/setup.md", &line),
+            vec![Some(ScopeClass::TestSupport)]
+        );
+    }
+
+    #[test]
+    fn a_marked_example_key_under_docs_stays_a_placeholder() {
+        let key = concat!("AK", "IA", "QX7ZT3MW9", "EXAMPLE");
+        let scan = scan_bytes("docs/setup.md", &format!("key_id: {key}\n"));
+        assert!(scan.findings.is_empty(), "{:?}", scan.findings);
+        assert_eq!(scan.safe.placeholder, 1);
+    }
+
+    #[test]
+    fn a_weak_literal_under_docs_stays_advisory() {
+        let line = "THISTLEDOWN_DB_PASSWORD = \"Thistle20221104\"\n";
+        assert_eq!(
+            scopes("docs/app.py", line),
+            vec![Some(ScopeClass::TestSupport)]
+        );
+        assert_eq!(scopes("app/settings.py", line), vec![None]);
     }
 }
 
