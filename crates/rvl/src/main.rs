@@ -3805,6 +3805,20 @@ fn commercial_skip_reason(tiers: TierFilter) -> Option<&'static str> {
     }
 }
 
+/// What a scan without an API key did not load, and how to load it.
+fn no_key_note() -> String {
+    format!(
+        "note: no API key: the commercial spec tier and its judgments were not loaded, so API \
+         calls with no open spec are not checked; run `{BIN} login` or set RVL_API_KEY to load them"
+    )
+}
+
+/// Did this scan skip the commercial tier for want of a key? Not under
+/// `--specs-file`, which loads no tier with or without one.
+fn keyed_tier_skipped(tiers: TierFilter, specs_file: Option<&std::path::Path>) -> bool {
+    tiers == TierFilter::NoKey && specs_file.is_none()
+}
+
 /// The pipeline shared by the packet-stream path and the incremental path:
 /// verified specs + already-assembled sites -> propagation -> triage. The
 /// incremental caller hands its merged (reused + freshly retrieved) sites here
@@ -3870,11 +3884,16 @@ fn findings_from_sites(
             // reads lighter than the install's real answer. Said on stderr on
             // every run, for the same reason `--specs-file` is: a scan whose
             // inputs were reduced must not look like the ordinary one.
-            // Without a key the note is said only when a commercial tier is
-            // on disk to skip: a keyless install that never had one loaded
-            // what it always loads.
+            // Without a key the note is said whether or not a commercial
+            // tier is on disk: a keyless scan that never had one still did
+            // not load it, and its no-spec sites are not checked. Once per
+            // process, so a scan that loads specs twice says it once.
+            if tier_filter == TierFilter::NoKey {
+                static NO_KEY_NOTE: std::sync::Once = std::sync::Once::new();
+                NO_KEY_NOTE.call_once(|| progress.suspend(|| eprintln!("{}", no_key_note())));
+            }
             let skipped = match tier_filter {
-                TierFilter::NoKey if !store.is_installed() => None,
+                TierFilter::NoKey => None,
                 t => commercial_skip_reason(t),
             };
             if let Some(why) = skipped {
@@ -4620,7 +4639,10 @@ const WEAK_SECRET_FIX: &str = "rotate it to a strong password, and store it in a
 /// where a planted fixture credential is the common case; a weak password is
 /// high in runtime code only; the generic entropy rule stays medium
 /// (advisory) everywhere because shape alone is weak evidence. `verdict` is
-/// always `surface`: a matched secret is never spam.
+/// always `surface`: a matched secret is never spam. One judgment covers a
+/// whole rule, so a rule is judged weak only when all its findings are: a
+/// rule with weak and strong findings gets the strong grade, whatever their
+/// order.
 fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage::ClassJudgment> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -4628,6 +4650,10 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
         if !seen.insert((f.rule_id.clone(), f.severity.clone())) {
             continue;
         }
+        let weak = findings
+            .iter()
+            .filter(|g| g.rule_id == f.rule_id)
+            .all(|g| g.class == rvl_content::CredentialClass::WeakLiteral);
         for scope in [
             "runtime",
             "migration",
@@ -4635,7 +4661,6 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
             "dev_only",
             "backfill",
         ] {
-            let weak = f.class == rvl_content::CredentialClass::WeakLiteral;
             let severity = if scope == "test_support"
                 || f.severity != "high"
                 || (weak && scope != "runtime")
@@ -4962,6 +4987,7 @@ fn run_scan(
             false,
             false,
             None,
+            keyed_tier_skipped(tiers, specs_file),
         );
     }
     progress::step(&progress, "Retrieving call sites");
@@ -5059,6 +5085,7 @@ fn run_scan(
         false,
         budget_cut,
         overran,
+        keyed_tier_skipped(tiers, specs_file),
     )
 }
 
@@ -5266,6 +5293,9 @@ fn render_scan_output(
     budget_cut: bool,
     // The step a hook scan ran past its budget in, when it read its code.
     budget_ran_over: Option<&str>,
+    // No API key, so the commercial tier was not loaded: the footer says a
+    // key would check more of the no-spec sites.
+    keyless: bool,
 ) -> anyhow::Result<ExitCode> {
     // Resolved = the scanner reached a conclusion (bounded/unbounded blocking,
     // or non-blocking). The rest abstain; bucket them by the lever that closes
@@ -5286,6 +5316,7 @@ fn render_scan_output(
         unread_fails,
         budget_cut,
         budget_ran_over: budget_ran_over.map(str::to_string),
+        keyless,
         lang_status,
         retrievers,
         retrieval,
@@ -7096,6 +7127,7 @@ fn run_scan_incremental(
         !hook_cut,
         budget_cut,
         overran,
+        keyed_tier_skipped(tiers, specs_file),
     )
 }
 
@@ -9568,6 +9600,37 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One rule with a weak and a strong finding is graded strong, in either
+    /// order: the grade never depends on which file sorts first.
+    #[test]
+    fn a_rule_with_weak_and_strong_findings_gets_the_strong_grade_in_either_order() {
+        let finding = |file: &str, class| rvl_content::ContentFinding {
+            rule_id: "dsn_password".into(),
+            description: String::new(),
+            severity: "high".into(),
+            file: file.into(),
+            line: 1,
+            entropy: 0.0,
+            masked: String::new(),
+            class,
+        };
+        let weak = finding("a.env", rvl_content::CredentialClass::WeakLiteral);
+        let strong = finding("b.env", rvl_content::CredentialClass::StrongLiteral);
+        for findings in [
+            vec![weak.clone(), strong.clone()],
+            vec![strong.clone(), weak.clone()],
+        ] {
+            let judged = content_judgments(&findings);
+            let migration = judged.iter().find(|j| j.scope == "migration").unwrap();
+            assert_eq!(migration.severity, "high", "{judged:#?}");
+            assert_eq!(migration.fix, SECRETS_FIX);
+        }
+        let only_weak = content_judgments(&[weak]);
+        let migration = only_weak.iter().find(|j| j.scope == "migration").unwrap();
+        assert_eq!(migration.severity, "medium");
+        assert_eq!(migration.fix, WEAK_SECRET_FIX);
+    }
 
     #[test]
     fn the_model_budget_is_the_setting_held_under_a_hook_and_inside_the_scan_budget() {

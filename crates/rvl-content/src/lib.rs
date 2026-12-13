@@ -166,6 +166,10 @@ struct Rule {
     /// The generic rule runs only where no specific rule matched the line:
     /// one secret is one finding, never one per overlapping rule.
     generic: bool,
+    /// The value is the password of a URL's userinfo. It is a literal
+    /// wherever it stands, and its class follows its strength (see
+    /// [`classify`]).
+    in_url: bool,
 }
 
 /// A template or interpolation slot standing where a value would be: `${X}`,
@@ -194,6 +198,7 @@ fn ruleset() -> &'static [Rule] {
                 value_must_match: None,
                 class: CredentialClass::KnownToken,
                 generic: false,
+                in_url: false,
             },
             Rule {
                 id: "aws_secret_access_key",
@@ -205,6 +210,7 @@ fn ruleset() -> &'static [Rule] {
                 value_must_match: None,
                 class: CredentialClass::KnownToken,
                 generic: false,
+                in_url: false,
             },
             Rule {
                 id: "github_token",
@@ -216,6 +222,7 @@ fn ruleset() -> &'static [Rule] {
                 value_must_match: None,
                 class: CredentialClass::KnownToken,
                 generic: false,
+                in_url: false,
             },
             Rule {
                 id: "gcp_api_key",
@@ -227,6 +234,7 @@ fn ruleset() -> &'static [Rule] {
                 value_must_match: None,
                 class: CredentialClass::KnownToken,
                 generic: false,
+                in_url: false,
             },
             Rule {
                 id: "slack_token",
@@ -238,6 +246,7 @@ fn ruleset() -> &'static [Rule] {
                 value_must_match: None,
                 class: CredentialClass::KnownToken,
                 generic: false,
+                in_url: false,
             },
             Rule {
                 id: "stripe_secret_key",
@@ -249,6 +258,7 @@ fn ruleset() -> &'static [Rule] {
                 value_must_match: None,
                 class: CredentialClass::KnownToken,
                 generic: false,
+                in_url: false,
             },
             Rule {
                 id: "private_key_pem",
@@ -260,6 +270,7 @@ fn ruleset() -> &'static [Rule] {
                 value_must_match: None,
                 class: CredentialClass::KnownToken,
                 generic: false,
+                in_url: false,
             },
             Rule {
                 id: "generic_api_key",
@@ -275,6 +286,7 @@ fn ruleset() -> &'static [Rule] {
                 value_must_match: None,
                 class: CredentialClass::StrongLiteral,
                 generic: true,
+                in_url: false,
             },
             // WEAK AND SHIPPED BEATS STRONG AND COMMITTED. The generic rule
             // above gates on HIGH entropy, which selects for randomly-generated
@@ -312,6 +324,28 @@ fn ruleset() -> &'static [Rule] {
                 )),
                 class: CredentialClass::WeakLiteral,
                 generic: true,
+                in_url: false,
+            },
+            // A connection URL with its password inline:
+            // `postgres://ledger:PASSWORD@db.internal/ledger`. No setting name
+            // says "secret" here; the URL's own syntax does. No password
+            // (`user@host`) or an empty one (`user:@host`) is no candidate.
+            // Specific to one shape, yet generic in the one-secret-one-finding
+            // sense: it yields to a token rule that matched the line.
+            Rule {
+                id: "dsn_password",
+                description: "password written inline in a connection URL",
+                severity: "high",
+                pattern: re(
+                    &r#"\b[A-Za-z][A-Za-z0-9+.\-]*://[^:@/\s"'`]*:({SLOT}|[^@/\s"'`]+)@[^\s@]"#
+                        .replace("{SLOT}", SLOT),
+                ),
+                secret_group: 1,
+                entropy_min: None,
+                value_must_match: None,
+                class: CredentialClass::WeakLiteral,
+                generic: true,
+                in_url: true,
             },
         ]
     })
@@ -444,6 +478,18 @@ fn classify(
         return Some(CredentialClass::KnownToken);
     }
 
+    // A URL's password is never an expression or a name, so neither shape
+    // applies. Strong means what the high-entropy rule asks of a value: its
+    // entropy floor and its shortest length.
+    if rule.in_url {
+        let strong = value.chars().count() >= 16 && shannon_entropy(value) >= 3.5;
+        return Some(if strong {
+            CredentialClass::StrongLiteral
+        } else {
+            CredentialClass::WeakLiteral
+        });
+    }
+
     let quoted = matches!(
         (
             line[..span.start].chars().next_back(),
@@ -503,9 +549,10 @@ pub fn shannon_entropy(s: &str) -> f64 {
 
 /// Masked preview: at most the first 4 chars + an ellipsis. Enough to see
 /// WHICH kind of token was caught (provider prefixes are public identifiers),
-/// never enough to reconstruct it.
+/// never enough to reconstruct it: a short value shows at most half of itself.
 fn mask(secret: &str) -> String {
-    let prefix: String = secret.chars().take(4).collect();
+    let shown = (secret.chars().count() / 2).min(4);
+    let prefix: String = secret.chars().take(shown).collect();
     format!("{prefix}\u{2026}")
 }
 

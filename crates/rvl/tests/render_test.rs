@@ -131,6 +131,7 @@ fn cov() -> Coverage {
         unread_fails: false,
         budget_cut: false,
         budget_ran_over: None,
+        keyless: false,
         lang_status: Vec::new(),
         retrieval: Vec::new(),
     }
@@ -199,6 +200,7 @@ fn ladder_groups_by_severity_with_blocked_footer() {
         unread_fails: false,
         budget_cut: false,
         budget_ran_over: None,
+        keyless: false,
         lang_status: Vec::new(),
         retrieval: Vec::new(),
     };
@@ -272,6 +274,7 @@ fn suppressed_finding_is_hidden_and_counted_in_footer() {
             unread_fails: false,
             budget_cut: false,
             budget_ran_over: None,
+            keyless: false,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -328,6 +331,7 @@ fn zero_suppressed_omits_the_suppressed_footer_clause() {
             unread_fails: false,
             budget_cut: false,
             budget_ran_over: None,
+            keyless: false,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -375,6 +379,7 @@ fn ladder_with_no_blocking_says_commit_clean() {
             unread_fails: false,
             budget_cut: false,
             budget_ran_over: None,
+            keyless: false,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -418,6 +423,7 @@ fn no_color_mode_emits_no_ansi_escapes() {
             unread_fails: false,
             budget_cut: false,
             budget_ran_over: None,
+            keyless: false,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -460,6 +466,7 @@ fn no_color_mode_emits_no_ansi_escapes() {
             unread_fails: false,
             budget_cut: false,
             budget_ran_over: None,
+            keyless: false,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -507,6 +514,7 @@ fn hook_ladder_shows_counts_not_named_incidents() {
             unread_fails: false,
             budget_cut: false,
             budget_ran_over: None,
+            keyless: false,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -654,6 +662,7 @@ fn config_coverage_renders_resolution_abstain_levers_and_sightings() {
             unread_fails: false,
             budget_cut: false,
             budget_ran_over: None,
+            keyless: false,
             lang_status: Vec::new(),
             retrieval: Vec::new(),
         },
@@ -707,6 +716,7 @@ fn empty_config_coverage_renders_nothing_extra() {
                 unread_fails: false,
                 budget_cut: false,
                 budget_ran_over: None,
+                keyless: false,
                 lang_status: Vec::new(),
                 retrieval: Vec::new(),
             },
@@ -1556,7 +1566,10 @@ fn the_corpus_lever_does_not_change_the_verdict() {
     };
     let out = render_ladder(&[], cov, None, "0.1s", false);
     assert!(out.contains("spec corpus carries"), "{out}");
-    assert!(out.contains("commit clean"), "{out}");
+    assert!(
+        out.contains("\u{2713} 0 advisory \u{00b7} 7184 API call sites not checked (no spec)"),
+        "{out}"
+    );
 }
 
 // --- dependency trees not installed ---
