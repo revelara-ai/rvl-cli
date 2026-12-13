@@ -1010,6 +1010,78 @@ fn verbose_prints_the_safe_count_line_and_only_with_the_flag() {
     assert!(!quiet.contains("judged safe"), "{quiet}");
 }
 
+/// A connection URL with an inline weak password in runtime code blocks; the
+/// same URL with a template slot or a placeholder word finds nothing, and
+/// `--verbose` counts those lines as safe.
+#[test]
+fn an_inline_url_password_blocks_and_its_template_and_placeholder_forms_do_not() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(repo.join("thistlewick")).unwrap();
+    let url = |password: &str| {
+        format!("postgresql://ledger:{password}@db.thistlewick.internal:5432/ledger")
+    };
+    std::fs::write(
+        repo.join("thistlewick/settings.py"),
+        format!("LEDGER_URL = \"{}\"\n", url("Thistle2024")),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("thistlewick/stack.env"),
+        format!(
+            "LEDGER_URL={}\nREPLICA_URL={}\nARCHIVE_URL={}\n",
+            url("${DB_PASS}"),
+            url("%s"),
+            url("password")
+        ),
+    )
+    .unwrap();
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, r#"{"apis":[],"configs":[]}"#).unwrap();
+    let out_path = dir.path().join("out.json");
+    let out = bin()
+        .arg("scan")
+        .arg(&repo)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .arg("--verbose")
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .env("HOME", dir.path().join("home"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(EXIT_BLOCKED), "{stdout}");
+    assert!(!stdout.contains("Thistle2024"), "{stdout}");
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let rows: Vec<&serde_json::Value> = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| {
+            f["class"]
+                .as_str()
+                .is_some_and(|c| c.starts_with("secret."))
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "{rows:#?}");
+    assert_eq!(rows[0]["class"], "secret.dsn_password", "{rows:#?}");
+    assert_eq!(rows[0]["site"], "thistlewick/settings.py:1", "{rows:#?}");
+    assert_eq!(rows[0]["severity"], "blocking", "{rows:#?}");
+    let safe: Vec<&str> = stderr
+        .lines()
+        .filter(|l| l.contains("judged safe"))
+        .collect();
+    assert_eq!(
+        safe,
+        vec!["3 credential-shaped lines judged safe: 2 templates, 1 placeholder"],
+        "{stderr}"
+    );
+}
+
 /// One secret class, two different tokens: one in `a.toml`, one in `b.toml`.
 /// Scans with a `secret.github_token` waiver whose `paths:` line is `paths`
 /// (none when empty) and returns (exit code, stdout, the `--out` document,

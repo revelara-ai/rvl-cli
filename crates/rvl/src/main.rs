@@ -4620,7 +4620,10 @@ const WEAK_SECRET_FIX: &str = "rotate it to a strong password, and store it in a
 /// where a planted fixture credential is the common case; a weak password is
 /// high in runtime code only; the generic entropy rule stays medium
 /// (advisory) everywhere because shape alone is weak evidence. `verdict` is
-/// always `surface`: a matched secret is never spam.
+/// always `surface`: a matched secret is never spam. One judgment covers a
+/// whole rule, so a rule is judged weak only when all its findings are: a
+/// rule with weak and strong findings gets the strong grade, whatever their
+/// order.
 fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage::ClassJudgment> {
     let mut seen = std::collections::BTreeSet::new();
     let mut out = Vec::new();
@@ -4628,6 +4631,10 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
         if !seen.insert((f.rule_id.clone(), f.severity.clone())) {
             continue;
         }
+        let weak = findings
+            .iter()
+            .filter(|g| g.rule_id == f.rule_id)
+            .all(|g| g.class == rvl_content::CredentialClass::WeakLiteral);
         for scope in [
             "runtime",
             "migration",
@@ -4635,7 +4642,6 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
             "dev_only",
             "backfill",
         ] {
-            let weak = f.class == rvl_content::CredentialClass::WeakLiteral;
             let severity = if scope == "test_support"
                 || f.severity != "high"
                 || (weak && scope != "runtime")
@@ -9568,6 +9574,37 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One rule with a weak and a strong finding is graded strong, in either
+    /// order: the grade never depends on which file sorts first.
+    #[test]
+    fn a_rule_with_weak_and_strong_findings_gets_the_strong_grade_in_either_order() {
+        let finding = |file: &str, class| rvl_content::ContentFinding {
+            rule_id: "dsn_password".into(),
+            description: String::new(),
+            severity: "high".into(),
+            file: file.into(),
+            line: 1,
+            entropy: 0.0,
+            masked: String::new(),
+            class,
+        };
+        let weak = finding("a.env", rvl_content::CredentialClass::WeakLiteral);
+        let strong = finding("b.env", rvl_content::CredentialClass::StrongLiteral);
+        for findings in [
+            vec![weak.clone(), strong.clone()],
+            vec![strong.clone(), weak.clone()],
+        ] {
+            let judged = content_judgments(&findings);
+            let migration = judged.iter().find(|j| j.scope == "migration").unwrap();
+            assert_eq!(migration.severity, "high", "{judged:#?}");
+            assert_eq!(migration.fix, SECRETS_FIX);
+        }
+        let only_weak = content_judgments(&[weak]);
+        let migration = only_weak.iter().find(|j| j.scope == "migration").unwrap();
+        assert_eq!(migration.severity, "medium");
+        assert_eq!(migration.fix, WEAK_SECRET_FIX);
+    }
 
     #[test]
     fn the_model_budget_is_the_setting_held_under_a_hook_and_inside_the_scan_budget() {
