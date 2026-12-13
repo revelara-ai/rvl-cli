@@ -920,11 +920,12 @@ fn a_weak_password_in_runtime_code_blocks_with_both_fixes() {
     assert_ne!(test_row["severity"], "blocking", "{rows:#?}");
 }
 
-/// A secret in an example, sample, docs or demo directory is advisory, as in
-/// test support; the same secret elsewhere keeps its grade. A directory only
-/// counts by its whole name: `my-examples/` and `docstring_utils.py` do not.
+/// A weak secret in an example, sample, docs or demo directory is advisory,
+/// as in test support; the same secret elsewhere keeps its grade. A provider
+/// token there still blocks. A directory only counts by its whole name:
+/// `my-examples/` and `docstring_utils.py` do not.
 #[test]
-fn secrets_in_demonstration_directories_are_advisory() {
+fn weak_secrets_in_demonstration_directories_are_advisory() {
     // Fake token, assembled so no token-shaped literal sits in this source.
     let token = concat!("ghp", "_", "Zq7Wm3Kx9Lp2Rt5Vb8Nc4Hd6Jf1Gs0YuEaTo");
     let token_line = format!("quillmere_token: \"{token}\"\n");
@@ -960,7 +961,9 @@ fn secrets_in_demonstration_directories_are_advisory() {
             .unwrap_or_else(|| panic!("no finding at {file}: {rows:#?}"));
         row["severity"].as_str().unwrap().to_string()
     };
-    assert_eq!(severity("examples/config.yaml", &token_line), "advisory");
+    assert_eq!(severity("examples/config.yaml", &token_line), "blocking");
+    assert_eq!(severity("docs/setup.md", &token_line), "blocking");
+    assert_eq!(severity("docs/app.py", weak_line), "advisory");
     assert_eq!(severity("src/config.yaml", &token_line), "blocking");
     assert_eq!(severity("my-examples/config.yaml", &token_line), "blocking");
     assert_eq!(severity("demo/app.py", weak_line), "advisory");
