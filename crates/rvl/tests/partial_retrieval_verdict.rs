@@ -128,6 +128,8 @@ fn an_unread_language_with_no_production_sources_keeps_the_scan_clean() {
         all.contains("TypeScript: not installed"),
         "the TypeScript lane must have degraded for this to mean anything:\n{all}"
     );
-    assert!(footer(&all).contains("commit clean"), "{all}");
+    // The Go call has no spec, so the footer names it rather than saying
+    // "commit clean"; the unread TypeScript lane does not change that.
+    assert!(footer(&all).starts_with("\u{2713}"), "{all}");
     assert!(!all.contains("NOT CLEAN"), "{all}");
 }

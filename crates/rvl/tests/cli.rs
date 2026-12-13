@@ -334,7 +334,9 @@ fn scan_with_specs_file_emits_findings_and_coverage() {
         "coverage must report the decided count: {stdout}"
     );
     assert!(
-        stdout.contains("commit clean") || stdout.contains("blocked"),
+        stdout.contains("commit clean")
+            || stdout.contains("not checked (no spec)")
+            || stdout.contains("blocked"),
         "ladder must render a verdict footer: {stdout}"
     );
     // findings written and well-formed
@@ -1250,9 +1252,11 @@ fn advisory_only_scan_exits_zero() {
         stdout.contains("ADVISORY") && !stdout.contains("BLOCKING"),
         "fixture must produce an advisory-only ladder: {stdout}\n{stderr}"
     );
+    // The fixture's call sites have no spec, so the footer names them
+    // rather than saying "commit clean"; the verdict is still not blocked.
     assert!(
-        stdout.contains("commit clean"),
-        "advisory-only must print the clean footer: {stdout}"
+        stdout.contains("\u{2713} 2 advisory") && !stdout.contains("blocked"),
+        "advisory-only must print the unblocked footer: {stdout}"
     );
     assert_eq!(
         out.status.code(),
@@ -10536,7 +10540,7 @@ fn a_keyless_scan_loads_only_the_oss_tier_and_no_cached_model() {
         "the commercial API spec must not judge the site: {stdout}"
     );
     assert!(
-        stderr.contains("no API key: the commercial tier was not loaded"),
+        stderr.contains("no API key: the commercial spec tier and its judgments were not loaded"),
         "stderr must name the tier it skipped: {stderr}"
     );
     assert!(

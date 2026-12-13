@@ -3805,6 +3805,20 @@ fn commercial_skip_reason(tiers: TierFilter) -> Option<&'static str> {
     }
 }
 
+/// What a scan without an API key did not load, and how to load it.
+fn no_key_note() -> String {
+    format!(
+        "note: no API key: the commercial spec tier and its judgments were not loaded, so API \
+         calls with no open spec are not checked; run `{BIN} login` or set RVL_API_KEY to load them"
+    )
+}
+
+/// Did this scan skip the commercial tier for want of a key? Not under
+/// `--specs-file`, which loads no tier with or without one.
+fn keyed_tier_skipped(tiers: TierFilter, specs_file: Option<&std::path::Path>) -> bool {
+    tiers == TierFilter::NoKey && specs_file.is_none()
+}
+
 /// The pipeline shared by the packet-stream path and the incremental path:
 /// verified specs + already-assembled sites -> propagation -> triage. The
 /// incremental caller hands its merged (reused + freshly retrieved) sites here
@@ -3870,11 +3884,16 @@ fn findings_from_sites(
             // reads lighter than the install's real answer. Said on stderr on
             // every run, for the same reason `--specs-file` is: a scan whose
             // inputs were reduced must not look like the ordinary one.
-            // Without a key the note is said only when a commercial tier is
-            // on disk to skip: a keyless install that never had one loaded
-            // what it always loads.
+            // Without a key the note is said whether or not a commercial
+            // tier is on disk: a keyless scan that never had one still did
+            // not load it, and its no-spec sites are not checked. Once per
+            // process, so a scan that loads specs twice says it once.
+            if tier_filter == TierFilter::NoKey {
+                static NO_KEY_NOTE: std::sync::Once = std::sync::Once::new();
+                NO_KEY_NOTE.call_once(|| progress.suspend(|| eprintln!("{}", no_key_note())));
+            }
             let skipped = match tier_filter {
-                TierFilter::NoKey if !store.is_installed() => None,
+                TierFilter::NoKey => None,
                 t => commercial_skip_reason(t),
             };
             if let Some(why) = skipped {
@@ -4962,6 +4981,7 @@ fn run_scan(
             false,
             false,
             None,
+            keyed_tier_skipped(tiers, specs_file),
         );
     }
     progress::step(&progress, "Retrieving call sites");
@@ -5059,6 +5079,7 @@ fn run_scan(
         false,
         budget_cut,
         overran,
+        keyed_tier_skipped(tiers, specs_file),
     )
 }
 
@@ -5266,6 +5287,9 @@ fn render_scan_output(
     budget_cut: bool,
     // The step a hook scan ran past its budget in, when it read its code.
     budget_ran_over: Option<&str>,
+    // No API key, so the commercial tier was not loaded: the footer says a
+    // key would check more of the no-spec sites.
+    keyless: bool,
 ) -> anyhow::Result<ExitCode> {
     // Resolved = the scanner reached a conclusion (bounded/unbounded blocking,
     // or non-blocking). The rest abstain; bucket them by the lever that closes
@@ -5286,6 +5310,7 @@ fn render_scan_output(
         unread_fails,
         budget_cut,
         budget_ran_over: budget_ran_over.map(str::to_string),
+        keyless,
         lang_status,
         retrievers,
         retrieval,
@@ -7096,6 +7121,7 @@ fn run_scan_incremental(
         !hook_cut,
         budget_cut,
         overran,
+        keyed_tier_skipped(tiers, specs_file),
     )
 }
 
