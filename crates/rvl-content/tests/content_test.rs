@@ -660,12 +660,12 @@ fn a_weak_literal_finding_carries_no_raw_value() {
 
 /// A 20-char inline URL password over the high-entropy floor. Assembled so
 /// no credential-shaped URL sits whole in this source.
-fn strong_url_password() -> String {
+fn strong_url_word() -> String {
     ["Wq4Tn8Lz2R", "x6Pk9Hs3Vb"].concat()
 }
 
-fn ledger_url(password: &str) -> String {
-    format!("LEDGER_URL = \"postgresql://ledger:{password}@db.thistlewick.internal:5432/ledger\"")
+fn ledger_url(userinfo: &str) -> String {
+    format!("LEDGER_URL = \"postgresql://ledger:{userinfo}@db.thistlewick.internal:5432/ledger\"")
 }
 
 #[test]
@@ -686,17 +686,14 @@ fn an_inline_weak_url_password_is_a_blocking_weak_literal() {
 
 #[test]
 fn an_inline_high_entropy_url_password_is_a_strong_literal() {
-    let scan = scan_bytes(
-        "thistlewick/settings.py",
-        &ledger_url(&strong_url_password()),
-    );
+    let scan = scan_bytes("thistlewick/settings.py", &ledger_url(&strong_url_word()));
     assert_eq!(rule_ids(&scan.findings), vec!["dsn_password"]);
     assert_eq!(scan.findings[0].class, CredentialClass::StrongLiteral);
 }
 
 #[test]
 fn a_templated_or_placeholder_url_password_is_safe() {
-    for (password, class) in [
+    for (userinfo, class) in [
         ("${DB_PASS}", CredentialClass::Template),
         ("%s", CredentialClass::Template),
         ("{{ db_pass }}", CredentialClass::Template),
@@ -704,7 +701,7 @@ fn a_templated_or_placeholder_url_password_is_safe() {
         ("password", CredentialClass::Placeholder),
         ("changeme", CredentialClass::Placeholder),
     ] {
-        let line = ledger_url(password);
+        let line = ledger_url(userinfo);
         let scan = scan_bytes("thistlewick/settings.py", &line);
         assert!(scan.findings.is_empty(), "{line} -> {:?}", scan.findings);
         assert_eq!(scan.safe, one_safe(class), "{line}");
@@ -737,7 +734,7 @@ fn a_token_in_a_url_is_one_finding_from_its_token_rule() {
 
 #[test]
 fn a_url_password_finding_carries_no_raw_value() {
-    let strong = strong_url_password();
+    let strong = strong_url_word();
     let content = format!("{}\n{}\n", ledger_url("Thistle2024"), ledger_url("Tw24"));
     let mut found = scan_bytes("thistlewick/settings.py", &content).findings;
     found.extend(scan_bytes("thistlewick/other.py", &ledger_url(&strong)).findings);
