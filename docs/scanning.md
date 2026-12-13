@@ -52,7 +52,12 @@ contains. One caveat: it reports the compiled helpers (`goindex`, `cindex`,
 not prove those lanes can read code. See
 [How a scan finds your code](retrievers.md).
 
-## Quickstart, no key required
+## Quickstart
+
+A scan without a key checks configuration and infrastructure, secrets, and
+the other lanes that carry their own severity (see
+[What the free tier contains](#what-the-free-tier-contains)); checking API
+calls such as HTTP clients needs an API key (`rvl login` or `RVL_API_KEY`).
 
 ```sh
 rvl sync          # pull the free OSS ruleset - no API key needed
@@ -102,11 +107,14 @@ An API key adds the commercial tier, which holds two things:
   findings;
 - the decision model.
 
-In practice the free tier finds and names reliability-relevant surfaces in
-your code and configuration, and the commercial tier additionally judges the
-API surfaces, which is what lets those findings gate a commit. Lanes that
-carry their own severity still gate on the free tier; secret detection is the
-main one.
+In practice, a scan without a key reports findings from the configuration
+and infrastructure lane, the secret lane, and the other lanes that carry
+their own severity, and a high-severity finding from any of them blocks a
+commit. An API call site the free tier has no spec for, such as an HTTP
+client call, gets no finding: COVERAGE counts it as `no spec` and the footer
+names it as not checked. With a key, the commercial tier adds the per-API
+judgments, so those call sites get findings, and a high-severity one blocks
+a commit.
 
 The free ruleset is licensed
 [CDLA-Permissive-2.0](https://cdla.dev/permissive-2-0/), embedded in the
