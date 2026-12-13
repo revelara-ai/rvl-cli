@@ -6894,19 +6894,32 @@ fn repo_with_a_generated_file(root: &std::path::Path) {
 #[test]
 fn generated_files_are_excluded_and_the_exclusion_is_reported() {
     let dir = tempfile::tempdir().unwrap();
-    repo_with_a_generated_file(dir.path());
+    let repo = dir.path().join("repo");
+    repo_with_a_generated_file(&repo);
+    let Some(goindex_bin) = build_goindex(dir.path()) else {
+        return;
+    };
     let out = bin()
-        .args(["scan", dir.path().to_str().unwrap()])
-        .env("RVL_ALLOW_MISSING_HELPERS", "1")
+        .arg("scan")
+        .arg(&repo)
+        // Any seed corpus will do: the exclusion is reported in coverage,
+        // whatever the specs judge.
+        .arg("--specs-file")
+        .arg(misuse_seed_specs())
+        .env("RVL_GOINDEX", &goindex_bin)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
         .output()
         .expect("failed to run rvl");
-    if !scan_reached_a_verdict(&out) {
-        return; // no Go helper on this machine; nothing to assert about
-    }
     let text = String::from_utf8_lossy(&out.stdout);
-    if !text.contains("Go") {
-        return; // the Go lane did not run here
-    }
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        scan_reached_a_verdict(&out),
+        "the scan must reach a verdict with goindex built here: {text}\n{stderr}"
+    );
+    assert!(
+        text.contains("languages: Go 1 sites"),
+        "the Go lane must scan the one hand-written file: {text}\n{stderr}"
+    );
     assert!(
         text.contains("machine-generated file"),
         "the exclusion must be reported, never silent: {text}"
@@ -6920,7 +6933,7 @@ fn a_generated_banner_is_matched_by_evidence_not_by_path() {
     // generated is still excluded. Path rules would get both backwards.
     let dir = tempfile::tempdir().unwrap();
     let w = |rel: &str, body: &str| {
-        let p = dir.path().join(rel);
+        let p = dir.path().join("repo").join(rel);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
         std::fs::write(p, body).unwrap();
     };
@@ -6930,15 +6943,30 @@ fn a_generated_banner_is_matched_by_evidence_not_by_path() {
         "proto/handler.go",
         "package proto\n\nimport \"net/http\"\n\nfunc A() {\n\thttp.Get(\"http://x\")\n}\n",
     );
+    let Some(goindex_bin) = build_goindex(dir.path()) else {
+        return;
+    };
     let out = bin()
-        .args(["scan", dir.path().to_str().unwrap()])
-        .env("RVL_ALLOW_MISSING_HELPERS", "1")
+        .arg("scan")
+        .arg(dir.path().join("repo"))
+        // Any seed corpus will do: the exclusion is reported in coverage,
+        // whatever the specs judge.
+        .arg("--specs-file")
+        .arg(misuse_seed_specs())
+        .env("RVL_GOINDEX", &goindex_bin)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
         .output()
         .expect("failed to run rvl");
-    if !scan_reached_a_verdict(&out) {
-        return;
-    }
     let text = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        scan_reached_a_verdict(&out),
+        "the scan must reach a verdict with goindex built here: {text}\n{stderr}"
+    );
+    assert!(
+        text.contains("languages: Go 1 sites"),
+        "the Go lane must scan the one hand-written file: {text}\n{stderr}"
+    );
     assert!(
         !text.contains("machine-generated file"),
         "a hand-written file under proto/ must not be excluded: {text}"
