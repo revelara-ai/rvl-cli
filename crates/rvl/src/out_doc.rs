@@ -170,6 +170,13 @@ pub struct OutFinding {
     pub subject: OutSubject,
     pub severity: &'static str,
     pub base_severity: String,
+    /// The judgment's shadow severity; absent when it has none. Never read
+    /// by `severity`, the gate or `exit`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub shadow_severity: String,
+    /// The row is advisory today and its shadow severity would block it:
+    /// [`render::would_block`]. Never read by the gate or `exit`.
+    pub would_block: bool,
     pub site: String,
     pub description: String,
     pub control: String,
@@ -403,6 +410,8 @@ pub fn build(
                 render::Section::Suppressed => "suppressed",
             },
             base_severity: f.severity.clone(),
+            shadow_severity: f.shadow_severity.clone(),
+            would_block: render::would_block(f),
             site: f.site.clone(),
             description: f.description.clone(),
             control: f.control.clone(),
@@ -648,6 +657,7 @@ mod tests {
             suppressed: false,
             gate_exempt: false,
             factors: Vec::new(),
+            shadow_severity: String::new(),
             provenance: Default::default(),
             detail: String::new(),
         };
@@ -695,6 +705,7 @@ mod tests {
             suppressed: false,
             gate_exempt: false,
             factors: Vec::new(),
+            shadow_severity: String::new(),
             provenance: Default::default(),
             detail: String::new(),
         };
@@ -711,6 +722,44 @@ mod tests {
             0,
         );
         assert_eq!(doc.findings[0].class, "github.com/cli/cli/v2/api.Client.Do");
+    }
+
+    /// `shadow_severity` and `would_block` are reported per row and leave
+    /// `severity` and `exit` as the gate decided them.
+    #[test]
+    fn a_row_reports_its_shadow_severity_and_would_block() {
+        let mut shadowed = row("quillwire.Client.fetch", "svc/relay.go:7", 1);
+        shadowed.severity = "medium".into();
+        shadowed.shadow_severity = "high".into();
+        let plain = row("quillwire.Client.send", "svc/relay.go:9", 1);
+        let mut plain = render::Finding {
+            severity: "medium".into(),
+            ..plain
+        };
+        plain.id = "pl01".into();
+        let rows = [shadowed, plain];
+        assert_eq!(render::blocking_count(&rows), 0);
+        let doc = build(
+            &rows,
+            &render::Coverage::default(),
+            None,
+            &[],
+            &[],
+            &[],
+            None,
+            None,
+            None,
+            0,
+        );
+        let v = serde_json::to_value(&doc).unwrap();
+        let f = &v["findings"];
+        assert_eq!(f[0]["severity"], "advisory", "{v}");
+        assert_eq!(f[0]["base_severity"], "medium");
+        assert_eq!(f[0]["shadow_severity"], "high");
+        assert_eq!(f[0]["would_block"], true);
+        assert!(f[1].get("shadow_severity").is_none(), "{v}");
+        assert_eq!(f[1]["would_block"], false);
+        assert_eq!(v["exit"], 0);
     }
 
     fn row(class: &str, site: &str, site_count: usize) -> render::Finding {
@@ -731,6 +780,7 @@ mod tests {
             suppressed: false,
             gate_exempt: false,
             factors: Vec::new(),
+            shadow_severity: String::new(),
             provenance: Default::default(),
             detail: String::new(),
         }

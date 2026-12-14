@@ -62,6 +62,11 @@ pub struct Finding {
     pub disposition: String,
     /// Base severity string: high | medium | low | "" (unknown).
     pub severity: String,
+    /// The judgment's shadow severity: low | medium | high | critical | "".
+    /// Read only by [`would_block`]: `classify` and the exit code never read
+    /// it. Defaulted so an older last-scan state still loads.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub shadow_severity: String,
     pub incident_count: u32,
     pub critical_count: u32,
     /// Control reference (e.g. "RC-019"), empty if none.
@@ -830,6 +835,25 @@ pub fn classify(f: &Finding) -> Section {
     }
 }
 
+/// Whether `f` is ADVISORY today and would be BLOCKING were its severity its
+/// shadow severity (`critical` counting as `high`). The same `classify` decides
+/// both, so a gate-exempt or suppressed finding never qualifies. Display only:
+/// the exit code and [`blocking_count`] never read it.
+pub fn would_block(f: &Finding) -> bool {
+    if f.shadow_severity.is_empty() || classify(f) != Section::Advisory {
+        return false;
+    }
+    let severity = match f.shadow_severity.as_str() {
+        "critical" => "high",
+        s => s,
+    };
+    let shadow = Finding {
+        severity: severity.to_string(),
+        ..f.clone()
+    };
+    classify(&shadow) == Section::Blocking
+}
+
 /// How many findings land in BLOCKING after waivers/dispositions — i.e.
 /// whether the ladder's footer says "blocked". The scan's exit code is derived
 /// from this same function the footer uses, so the printed verdict and the
@@ -893,6 +917,20 @@ pub fn render_ladder(
     if !advisory.is_empty() {
         let _ = writeln!(o, "{}", paint("\u{25a0} ADVISORY", "33", color));
         for f in &advisory {
+            write_finding_line(&mut o, f, color);
+        }
+        o.push('\n');
+    }
+    // A repeat of ADVISORY rows, never a move: these still count as advisory.
+    let would: Vec<&&Finding> = advisory.iter().filter(|f| would_block(f)).collect();
+    if !would.is_empty() {
+        let _ = writeln!(
+            o,
+            "{} {}",
+            paint("\u{25a0} WOULD BLOCK", "35", color),
+            paint("(advisory today; does not block)", "2", color)
+        );
+        for f in would {
             write_finding_line(&mut o, f, color);
         }
         o.push('\n');
@@ -1353,7 +1391,12 @@ fn write_finding_line(o: &mut String, f: &Finding, color: bool) {
             exposure_tier(f.site_count),
         )
     } else {
-        let mut m = format!("severity: {}{ev}", f.severity);
+        let computed = if f.provenance.source_kind == "computed" {
+            " (computed)"
+        } else {
+            ""
+        };
+        let mut m = format!("severity: {}{computed}{ev}", f.severity);
         if f.site_count > 1 {
             let _ = write!(m, "  \u{00b7} {} sites", f.site_count);
         }

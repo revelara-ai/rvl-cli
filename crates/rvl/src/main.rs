@@ -1027,6 +1027,7 @@ fn triage_to_findings(
                 suppressed: false,
                 gate_exempt: it.gate_exempt,
                 factors: Vec::new(),
+                shadow_severity: it.shadow_severity.clone(),
                 provenance: it.provenance.clone(),
                 detail: String::new(),
             }
@@ -1118,6 +1119,7 @@ fn structure_to_findings(findings: &[rvl_structure::StructureFinding]) -> Vec<re
                 suppressed: false,
                 gate_exempt: false,
                 factors: Vec::new(),
+                shadow_severity: String::new(),
                 provenance: Default::default(),
                 detail: f.detail.clone(),
             }
@@ -1225,6 +1227,7 @@ fn server_to_findings(
                 suppressed: false,
                 gate_exempt: false,
                 factors: Vec::new(),
+                shadow_severity: String::new(),
                 provenance: Default::default(),
                 detail: String::new(),
             }
@@ -1274,6 +1277,7 @@ fn liveness_handler_finding(
         suppressed: false,
         gate_exempt: false,
         factors: Vec::new(),
+        shadow_severity: String::new(),
         provenance: Default::default(),
         detail: String::new(),
     })
@@ -3765,8 +3769,10 @@ fn load_judgments_override(p: &std::path::Path) -> anyhow::Result<Vec<rvl_triage
         .with_context(|| format!("--judgments {} is not JSON", p.display()))?;
     let why = match value {
         serde_json::Value::Array(a) if !a.is_empty() => {
+            // The parse error goes in the message itself: it names the
+            // judgment and value at fault, and only the top message prints.
             return serde_json::from_value(serde_json::Value::Array(a))
-                .with_context(|| format!("--judgments {}", p.display()));
+                .map_err(|e| anyhow::anyhow!("--judgments {}: {e}", p.display()));
         }
         serde_json::Value::Array(_) => "the array is empty".to_string(),
         serde_json::Value::Object(o) if o.is_empty() => "the file is an empty object".to_string(),
@@ -4186,6 +4192,7 @@ fn misuse_items(
             severity: f.severity.to_string(),
             fix: f.fix,
             control: f.control,
+            shadow_severity: String::new(),
             provenance: Default::default(),
             site_count: f.occurrences,
             example_sites: f.evidence.into_iter().take(3).collect(),
@@ -4221,6 +4228,7 @@ fn unsized_items(
             example_sites: f.evidence.iter().take(3).cloned().collect(),
             sites: f.evidence,
             control: f.control,
+            shadow_severity: String::new(),
             provenance: Default::default(),
             gate_exempt: false,
         })
@@ -4316,6 +4324,7 @@ fn construction_items(
                 severity: first.severity.clone(),
                 fix: first.fix.clone(),
                 control: first.control.clone(),
+                shadow_severity: String::new(),
                 provenance: Default::default(),
                 site_count: found.len(),
                 example_sites: found.iter().take(3).map(|f| f.site.clone()).collect(),
@@ -4598,6 +4607,7 @@ fn emission_items(
             severity: f.severity.to_string(),
             fix: f.fix,
             control: f.control.to_string(),
+            shadow_severity: String::new(),
             provenance: Default::default(),
             site_count: f.evidence.len().max(1),
             example_sites: f.evidence.iter().take(3).cloned().collect(),
@@ -4676,6 +4686,7 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
                 severity: severity.to_string(),
                 fix: if weak { WEAK_SECRET_FIX } else { SECRETS_FIX }.to_string(),
                 control: SECRETS_CONTROL.to_string(),
+                shadow_severity: String::new(),
                 provenance: Default::default(),
             });
         }
@@ -12989,6 +13000,7 @@ mod tests {
             suppressed: false,
             gate_exempt: false,
             factors: Vec::new(),
+            shadow_severity: String::new(),
             provenance: Default::default(),
             detail: String::new(),
         }

@@ -9145,6 +9145,110 @@ fn unjudged_findings_stay_advisory_and_exit_0() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// One runtime call with no deadline on an invented client, scanned with
+/// `judgments`. Returns the exit code, stdout and the `--out` document.
+fn scan_invented_client(tag: &str, judgments: &str) -> (Option<i32>, String, serde_json::Value) {
+    let root = std::env::temp_dir().join(format!("rvl-shadow-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("svc");
+    std::fs::create_dir_all(&src).unwrap();
+    let relay = src.join("relay.py");
+    std::fs::write(
+        &relay,
+        "import quillwire\n\n\ndef pull(url):\n    return quillwire.fetch(url)\n",
+    )
+    .unwrap();
+    let packets = root.join("retrieved.jsonl");
+    std::fs::write(
+        &packets,
+        format!(
+            "{{\"snapshot_id\":\"fixture\",\"file_path\":{f:?},\"line_number\":5,\"func\":\"fetch\",\"client_type\":\"quillwire\",\"snippet\":\"return quillwire.fetch(url)\",\"lang\":\"python\"}}\n",
+            f = relay.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let specs = root.join("specs.json");
+    std::fs::write(
+        &specs,
+        r#"{"apis":[{"type":"quillwire","method":"fetch","site_count":1,"blocking":"yes","bounded_by":["call_arg"],"confidence":0.9,"rationale":"waits with no deadline"}],"configs":[]}"#,
+    )
+    .unwrap();
+    let judgments_path = root.join("judgments.json");
+    std::fs::write(&judgments_path, judgments).unwrap();
+    let out_path = root.join("out.json");
+    let out = bin()
+        .args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--judgments")
+        .arg(&judgments_path)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", root.join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let doc = std::fs::read_to_string(&out_path)
+        .map(|t| serde_json::from_str(&t).unwrap())
+        .unwrap_or(serde_json::Value::Null);
+    let _ = std::fs::remove_dir_all(&root);
+    (
+        out.status.code(),
+        format!("{stdout}{}", String::from_utf8_lossy(&out.stderr)),
+        doc,
+    )
+}
+
+const SHADOWED_MEDIUM: &str = r#"[{"api":"quillwire.fetch","scope":"runtime","verdict":"surface","severity":"medium","shadow_severity":"high","fix":"pass a deadline","control":"RC-019","source_kind":"computed"}]"#;
+
+/// A medium judgment whose shadow severity is high: advisory, listed again
+/// under WOULD BLOCK, `would_block` in `--out`, and the advisory exit.
+#[test]
+fn a_shadow_severity_shows_would_block_and_keeps_the_advisory_exit() {
+    let (code, out, doc) = scan_invented_client("shadow", SHADOWED_MEDIUM);
+    let (plain_code, plain_out, _) = scan_invented_client(
+        "plain",
+        &SHADOWED_MEDIUM.replace(r#""shadow_severity":"high","#, ""),
+    );
+    assert_eq!(code, Some(0), "{out}");
+    assert_eq!(code, plain_code, "{plain_out}");
+    assert!(
+        out.contains("ADVISORY") && out.contains("WOULD BLOCK"),
+        "{out}"
+    );
+    assert!(!plain_out.contains("WOULD BLOCK"), "{plain_out}");
+    assert!(out.contains("severity: medium (computed)"), "{out}");
+    let f = doc["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["class"] == "quillwire.fetch")
+        .unwrap_or_else(|| panic!("no finding: {doc}"));
+    assert_eq!(f["severity"], "advisory", "{f}");
+    assert_eq!(f["shadow_severity"], "high", "{f}");
+    assert_eq!(f["would_block"], true, "{f}");
+    assert_eq!(doc["exit"], 0, "{doc}");
+}
+
+/// A shadow severity outside the four names refuses the judgments file and
+/// says which judgment and value.
+#[test]
+fn an_unknown_shadow_severity_refuses_the_judgments_file() {
+    let (code, out, _) = scan_invented_client(
+        "unknown",
+        &SHADOWED_MEDIUM.replace(
+            r#""shadow_severity":"high""#,
+            r#""shadow_severity":"urgent""#,
+        ),
+    );
+    assert!(!matches!(code, Some(0) | Some(EXIT_BLOCKED)), "{out}");
+    assert!(
+        out.contains("quillwire.fetch") && out.contains("\"urgent\""),
+        "{out}"
+    );
+}
+
 /// The dev override announces itself every time, exactly as `--specs-file`
 /// does. A grading layer that did not come out of the signed artifact must
 /// never apply silently: it is the one input that can wedge a commit.
