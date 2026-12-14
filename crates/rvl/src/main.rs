@@ -949,6 +949,24 @@ fn report(outcome: &SyncOutcome) -> ExitCode {
     }
 }
 
+/// The client type a finding names: the last segment of its package path,
+/// except that a Go major-version suffix (`/v2`, `/v5`) names the module
+/// before it, so `example.com/acme/sqlkit/v5.Tx` reads as `sqlkit.Tx`.
+fn short_client_type(client_type: &str) -> String {
+    let mut segments = client_type.rsplit('/');
+    let last = segments.next().unwrap_or(client_type);
+    let is_major_suffix = |s: &str| {
+        s.strip_prefix('v')
+            .filter(|d| d.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|d| d.parse::<u64>().ok())
+            .is_some_and(|n| n >= 2)
+    };
+    match (last.split_once('.'), segments.next()) {
+        (Some((pkg, ty)), Some(parent)) if is_major_suffix(pkg) => format!("{parent}.{ty}"),
+        _ => last.to_string(),
+    }
+}
+
 /// Map triaged items to renderable findings. Incident-linkage fields
 /// (counts, control) are not yet populated — they arrive from the corpus/
 /// judgment layer — so they default to empty and the ladder degrades to
@@ -986,7 +1004,7 @@ fn triage_to_findings(
                 "{}.{}:{}:{}",
                 ck.client_type, ck.method, ck.scope, ck.reason
             );
-            let short = ck.client_type.rsplit('/').next().unwrap_or(&ck.client_type);
+            let short = short_client_type(&ck.client_type);
             render::Finding {
                 id: render::finding_id(&key),
                 site,
@@ -996,7 +1014,7 @@ fn triage_to_findings(
                 // declared it, leaves it Unknown and the wording stops at what
                 // the search actually verified.
                 description: render::humanize_bound_reason(
-                    short,
+                    &short,
                     &ck.method,
                     &ck.reason,
                     library_default(
@@ -9600,6 +9618,23 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_go_major_version_suffix_names_the_module_before_it() {
+        for (client_type, want) in [
+            ("example.com/acme/sqlkit/v5.Tx", "sqlkit.Tx"),
+            ("example.com/acme/cachekit/v9.Client", "cachekit.Client"),
+            ("example.com/acme/httpkit.Client", "httpkit.Client"),
+            ("example.com/acme/v1api.Client", "v1api.Client"),
+            ("example.com/acme/version.Client", "version.Client"),
+            ("example.com/acme/kit/v1.Client", "v1.Client"),
+            ("example.com/acme/kit/v.Client", "v.Client"),
+            ("v5.Tx", "v5.Tx"),
+            ("net/http.Client", "http.Client"),
+        ] {
+            assert_eq!(short_client_type(client_type), want, "{client_type}");
+        }
+    }
 
     /// One rule with a weak and a strong finding is graded strong, in either
     /// order: the grade never depends on which file sorts first.
