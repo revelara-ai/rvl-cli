@@ -244,3 +244,130 @@ func StashIt(msg *string) {
 		t.Fatalf("a non-error out-param must not clear the swallow, got %+v", sw)
 	}
 }
+
+// recoverSourceFixture is recoverFixture for a whole file, so a case can import
+// the logger it needs.
+func recoverSourceFixture(t *testing.T, src string) []RetrievedSite {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module fx\n\ngo 1.22\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "a.go"), []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := runRetrieveAll(dir, "t")
+	var sw []RetrievedSite
+	for _, s := range got {
+		if s.ClientType == "recover_block" {
+			sw = append(sw, s)
+		}
+	}
+	return sw
+}
+
+// The shared recover helper: the handler logs nothing itself but hands the
+// value to a function in the same repository that does.
+func TestRecoverHandingOffToALocalLoggerIsNotASwallow(t *testing.T) {
+	sw := recoverSourceFixture(t, `package fx
+
+import "log/slog"
+
+func Shield(lg *slog.Logger, tag string) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	reportFault(lg, tag, v)
+}
+
+func reportFault(lg *slog.Logger, tag string, r any) {
+	lg.Error("shielded worker panicked", "tag", tag, "value", r)
+}
+`)
+	if len(sw) != 0 {
+		t.Fatalf("a recover that logs one call away reported as a swallow: %+v", sw)
+	}
+}
+
+// The same handler, but the helper drops the value: still a swallow.
+func TestRecoverHandingOffToALocalNoOpIsStillASwallow(t *testing.T) {
+	sw := recoverSourceFixture(t, `package fx
+
+import "log/slog"
+
+func Shield(lg *slog.Logger, tag string) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	reportFault(lg, tag, v)
+}
+
+func reportFault(lg *slog.Logger, tag string, r any) {
+	_, _, _ = lg, tag, r
+}
+`)
+	if len(sw) != 1 {
+		t.Fatalf("a helper that drops the value must leave the swallow, got %+v", sw)
+	}
+}
+
+// Only one hop is followed: a logger two calls away does not clear it.
+func TestRecoverReachingALoggerTwoHopsAwayIsStillASwallow(t *testing.T) {
+	sw := recoverSourceFixture(t, `package fx
+
+import "log/slog"
+
+func Shield(lg *slog.Logger, tag string) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	relayFault(lg, tag, v)
+}
+
+func relayFault(lg *slog.Logger, tag string, r any) {
+	reportFault(lg, tag, r)
+}
+
+func reportFault(lg *slog.Logger, tag string, r any) {
+	lg.Error("shielded worker panicked", "tag", tag, "value", r)
+}
+`)
+	if len(sw) != 1 {
+		t.Fatalf("a logger two hops away must not clear the swallow, got %+v", sw)
+	}
+}
+
+// A call through an interface is not followed, even when the only
+// implementation in the repository logs.
+func TestRecoverHandingOffThroughAnInterfaceIsStillASwallow(t *testing.T) {
+	sw := recoverSourceFixture(t, `package fx
+
+import "log/slog"
+
+type faultSink interface {
+	Report(tag string, r any)
+}
+
+type slogSink struct{ lg *slog.Logger }
+
+func (s slogSink) Report(tag string, r any) {
+	s.lg.Error("shielded worker panicked", "tag", tag, "value", r)
+}
+
+var _ faultSink = slogSink{}
+
+func Shield(sink faultSink, tag string) {
+	v := recover()
+	if v == nil {
+		return
+	}
+	sink.Report(tag, v)
+}
+`)
+	if len(sw) != 1 {
+		t.Fatalf("a call through an interface must not clear the swallow, got %+v", sw)
+	}
+}
