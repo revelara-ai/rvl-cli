@@ -28,6 +28,7 @@ fn f(id_seed: &str, sev: &str, disp: &str, crit: u32) -> Finding {
         suppressed: false,
         gate_exempt: false,
         factors: Vec::new(),
+        shadow_severity: String::new(),
         provenance: Default::default(),
         detail: String::new(),
     }
@@ -1792,4 +1793,166 @@ fn a_last_scan_state_without_provenance_still_loads() {
     assert!(back.provenance.is_empty());
     let empty = serde_json::to_value(f("pv5", "high", "surface", 0)).unwrap();
     assert!(empty.get("provenance").is_none(), "{empty}");
+}
+
+// --- shadow severity: WOULD BLOCK repeats advisory rows, never gates ---
+
+fn shadowed(seed: &str, sev: &str, shadow: &str) -> Finding {
+    let mut f = f(seed, sev, "surface", 0);
+    f.shadow_severity = shadow.into();
+    f
+}
+
+/// The section a ladder lists `id` under, in print order: one entry per
+/// listing, so a repeated row shows up twice.
+fn sections_listing(out: &str, id: &str) -> Vec<String> {
+    let mut section = String::new();
+    let mut found = Vec::new();
+    for line in out.lines() {
+        if let Some(name) = line.strip_prefix("\u{25a0} ") {
+            section = name.split(" (").next().unwrap().to_string();
+        } else if line.contains(&format!("explain {id}")) {
+            found.push(section.clone());
+        }
+    }
+    found
+}
+
+fn ladder_of(findings: &[Finding]) -> String {
+    render_ladder(findings, cov(), None, "0.1s", false)
+}
+
+#[test]
+fn a_ladder_without_shadow_severity_renders_as_before() {
+    let mut adv = f("sh0", "medium", "surface", 0);
+    adv.site = "svc/relay.go:7".into();
+    adv.description = "quillwire.Client.fetch has no deadline".into();
+    let id = finding_id("sh0");
+    let want = format!(
+        "rvl 0.1s\n\n\u{25a0} ADVISORY\n  svc/relay.go:7 \u{2014} quillwire.Client.fetch has no deadline\n    \
+         severity: medium  \u{00b7} 3 sites\n    control RC-019 \u{00b7} explain: rvl explain {id}\n\n"
+    );
+    let out = ladder_of(&[adv]);
+    assert!(out.starts_with(&want), "{out}");
+    assert!(!out.contains("WOULD BLOCK"), "{out}");
+}
+
+#[test]
+fn a_medium_with_a_high_shadow_is_advisory_and_would_block() {
+    let row = shadowed("sh1", "medium", "high");
+    assert_eq!(classify(&row), Section::Advisory);
+    assert!(would_block(&row));
+    assert_eq!(blocking_count(std::slice::from_ref(&row)), 0);
+    let out = ladder_of(&[row]);
+    assert_eq!(
+        sections_listing(&out, &finding_id("sh1")),
+        ["ADVISORY", "WOULD BLOCK"],
+        "{out}"
+    );
+    assert!(!out.contains("blocked"), "{out}");
+    let shadowless = ladder_of(&[f("sh1", "medium", "surface", 0)]);
+    let footer = |o: &str| o.lines().last().unwrap().to_string();
+    assert_eq!(
+        footer(&out),
+        footer(&shadowless),
+        "the verdict is unchanged"
+    );
+}
+
+#[test]
+fn a_critical_shadow_counts_as_high() {
+    let f = shadowed("sh2", "medium", "critical");
+    assert!(would_block(&f));
+    assert_eq!(
+        sections_listing(&ladder_of(&[f]), &finding_id("sh2")),
+        ["ADVISORY", "WOULD BLOCK"]
+    );
+}
+
+#[test]
+fn a_low_or_medium_shadow_never_would_block() {
+    for shadow in ["low", "medium"] {
+        let f = shadowed("sh3", "medium", shadow);
+        assert!(!would_block(&f), "{shadow}");
+        let out = ladder_of(&[f]);
+        assert!(!out.contains("WOULD BLOCK"), "{shadow}: {out}");
+    }
+}
+
+#[test]
+fn a_finding_that_already_blocks_is_not_listed_as_would_block() {
+    let high = shadowed("sh4", "high", "critical");
+    let mut elevated = shadowed("sh5", "medium", "high");
+    elevated.critical_count = 2;
+    for f in [high, elevated] {
+        assert_eq!(classify(&f), Section::Blocking);
+        assert!(!would_block(&f));
+        let out = ladder_of(std::slice::from_ref(&f));
+        assert_eq!(sections_listing(&out, &f.id), ["BLOCKING"], "{out}");
+        assert!(!out.contains("WOULD BLOCK"), "{out}");
+    }
+}
+
+#[test]
+fn a_gate_exempt_or_suppressed_finding_is_not_listed_as_would_block() {
+    let mut exempt = shadowed("sh6", "medium", "high");
+    exempt.gate_exempt = true;
+    let mut waived = shadowed("sh7", "medium", "high");
+    waived.suppressed = true;
+    let mut low_value = shadowed("sh8", "medium", "high");
+    low_value.disposition = "low_value".into();
+    for f in [exempt, waived, low_value] {
+        assert!(!would_block(&f), "{}", f.id);
+        assert!(!ladder_of(&[f]).contains("WOULD BLOCK"));
+    }
+}
+
+#[test]
+fn a_shadow_on_a_non_surface_disposition_never_would_block() {
+    let mut rollup = shadowed("sh9", "medium", "high");
+    rollup.disposition = "rollup".into();
+    assert!(!would_block(&rollup));
+}
+
+#[test]
+fn would_block_follows_advisory_and_lists_only_its_rows() {
+    let rows = [
+        f("shA", "high", "surface", 0),
+        shadowed("shB", "medium", "high"),
+        f("shC", "medium", "surface", 0),
+    ];
+    let out = ladder_of(&rows);
+    let at = |s: &str| out.find(s).unwrap_or_else(|| panic!("{s}: {out}"));
+    assert!(at("\u{25a0} ADVISORY") < at("\u{25a0} WOULD BLOCK"));
+    assert!(at("\u{25a0} WOULD BLOCK") < at("\u{25a0} COVERAGE"));
+    assert_eq!(sections_listing(&out, &finding_id("shC")), ["ADVISORY"]);
+    assert_eq!(blocking_count(&rows), 1);
+}
+
+#[test]
+fn a_computed_judgment_says_so_beside_its_severity() {
+    let mut computed = f("shD", "medium", "surface", 0);
+    computed.provenance.source_kind = "computed".into();
+    assert!(ladder_of(&[computed]).contains("    severity: medium (computed)  \u{00b7} 3 sites\n"),);
+    for kind in ["pattern", "incident", "documentation", ""] {
+        let mut other = f("shE", "medium", "surface", 0);
+        other.provenance.source_kind = kind.into();
+        let out = ladder_of(&[other]);
+        assert!(
+            out.contains("    severity: medium  \u{00b7} 3 sites\n"),
+            "{kind}: {out}"
+        );
+        assert!(!out.contains("computed"), "{kind}: {out}");
+    }
+}
+
+#[test]
+fn a_last_scan_state_without_shadow_severity_still_loads() {
+    let mut v = serde_json::to_value(shadowed("shF", "medium", "high")).unwrap();
+    assert_eq!(v["shadow_severity"], "high");
+    v.as_object_mut().unwrap().remove("shadow_severity");
+    let back: Finding = serde_json::from_value(v).unwrap();
+    assert_eq!(back.shadow_severity, "");
+    let empty = serde_json::to_value(f("shG", "medium", "surface", 0)).unwrap();
+    assert!(empty.get("shadow_severity").is_none(), "{empty}");
 }

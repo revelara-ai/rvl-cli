@@ -666,6 +666,7 @@ pub fn gate_findings(
                 suppressed: false,
                 gate_exempt: false,
                 factors: Vec::new(),
+                shadow_severity: String::new(),
                 provenance: Default::default(),
                 detail: String::new(),
             })
@@ -1577,6 +1578,7 @@ scanner:
             severity: "high".into(),
             fix: String::new(),
             control: "RC-019".into(),
+            shadow_severity: String::new(),
             provenance: Default::default(),
         }];
         let (batch, _) = delta_undecided(&findings, &sites, &["f.go".to_string()], &judgments);

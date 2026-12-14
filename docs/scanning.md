@@ -211,6 +211,12 @@ severity, the mapped reliability control (`RC-XXX`), and a short finding
 id. Feed the id to `rvl explain <id>` for the full evidence block (every
 site, the control, the fix) or to `rvl suppress <id>` to waive it.
 
+A `WOULD BLOCK` section can follow ADVISORY. It repeats the advisory
+findings that a pending severity grade would make blocking. They stay in
+ADVISORY and count as advisory: `WOULD BLOCK` never changes the footer or
+the exit code. A severity marked `(computed)` was graded rather than
+written by hand.
+
 Three things about severity:
 
 - Severity is a property of the ruleset's judgment about the API, not a

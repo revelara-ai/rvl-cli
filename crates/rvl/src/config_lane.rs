@@ -242,6 +242,7 @@ fn run_capped(
                 suppressed: false,
                 gate_exempt: c.gated,
                 factors: Vec::new(),
+                shadow_severity: String::new(),
                 provenance: Default::default(),
                 detail: String::new(),
             }

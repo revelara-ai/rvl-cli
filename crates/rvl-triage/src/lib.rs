@@ -58,7 +58,12 @@ pub fn class_of(site: &Site, reason: &str) -> ClassKey {
 }
 
 /// Same lifecycle as a spec.
+///
+/// Deserialized through [`ClassJudgment::deserialize`] (the derive, kept
+/// inherent by `remote = "Self"`) and then checked: a `shadow_severity`
+/// outside [`SHADOW_SEVERITIES`] fails the load and names the api.
 #[derive(Debug, Clone, Deserialize)]
+#[serde(remote = "Self")]
 pub struct ClassJudgment {
     pub api: String,
     pub scope: String,
@@ -73,8 +78,32 @@ pub struct ClassJudgment {
     /// the mapping and triage only carries it through.
     #[serde(default)]
     pub control: String,
+    /// The severity the class would have if its grade were turned on: one of
+    /// [`SHADOW_SEVERITIES`], or empty. Display only: the gate reads
+    /// `severity`, never this.
+    #[serde(default)]
+    pub shadow_severity: String,
     #[serde(flatten)]
     pub provenance: Provenance,
+}
+
+/// The values a judgment's `shadow_severity` may take, besides empty.
+pub const SHADOW_SEVERITIES: [&str; 4] = ["low", "medium", "high", "critical"];
+
+impl<'de> Deserialize<'de> for ClassJudgment {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let j = ClassJudgment::deserialize(d)?;
+        if !j.shadow_severity.is_empty() && !SHADOW_SEVERITIES.contains(&j.shadow_severity.as_str())
+        {
+            return Err(serde::de::Error::custom(format!(
+                "judgment {}: shadow_severity {:?} is not one of {}",
+                j.api,
+                j.shadow_severity,
+                SHADOW_SEVERITIES.join(", ")
+            )));
+        }
+        Ok(j)
+    }
 }
 
 /// Display only: it never decides severity, elevation, gating or exit. Every
@@ -85,7 +114,8 @@ pub struct ClassJudgment {
 /// names) and are carried as given, never resolved.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Provenance {
-    /// `pattern` | `incident` | `documentation`, as the factory wrote it.
+    /// `pattern` | `incident` | `documentation` | `computed`, as the
+    /// judgment gives it. `computed` is shown beside the severity.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub source_kind: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -105,6 +135,10 @@ pub struct TriagedItem {
     pub class: ClassKey,
     pub disposition: String,
     pub severity: String,
+    /// Carried from the class judgment the way `severity` is; empty when
+    /// it has none. Never gating.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub shadow_severity: String,
     pub fix: String,
     /// Control reference carried from the class judgment (e.g. "RC-043"),
     /// or the lane's own for an unjudged class: see [`triage_checking`].
@@ -237,6 +271,7 @@ pub fn triage(
                     .map(|j| j.verdict.clone())
                     .unwrap_or_else(|| "unjudged".into()),
                 severity: j.map(|j| j.severity.clone()).unwrap_or_default(),
+                shadow_severity: j.map(|j| j.shadow_severity.clone()).unwrap_or_default(),
                 fix: j.map(|j| j.fix.clone()).unwrap_or_default(),
                 control: j.map(|j| j.control.clone()).unwrap_or_default(),
                 provenance: j.map(|j| j.provenance.clone()).unwrap_or_default(),
@@ -370,6 +405,7 @@ mod tests {
                 severity: "low".into(),
                 fix: String::new(),
                 control: String::new(),
+                shadow_severity: String::new(),
                 provenance: Provenance::default(),
             }]
         };
@@ -413,6 +449,7 @@ mod tests {
             severity: "high".into(),
             fix: String::new(),
             control: "RC-043".into(),
+            shadow_severity: String::new(),
             provenance: Provenance::default(),
         }];
         let items = triage_checking(&s, &v, &j, "RC-019");
@@ -440,6 +477,7 @@ mod tests {
             severity: "high".into(),
             fix: "rotate and move to a secret manager".into(),
             control: "RC-043".into(),
+            shadow_severity: String::new(),
             provenance: Provenance::default(),
         }];
         let items = triage(&s, &v, &j);
@@ -526,6 +564,97 @@ mod tests {
         );
     }
 
+    // --- Shadow severity rides like severity, and never gates ---
+
+    const WITH_SHADOW: &str = r#"[{"api":"quillwire.Client.fetch","scope":"runtime","verdict":"surface",
+        "severity":"medium","shadow_severity":"high","fix":"bound it","control":"RC-019",
+        "source_kind":"computed"}]"#;
+
+    #[test]
+    fn shadow_severity_rides_from_the_judgment_onto_the_item() {
+        let j: Vec<ClassJudgment> = serde_json::from_str(WITH_SHADOW).unwrap();
+        let s = vec![site("a/f.go", 1, "quillwire.Client", "fetch")];
+        let v = vec![(s[0].site_key(), Verdict::Violates, "no bound".to_string())];
+        let items = triage(&s, &v, &j);
+        assert_eq!(items[0].severity, "medium");
+        assert_eq!(items[0].shadow_severity, "high");
+        assert_eq!(items[0].provenance.source_kind, "computed");
+        // Absent reads as empty, judged or not.
+        assert_eq!(triage(&s, &v, &[])[0].shadow_severity, "");
+        let bare: Vec<ClassJudgment> = serde_json::from_str(
+            r#"[{"api":"quillwire.Client.fetch","scope":"runtime","severity":"medium"}]"#,
+        )
+        .unwrap();
+        assert_eq!(bare[0].shadow_severity, "");
+    }
+
+    #[test]
+    fn every_shadow_severity_name_loads() {
+        for name in SHADOW_SEVERITIES {
+            let text = format!(
+                r#"[{{"api":"quillwire.Client.fetch","scope":"runtime","shadow_severity":"{name}"}}]"#
+            );
+            let j: Vec<ClassJudgment> = serde_json::from_str(&text).unwrap();
+            assert_eq!(j[0].shadow_severity, name);
+        }
+    }
+
+    #[test]
+    fn an_unknown_shadow_severity_fails_the_load_and_names_it() {
+        let err = serde_json::from_str::<Vec<ClassJudgment>>(
+            r#"[{"api":"quillwire.Client.fetch","scope":"runtime","shadow_severity":"severe"}]"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("quillwire.Client.fetch"), "{err}");
+        assert!(err.contains("\"severe\""), "{err}");
+    }
+
+    /// The released shape, which has neither field: a judgment that carries
+    /// both still loads there and grades the same way.
+    #[test]
+    fn a_judgment_with_shadow_severity_loads_on_the_pre_change_shape() {
+        #[derive(Deserialize)]
+        struct PreChange {
+            api: String,
+            scope: String,
+            #[serde(default)]
+            verdict: String,
+            #[serde(default)]
+            severity: String,
+            #[serde(default)]
+            fix: String,
+            #[serde(default)]
+            control: String,
+            #[serde(flatten)]
+            provenance: Provenance,
+        }
+        let old: Vec<PreChange> = serde_json::from_str(WITH_SHADOW).unwrap();
+        let new: Vec<ClassJudgment> = serde_json::from_str(WITH_SHADOW).unwrap();
+        let (o, n) = (&old[0], &new[0]);
+        assert_eq!(
+            (
+                &o.api,
+                &o.scope,
+                &o.verdict,
+                &o.severity,
+                &o.fix,
+                &o.control,
+                &o.provenance
+            ),
+            (
+                &n.api,
+                &n.scope,
+                &n.verdict,
+                &n.severity,
+                &n.fix,
+                &n.control,
+                &n.provenance
+            )
+        );
+        assert_eq!(o.severity, "medium", "the gate still reads medium");
+    }
+
     // --- Judgment matching is EXACT, never substring ---
 
     fn judgment(api: &str, verdict: &str) -> ClassJudgment {
@@ -536,6 +665,7 @@ mod tests {
             severity: "low".into(),
             fix: String::new(),
             control: String::new(),
+            shadow_severity: String::new(),
             provenance: Provenance::default(),
         }
     }
@@ -653,6 +783,7 @@ mod tests {
             severity: "high".into(),
             fix: "bound it".into(),
             control: "RC-019".into(),
+            shadow_severity: String::new(),
             provenance: Provenance::default(),
         };
         let general = judgment("v9.Client.Get", "rollup");

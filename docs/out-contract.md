@@ -34,6 +34,7 @@ The orchestrator uses it to:
       "subject": { "kind": "symbol", "value": "net/http.Client.Do" },
       "severity": "blocking",
       "base_severity": "high",
+      "would_block": false,
       "site": "internal/x/y.go:45",
       "description": "http.Client.Do has no timeout or deadline — it can hang indefinitely",
       "control": "RC-019",
@@ -519,11 +520,16 @@ The orchestrator uses it to:
   key: read that as "not reported", not as "no factors".
 - `findings[].source_kind`, `findings[].source_refs` and
   `findings[].source_note` say what the row's judgment was authored from:
-  the kind (`pattern` | `incident` | `documentation`), the public pattern
-  UUIDs or incident short names, and a note, as the spec cache's judgment
-  gives them. Each is absent when empty, which includes every row with no
+  the kind (`pattern` | `incident` | `documentation` | `computed`), the
+  public pattern UUIDs or incident short names, and a note, as the spec
+  cache's judgment gives them. Each is absent when empty, which includes every row with no
   judgment. They are display only: `severity`, the gate and `exit` never
   read them.
+- `findings[].shadow_severity` is the severity a pending grade gives the
+  row's judgment (`low` | `medium` | `high` | `critical`), absent when it
+  has none. `findings[].would_block` is true when the row is advisory and
+  that severity would make it blocking. Neither changes `severity`, the
+  gate or `exit`.
 - `findings[].subject` is what the row is about, in the shape the server's
   scan submission reads (`{"kind", "value"}`). An orchestrator that submits
   an engine row copies it to the finding unchanged, so that the identity of
