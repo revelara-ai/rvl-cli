@@ -429,3 +429,82 @@ fn a_client_built_by_a_dependency_under_a_background_context_abstains() {
         "the reason must say why the bound cannot be read: {reason}"
     );
 }
+
+/// A call on a type from a module with a major-version suffix.
+const VERSIONED_CLIENT: &str = r#"package main
+
+import (
+	"context"
+
+	"example.com/acme/sqlkit/v5"
+)
+
+func main() {
+	tx := sqlkit.Begin()
+	tx.Exec(context.Background(), "UPDATE ledger SET n = n + 1")
+}
+"#;
+
+const SQLKIT_STUB: &str = r#"package sqlkit
+
+import "context"
+
+type Tx struct{}
+
+func Begin() *Tx { return &Tx{} }
+
+func (t *Tx) Exec(ctx context.Context, query string) error { return nil }
+"#;
+
+const SQLKIT_SPECS: &str = r#"{"apis":[
+{"type":"example.com/acme/sqlkit/v5.Tx","method":"Exec","site_count":1,"blocking":"yes","bounded_by":["context"],"confidence":1,"rationale":"blocks on network I/O"}],
+"configs":[]}"#;
+
+#[test]
+fn a_finding_on_a_versioned_module_names_the_module_not_the_suffix() {
+    let build = tempfile::tempdir().unwrap();
+    let Some(goindex) = goindex_binary(build.path()) else {
+        return;
+    };
+    let repo = tempfile::tempdir().unwrap();
+    let dep = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dep.path().join("go.mod"),
+        "module example.com/acme/sqlkit/v5\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(dep.path().join("sqlkit.go"), SQLKIT_STUB).unwrap();
+    std::fs::write(
+        repo.path().join("go.mod"),
+        format!(
+            "{GO_MOD}\nrequire example.com/acme/sqlkit/v5 v5.0.0\n\nreplace example.com/acme/sqlkit/v5 => {}\n",
+            dep.path().display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(repo.path().join("main.go"), VERSIONED_CLIENT).unwrap();
+    let specs = work.path().join("specs.json");
+    std::fs::write(&specs, SQLKIT_SPECS).unwrap();
+    let out = bin()
+        .arg("scan")
+        .arg(repo.path())
+        .arg("--specs-file")
+        .arg(&specs)
+        .env("RVL_GOINDEX", &goindex)
+        .env("RVL_CACHE_DIR", work.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let line = stdout
+        .lines()
+        .find(|l| l.contains("Tx.Exec"))
+        .unwrap_or_else(|| {
+            panic!(
+                "no finding line names Tx.Exec:\n{stdout}\n{}",
+                String::from_utf8_lossy(&out.stderr)
+            )
+        });
+    assert!(line.contains("sqlkit.Tx.Exec"), "{line}");
+    assert!(!line.contains("v5."), "{line}");
+}
