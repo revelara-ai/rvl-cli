@@ -115,6 +115,7 @@ func (a *emissionAgg) site(snapshot string) RetrievedSite {
 // every other packet.
 func collectEmissions(pkgs []*packages.Package, src *srcIndex, root, snapshot string) []RetrievedSite {
 	var out []RetrievedSite
+	emitters := localEmitters(pkgs)
 	for _, p := range pkgs {
 		if p.TypesInfo == nil {
 			continue
@@ -131,7 +132,7 @@ func collectEmissions(pkgs []*packages.Package, src *srcIndex, root, snapshot st
 				if strings.HasSuffix(rel, "_test.go") || strings.HasPrefix(rel, "vendor/") {
 					continue
 				}
-				out = append(out, functionEmissions(p, info, src, fd, rel, snapshot)...)
+				out = append(out, functionEmissions(p, info, src, fd, rel, snapshot, emitters)...)
 			}
 		}
 	}
@@ -146,6 +147,72 @@ func collectEmissions(pkgs []*packages.Package, src *srcIndex, root, snapshot st
 		}
 		return out[i].ClientType < out[j].ClientType
 	})
+	return out
+}
+
+// emissionCall resolves the function a call invokes by name (x, pkg.x or
+// recv.x) and reports whether it is a recognized emission. callee is nil when
+// the call goes through a function value or is a builtin or conversion.
+func emissionCall(info *types.Info, c *ast.CallExpr) (callee *types.Func, category string, ok bool) {
+	switch fun := c.Fun.(type) {
+	case *ast.Ident:
+		callee, _ = info.Uses[fun].(*types.Func)
+	case *ast.SelectorExpr:
+		callee, _ = info.Uses[fun.Sel].(*types.Func)
+	}
+	if callee == nil || callee.Pkg() == nil {
+		return nil, "", false
+	}
+	category, ok = emissionFramework(callee.Pkg().Path())
+	if !ok || !emissionMethodOK(category, callee.Name()) {
+		return callee, "", false
+	}
+	return callee, category, true
+}
+
+// emitterKey identifies a declared function or method across packages. The
+// generic origin stands for each instantiation.
+func emitterKey(fn *types.Func) string {
+	return fn.Origin().FullName()
+}
+
+// localEmitters returns the functions and methods declared in the scanned
+// repository whose own body makes a recognized emission call. Only DIRECT
+// emissions count, so a caller that reaches one is credited one hop and no
+// further. Interface methods have no declaration here, so a call through an
+// interface never matches.
+func localEmitters(pkgs []*packages.Package) map[string]bool {
+	out := map[string]bool{}
+	for _, p := range pkgs {
+		if p.TypesInfo == nil {
+			continue
+		}
+		info := p.TypesInfo
+		for _, f := range p.Syntax {
+			for _, d := range f.Decls {
+				fd, ok := d.(*ast.FuncDecl)
+				if !ok || fd.Body == nil {
+					continue
+				}
+				fn, ok := info.Defs[fd.Name].(*types.Func)
+				if !ok {
+					continue
+				}
+				key := emitterKey(fn)
+				ast.Inspect(fd.Body, func(x ast.Node) bool {
+					if out[key] {
+						return false
+					}
+					if c, isCall := x.(*ast.CallExpr); isCall {
+						if _, _, emits := emissionCall(info, c); emits {
+							out[key] = true
+						}
+					}
+					return true
+				})
+			}
+		}
+	}
 	return out
 }
 
@@ -357,36 +424,35 @@ func functionEmissions(
 	src *srcIndex,
 	fd *ast.FuncDecl,
 	rel, snapshot string,
+	emitters map[string]bool,
 ) []RetrievedSite {
 	aggs := map[string]*emissionAgg{}
 	recoverCount := 0
 	recoverLine := 0
 	sawEmission := false
+	// A direct call to a repository function that itself emits: the shared
+	// recover-helper shape, where the handler passes the value one call on.
+	callsEmitter := false
 
 	ast.Inspect(fd.Body, func(x ast.Node) bool {
 		c, ok := x.(*ast.CallExpr)
 		if !ok {
 			return true
 		}
-		var callee *types.Func
-		switch fun := c.Fun.(type) {
-		case *ast.Ident:
-			if b, isB := info.Uses[fun].(*types.Builtin); isB && b.Name() == "recover" {
+		if id, isId := c.Fun.(*ast.Ident); isId {
+			if b, isB := info.Uses[id].(*types.Builtin); isB && b.Name() == "recover" {
 				recoverCount++
 				if recoverLine == 0 {
 					recoverLine = p.Fset.Position(c.Pos()).Line
 				}
 				return true
 			}
-			callee, _ = info.Uses[fun].(*types.Func)
-		case *ast.SelectorExpr:
-			callee, _ = info.Uses[fun.Sel].(*types.Func)
 		}
-		if callee == nil || callee.Pkg() == nil {
-			return true
-		}
-		category, ok := emissionFramework(callee.Pkg().Path())
-		if !ok || !emissionMethodOK(category, callee.Name()) {
+		callee, category, ok := emissionCall(info, c)
+		if !ok {
+			if callee != nil && emitters[emitterKey(callee)] {
+				callsEmitter = true
+			}
 			return true
 		}
 		// Framework identity: the receiver TYPE for method calls
@@ -420,7 +486,7 @@ func functionEmissions(
 		return true
 	})
 
-	if recoverCount > 0 && !sawEmission && !recoverPropagates(info, fd) {
+	if recoverCount > 0 && !sawEmission && !callsEmitter && !recoverPropagates(info, fd) {
 		aggs["recover_block\x00error_capture"] = &emissionAgg{
 			file:       rel,
 			line:       recoverLine,
