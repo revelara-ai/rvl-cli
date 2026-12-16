@@ -877,6 +877,8 @@ fn a_url_of_placeholder_words_is_no_finding() {
         ]
         .concat(),
         ["see http://", "host:", "port", "@other.example/"].concat(),
+        ["msgstr \"https://", "用户名:", "密码", "@主机名:端口\""].concat(),
+        ["msgstr \"https://", "имя:", "пароль", "@сервер:порт\""].concat(),
     ] {
         let scan = scan_bytes("larkspur/client.rs", &line);
         assert!(scan.findings.is_empty(), "{line} -> {:?}", scan.findings);
@@ -897,6 +899,20 @@ fn a_url_password_for_a_remote_host_outside_documentation_still_blocks() {
         assert!(!scan.findings[0].local_host, "{file}");
         assert_eq!(scopes(file, &line), vec![None], "{file}");
     }
+}
+
+#[test]
+fn a_percent_encoded_url_password_for_a_remote_host_still_blocks() {
+    let line = [
+        "LEDGER_URL = \"postgres://",
+        "ledger:",
+        "Th%C3%ADstle2024",
+        "@db.larkspur.internal:5432/ledger\"\n",
+    ]
+    .concat();
+    let scan = scan_bytes("larkspur/settings.py", &line);
+    assert_eq!(rule_ids(&scan.findings), vec!["dsn_password"]);
+    assert!(!scan.findings[0].local_host);
 }
 
 #[test]

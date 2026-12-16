@@ -404,10 +404,15 @@ fn url_host(line: &str, at: usize) -> (&str, &str) {
 }
 
 /// Whether a URL password candidate is a format line's stand-in, not a
-/// credential: a stand-in password, host or port word.
+/// credential: a stand-in password, host or port word. A URL holds only
+/// ASCII (RFC 3986) and a real password writes any other character
+/// percent-encoded, so raw non-ASCII text there is a translated stand-in.
 fn url_placeholder(value: &str, line: &str, span_end: usize) -> bool {
     let lower = value.to_ascii_lowercase();
-    if URL_PASSWORD_WORDS.contains(&lower.as_str()) || value.chars().all(|c| c == '*') {
+    if URL_PASSWORD_WORDS.contains(&lower.as_str())
+        || value.chars().all(|c| c == '*')
+        || !value.is_ascii()
+    {
         return true;
     }
     let (host, port) = url_host(line, span_end + 1);
