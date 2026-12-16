@@ -3404,18 +3404,26 @@ fn resolve_packet_stream(
     // A missing helper for a language present ONLY as non-production material
     // (one testdata fixture) must not abort the whole scan. It still
     // degrades to "not installed" in the loop below and is reported in
-    // COVERAGE; only a language with real production sources hard-fails, which
-    // preserves an earlier change (no silent pass over a language nobody looked at).
+    // COVERAGE.
+    let production: Vec<Lang> = langs
+        .iter()
+        .copied()
+        .filter(|&l| !language_is_incidental(path, l))
+        .collect();
     let blocking_missing: Vec<&(Lang, String)> = missing
         .iter()
-        .filter(|(l, _)| !language_is_incidental(path, *l))
+        .filter(|(l, _)| production.contains(l))
         .collect();
-    if !blocking_missing.is_empty() && !allow_missing_helpers() {
-        // A GATE THAT CANNOT READ A LANGUAGE THE REPO CONTAINS MUST NOT PASS.
-        // Reporting "commit clean" here would be a clean bill of health over a
-        // language nobody looked at -- the exact failure this work has found
-        // repeatedly. Failing loudly with an install command is recoverable in
-        // seconds; a silent pass is never noticed at all.
+    // ONE MISSING HELPER DOES NOT SINK THE OTHER LANGUAGES. When any
+    // production language can still be read, the missing ones degrade to
+    // "not installed" in the loop below, exactly as a missing TypeScript
+    // compiler does: COVERAGE names each with its install command and the
+    // verdict says NOT CLEAN, so the gap is never reported as clean.
+    let any_production_scannable = production.len() > blocking_missing.len();
+    if !blocking_missing.is_empty() && !any_production_scannable && !allow_missing_helpers() {
+        // A GATE THAT CANNOT READ ANY LANGUAGE THE REPO CONTAINS MUST NOT PASS.
+        // Nothing would be scanned at all, so failing loudly with an install
+        // command is the only honest answer; it is recoverable in seconds.
         let list = blocking_missing
             .iter()
             .map(|(l, why)| format!("  {l}: {why}"))

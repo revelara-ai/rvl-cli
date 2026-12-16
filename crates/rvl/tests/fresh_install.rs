@@ -287,16 +287,22 @@ fn csindex_is_discovered_at_the_canonical_helper_dir_with_no_env_var() {
     );
 }
 
-/// Without that install, a C# repo still fails CLOSED — a gate that cannot read
-/// a language the repo contains must not report "clean" — and the failure says
-/// exactly what to run, with no follow-up environment step.
+/// The install command a missing csindex names, in the refusal and in COVERAGE.
+const CSINDEX_INSTALL: &str =
+    "dotnet build helpers/csindex -c Release -o ~/.revelara/helpers/csindex";
+
+/// With no helper for the ONLY language the repo contains, nothing can be
+/// read, so the scan fails CLOSED -- a gate that read nothing must not report
+/// "clean" -- and the failure says exactly what to run, with no follow-up
+/// environment step.
 #[test]
-fn a_missing_csindex_fails_closed_with_a_single_actionable_command() {
+fn a_csharp_only_repo_without_csindex_fails_closed_with_a_single_actionable_command() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     std::fs::create_dir_all(&home).unwrap();
     let bin = lone_binary(&dir.path().join("bin"));
-    let repo = polyglot_fixture(dir.path());
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
     add_csharp(&repo);
     let out = scan(
         &bin,
@@ -306,17 +312,131 @@ fn a_missing_csindex_fails_closed_with_a_single_actionable_command() {
         &dir.path().join("findings.json"),
     );
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
     assert!(
         stderr.contains("cannot be scanned honestly"),
-        "a language with no retriever must not pass silently:\n{stderr}"
+        "a repo no retriever can read must not pass silently:\n{stderr}"
     );
     assert!(
-        stderr.contains("dotnet build helpers/csindex -c Release -o ~/.revelara/helpers/csindex"),
+        stderr.contains(CSINDEX_INSTALL),
         "the failure must carry the one command that fixes it:\n{stderr}"
     );
     assert!(
         !stderr.contains("RVL_CSINDEX="),
         "the command writes where rvl looks, so no env var may be demanded:\n{stderr}"
+    );
+}
+
+/// goindex built from this tree beside the lone binary, or `None` (with the
+/// reason printed) when there is no usable Go toolchain. A build failure is
+/// fatal under CI.
+fn bundle_goindex(bin_dir: &Path) -> Option<PathBuf> {
+    let dest = bin_dir.join("goindex");
+    match Command::new("go")
+        .args(["build", "-o"])
+        .arg(&dest)
+        .arg(".")
+        .env_remove("GOROOT")
+        .current_dir(workspace_root().join("helpers").join("goindex"))
+        .output()
+    {
+        Ok(out) if out.status.success() => Some(dest),
+        Ok(out) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            if std::env::var_os("CI").is_some() {
+                panic!("goindex failed to build: {stderr}");
+            }
+            rvl_testgate::skip(
+                "bundle_goindex",
+                format_args!("goindex failed to build (set CI=1 to make this fatal): {stderr}"),
+            );
+            None
+        }
+        Err(e) => {
+            rvl_testgate::skip("bundle_goindex", format_args!("`go` not available: {e}"));
+            None
+        }
+    }
+}
+
+/// ONE MISSING HELPER DOES NOT SINK THE OTHER LANGUAGES. A repo of Go and C#
+/// with no csindex scans its Go, lists C# under COVERAGE as not installed with
+/// the command that installs it, and never calls itself clean.
+#[test]
+fn a_missing_csindex_leaves_the_go_in_a_mixed_repo_scanned_and_not_clean() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let bin_dir = dir.path().join("bin");
+    let bin = lone_binary(&bin_dir);
+    if bundle_goindex(&bin_dir).is_none() {
+        return;
+    }
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::write(
+        repo.join("go.mod"),
+        "module example.test/ledgerd\n\ngo 1.21\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("main.go"),
+        "package main\n\nimport \"net/http\"\n\n\
+         func fetchRates(url string) (*http.Response, error) {\n\treturn http.Get(url)\n}\n\n\
+         func main() { _, _ = fetchRates(\"http://rates.example.test/v1\") }\n",
+    )
+    .unwrap();
+    add_csharp(&repo);
+    let out = scan(
+        &bin,
+        &repo,
+        &home,
+        &dir.path().join("cache"),
+        &dir.path().join("findings.json"),
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let all = format!("{stdout}\n{stderr}");
+
+    assert!(
+        !stderr.contains("cannot be scanned honestly"),
+        "a language that can be read must not be refused for one that cannot:\n{stderr}"
+    );
+    assert!(
+        matches!(out.status.code(), Some(0) | Some(EXIT_BLOCKED)),
+        "the scan must reach a verdict, got {:?}\n{all}",
+        out.status.code()
+    );
+    let languages = stdout
+        .lines()
+        .find(|l| l.contains("languages:"))
+        .unwrap_or_else(|| panic!("COVERAGE must carry the languages roll-call:\n{all}"));
+    let go_sites: usize = languages
+        .split(['\u{00b7}', ':'])
+        .find_map(|p| {
+            p.trim()
+                .strip_prefix("Go ")?
+                .strip_suffix(" sites")?
+                .parse()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("the Go lane must report its sites:\n{languages}"));
+    assert!(go_sites > 0, "the Go call sites must be scanned:\n{all}");
+    assert!(
+        languages.contains("C# helper not installed"),
+        "COVERAGE must list C# as not installed:\n{all}"
+    );
+    assert!(
+        stdout.contains(CSINDEX_INSTALL),
+        "the C# gap must carry the command that installs its helper:\n{all}"
+    );
+    assert!(
+        stdout.contains("NOT CLEAN") && stdout.contains("C# not scanned"),
+        "the verdict must say NOT CLEAN and name C#:\n{all}"
+    );
+    assert!(
+        !stdout.contains("commit clean"),
+        "a scan with an unread language must never call the commit clean:\n{all}"
     );
 }
 
