@@ -772,8 +772,10 @@ fn retrieve_c_source(src: &str) -> (Vec<serde_json::Value>, Vec<serde_json::Valu
 
 /// the SAME curl_easy_perform call, differing only in whether
 /// its declarations resolve. With the header missing, clang's recovery drops
-/// the whole statement (`CURL *h` parses as a multiplication of two undeclared
-/// identifiers), so no call expression exists to count. The site is lost, and
+/// the whole statement (`fx_handle *h` parses as a multiplication of two
+/// undeclared identifiers), so no call expression exists to count. The header
+/// path and the types beside the call are invented so that no host can
+/// resolve them; only the call keeps a name the retriever recognizes. The site is lost, and
 /// before this fix the stats record was byte-identical to the clean case:
 /// `tus_parsed:1, tus_failed:0, calls_unresolved:0`. The loss must now be
 /// visible, and distinguishable from a genuinely clean parse.
@@ -782,10 +784,11 @@ fn a_missing_header_is_reported_as_an_incomplete_parse_not_a_clean_zero() {
     if !engine_available("a_missing_header_is_reported_as_an_incomplete_parse_not_a_clean_zero") {
         return;
     }
-    let body = "int fetch(void) {\n  CURL *h = curl_easy_init();\n  CURLcode rc = curl_easy_perform(h);\n  curl_easy_cleanup(h);\n  return (int)rc;\n}\n";
+    let body = "int fetch(void) {\n  fx_handle *h = fx_open();\n  fx_status rc = curl_easy_perform(h);\n  fx_close(h);\n  return (int)rc;\n}\n";
 
     // The missing header: 0 sites, and the stats say why.
-    let (sites, records) = retrieve_c_source(&format!("#include <curl/curl.h>\n{body}"));
+    let (sites, records) =
+        retrieve_c_source(&format!("#include <rvl_missing_fixture/absent.h>\n{body}"));
     assert!(sites.is_empty(), "the site is lost to recovery: {sites:?}");
     let missing = stats(&records);
     assert_eq!(missing["tus_parsed"], 1, "{missing}");
@@ -802,7 +805,7 @@ fn a_missing_header_is_reported_as_an_incomplete_parse_not_a_clean_zero() {
     );
 
     // The declarations written inline: 1 site, a clean parse.
-    let decls = "typedef void CURL;\ntypedef int CURLcode;\nextern CURL *curl_easy_init(void);\nextern CURLcode curl_easy_perform(CURL *);\nextern void curl_easy_cleanup(CURL *);\n";
+    let decls = "typedef void fx_handle;\ntypedef int fx_status;\nextern fx_handle *fx_open(void);\nextern fx_status curl_easy_perform(fx_handle *);\nextern void fx_close(fx_handle *);\n";
     let (sites, records) = retrieve_c_source(&format!("{decls}{body}"));
     assert_eq!(sites_with_method(&sites, "curl_easy_perform").len(), 1);
     let clean = stats(&records);
