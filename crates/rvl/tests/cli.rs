@@ -9145,6 +9145,103 @@ fn unjudged_findings_stay_advisory_and_exit_0() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Options passed with `**` that the scan cannot read may hold the timeout:
+/// such a call is undecided, not a blocking missing timeout. A plain call in
+/// the same scan still blocks.
+#[test]
+fn unread_expanded_options_are_undecided_not_a_missing_timeout() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        rvl_testgate::skip(
+            "unread_expanded_options_are_undecided_not_a_missing_timeout",
+            "no python3",
+        );
+        return;
+    }
+    let root = std::env::temp_dir().join(format!("rvl-expanded-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let src = root.join("svc");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("fetcher.py"),
+        "import requests\n\n\n\
+         def fetch(url, options):\n    return requests.get(url, **options)\n\n\n\
+         def fetch_session(url, options):\n    session = requests.Session()\n    \
+         return session.get(url, **options)\n\n\n\
+         def fetch_plain(url):\n    return requests.get(url)\n",
+    )
+    .unwrap();
+    let specs = root.join("specs.json");
+    std::fs::write(
+        &specs,
+        r#"{"apis":[{"type":"requests","method":"get","site_count":1,"blocking":"yes","bounded_by":["call_arg"],"confidence":0.95,"rationale":"invented"},{"type":"requests.Session","method":"get","site_count":1,"blocking":"yes","bounded_by":["call_arg"],"confidence":0.95,"rationale":"invented"}],"configs":[]}"#,
+    )
+    .unwrap();
+    let judgments = root.join("judgments.json");
+    std::fs::write(
+        &judgments,
+        r#"[{"api":"requests.get","scope":"runtime","verdict":"surface","severity":"high","fix":"Pass a timeout.","control":"RC-019"},{"api":"requests.Session.get","scope":"runtime","verdict":"surface","severity":"high","fix":"Pass a timeout.","control":"RC-019"}]"#,
+    )
+    .unwrap();
+    let out_path = root.join("findings.json");
+    let out = bin()
+        .arg("scan")
+        .arg(&src)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--judgments")
+        .arg(&judgments)
+        .arg("--out")
+        .arg(&out_path)
+        .env(
+            "RVL_PYINDEX",
+            helpers_dir().join("pyindex").join("pyindex.py"),
+        )
+        .env("RVL_CACHE_DIR", root.join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(
+        out.status.code(),
+        Some(EXIT_BLOCKED),
+        "the plain call still blocks:\n{stdout}\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let sites = doc["sites"].as_array().unwrap();
+    for (line, verdict) in [(5, "abstain"), (10, "abstain"), (14, "violates")] {
+        let rows = verdicts_for(sites, &format!("fetcher.py:{line}"));
+        assert!(
+            !rows.is_empty() && rows.iter().all(|(v, _)| v == verdict),
+            "line {line}: {rows:?}"
+        );
+    }
+    let undecided: Vec<&str> = doc["undecided"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["site"].as_str())
+        .collect();
+    for line in [5, 10] {
+        assert!(
+            undecided
+                .iter()
+                .any(|s| s.ends_with(&format!("fetcher.py:{line}"))),
+            "line {line} is undecided: {undecided:?}"
+        );
+    }
+    let blocking = stdout.split("BLOCKING").nth(1).unwrap_or_default();
+    assert!(
+        blocking.contains("fetcher.py:14") && !blocking.contains("fetcher.py:5"),
+        "{stdout}"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// One runtime call with no deadline on an invented client, scanned with
 /// `judgments`. Returns the exit code, stdout and the `--out` document.
 fn scan_invented_client(tag: &str, judgments: &str) -> (Option<i32>, String, serde_json::Value) {

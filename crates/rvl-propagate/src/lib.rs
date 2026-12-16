@@ -1216,6 +1216,17 @@ fn judge(
                     .into(),
         };
     }
+    // Options the retriever could not read may carry the timeout, so its
+    // absence is not seen. A value it did read decided above.
+    if site.options_opaque() {
+        return Finding {
+            site_id: id,
+            verdict: Verdict::Abstain,
+            reason:
+                "the call passes options the scan could not read, and a timeout may be among them"
+                    .into(),
+        };
+    }
     // A phase-only bound is worse than no bound found, not better: it means the
     // connection setup is bounded and the response read is not, which is
     // exactly the case a naive "a timeout exists nearby" reading gets wrong.

@@ -286,6 +286,39 @@ class TestRetrievedPackets(unittest.TestCase):
         cached = next(r for r in records if r["symbol"] == "cached_lookup")
         self.assertEqual(cached["const_args"], [])
 
+    def test_expanded_options_are_read_or_reported_unread(self):
+        # A `**` expansion's keys count as written at the call when they can
+        # be read; when they cannot, the packet says some options are unread.
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "svc.py"), "w") as f:
+                f.write(
+                    "import requests\n\n\n"
+                    "def unread(url, options):\n"
+                    "    return requests.get(url, **options)\n\n\n"
+                    "def literal(url):\n"
+                    "    return requests.get(url, **{'timeout': 4})\n\n\n"
+                    "def local(url, wait):\n"
+                    "    opts = dict(timeout=wait, stream=True)\n"
+                    "    return requests.get(url, **opts)\n\n\n"
+                    "def changed(url):\n"
+                    "    opts = {'timeout': 4}\n"
+                    "    opts.update(extra())\n"
+                    "    return requests.get(url, **opts)\n\n\n"
+                    "def beside(url, options):\n"
+                    "    return requests.get(url, timeout=6, **options)\n")
+            code, out, err = _run("--retrieve", "--root", root)
+            self.assertEqual(code, 0, err)
+        sites, _ = _parse_stream(out)
+        args = {r["symbol"]: sorted("{}={}/{}".format(a["name"], a["value"], a["how"])
+                                    for a in r["const_args"])
+                for r in sites if r["func"] == "get"}
+        self.assertEqual(args["unread"], ["options_opaque=**options/aggregate"])
+        self.assertEqual(args["literal"], ["timeout=4/literal"])
+        self.assertEqual(args["local"], ["stream=True/literal", "timeout=/name"])
+        self.assertEqual(args["changed"], ["options_opaque=**opts/aggregate"])
+        self.assertEqual(args["beside"], ["options_opaque=**options/aggregate",
+                                          "timeout=6/literal"])
+
     def test_background_job_registrations_carry_site_kind(self):
         """G3: scheduler/queue registrations ride the same packet
         stream marked site_kind="background_job"; classic call sites keep an
