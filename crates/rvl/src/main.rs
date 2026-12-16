@@ -9660,6 +9660,7 @@ mod tests {
             entropy: 0.0,
             masked: String::new(),
             class,
+            local_host: false,
         };
         let weak = finding("a.env", rvl_content::CredentialClass::WeakLiteral);
         let strong = finding("b.env", rvl_content::CredentialClass::StrongLiteral);

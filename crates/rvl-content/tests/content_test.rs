@@ -749,3 +749,188 @@ fn a_url_password_finding_carries_no_raw_value() {
         );
     }
 }
+
+// --- connection URL passwords in documentation and on the local machine ---
+
+/// The scope override each finding of a one-file scan gets: None keeps the
+/// path rules'.
+fn scopes(file: &str, content: &str) -> Vec<Option<rvl_core::ScopeClass>> {
+    to_sites(&scan_bytes(file, content).findings, "snap")
+        .into_iter()
+        .map(|s| s.scope_override)
+        .collect()
+}
+
+fn larkspur_url(host: &str) -> String {
+    [
+        "postgres://",
+        "ledger:",
+        "Thistle2024",
+        "@",
+        host,
+        ":5432/ledger",
+    ]
+    .concat()
+}
+
+#[test]
+fn a_url_password_in_a_guide_outside_docs_is_advisory() {
+    let guide = format!("# Backups\n\n```\npg_dump {}\n```\n", larkspur_url("db"));
+    for file in [
+        "assistants/guides/backups.md",
+        "guides/Backups.MDX",
+        "handbook/restore.rst",
+        "handbook/restore.adoc",
+    ] {
+        let scan = scan_bytes(file, &guide);
+        assert_eq!(rule_ids(&scan.findings), vec!["dsn_password"], "{file}");
+        assert_eq!(scan.findings[0].class, CredentialClass::WeakLiteral);
+        assert_eq!(
+            scopes(file, &guide),
+            vec![Some(rvl_core::ScopeClass::TestSupport)],
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn a_url_password_in_a_golden_data_file_is_advisory() {
+    let line = format!("bad_setting: {}\n", larkspur_url("db.larkspur.internal"));
+    for file in [
+        "lint/golden/bad_dsn.yaml",
+        "lint/testdata/goldens/bad_dsn.txt",
+    ] {
+        assert_eq!(
+            scopes(file, &line),
+            vec![Some(rvl_core::ScopeClass::TestSupport)],
+            "{file}"
+        );
+    }
+}
+
+#[test]
+fn a_url_password_for_the_local_machine_is_advisory() {
+    for host in ["localhost", "LOCALHOST", "127.0.0.1", "[::1]", "0.0.0.0"] {
+        for (file, line) in [
+            (
+                "larkspur/db.py",
+                format!("# connect with {}\n", larkspur_url(host)),
+            ),
+            (
+                "larkspur/local.env",
+                format!("DATABASE_URL={}\n", larkspur_url(host)),
+            ),
+        ] {
+            let scan = scan_bytes(file, &line);
+            assert_eq!(rule_ids(&scan.findings), vec!["dsn_password"], "{line}");
+            assert!(scan.findings[0].local_host, "{line}");
+            assert_eq!(
+                scopes(file, &line),
+                vec![Some(rvl_core::ScopeClass::TestSupport)],
+                "{line}"
+            );
+            // The finding keeps a flag, never the host or the password.
+            let json = serde_json::to_string(&scan.findings).unwrap();
+            assert!(!json.contains("Thistle2024"), "{json}");
+        }
+    }
+    // A host that only starts like a local one is not one.
+    let line = format!(
+        "DATABASE_URL={}\n",
+        larkspur_url("localhost.larkspur.internal")
+    );
+    assert_eq!(scopes("larkspur/app.env", &line), vec![None]);
+}
+
+#[test]
+fn a_url_of_placeholder_words_is_no_finding() {
+    for line in [
+        ["/// Format: http://", "user:", "pass", "@host:port"].concat(),
+        [
+            "/// Format: http://",
+            "user:",
+            "PWD",
+            "@db.larkspur.internal/x",
+        ]
+        .concat(),
+        [
+            "url = \"http://",
+            "user:",
+            "YourPassword",
+            "@db.larkspur.internal\"",
+        ]
+        .concat(),
+        ["url = \"http://", "user:", "*", "@db.larkspur.internal\""].concat(),
+        [
+            "url = \"http://",
+            "user:",
+            "Larkspur2024",
+            "@hostname/ledger\"",
+        ]
+        .concat(),
+        ["url = \"http://", "user:", "Larkspur2024", "@server:5432\""].concat(),
+        [
+            "msgid \"https://",
+            "benutzer:",
+            "kennwort",
+            "@rechner:port\"",
+        ]
+        .concat(),
+        ["see http://", "host:", "port", "@other.example/"].concat(),
+        ["msgstr \"https://", "用户名:", "密码", "@主机名:端口\""].concat(),
+        ["msgstr \"https://", "имя:", "пароль", "@сервер:порт\""].concat(),
+    ] {
+        let scan = scan_bytes("larkspur/client.rs", &line);
+        assert!(scan.findings.is_empty(), "{line} -> {:?}", scan.findings);
+        assert_eq!(scan.safe, one_safe(CredentialClass::Placeholder), "{line}");
+    }
+}
+
+#[test]
+fn a_url_password_for_a_remote_host_outside_documentation_still_blocks() {
+    let url = larkspur_url("db.larkspur.internal");
+    for (file, line) in [
+        ("larkspur/settings.py", format!("LEDGER_URL = \"{url}\"\n")),
+        ("larkspur/stack.yaml", format!("ledger_url: {url}\n")),
+        ("larkspur/app.env", format!("LEDGER_URL={url}\n")),
+    ] {
+        let scan = scan_bytes(file, &line);
+        assert_eq!(rule_ids(&scan.findings), vec!["dsn_password"], "{file}");
+        assert!(!scan.findings[0].local_host, "{file}");
+        assert_eq!(scopes(file, &line), vec![None], "{file}");
+    }
+}
+
+#[test]
+fn a_percent_encoded_url_password_for_a_remote_host_still_blocks() {
+    let line = [
+        "LEDGER_URL = \"postgres://",
+        "ledger:",
+        "Th%C3%ADstle2024",
+        "@db.larkspur.internal:5432/ledger\"\n",
+    ]
+    .concat();
+    let scan = scan_bytes("larkspur/settings.py", &line);
+    assert_eq!(rule_ids(&scan.findings), vec!["dsn_password"]);
+    assert!(!scan.findings[0].local_host);
+}
+
+#[test]
+fn a_strong_literal_in_a_guide_outside_docs_still_blocks() {
+    let line = format!(
+        "pg_dump {}\n",
+        [
+            "postgres://",
+            "ledger:",
+            &strong_url_word(),
+            "@db:5432/ledger"
+        ]
+        .concat()
+    );
+    let scan = scan_bytes("assistants/guides/backups.md", &line);
+    assert_eq!(scan.findings[0].class, CredentialClass::StrongLiteral);
+    assert_eq!(scopes("assistants/guides/backups.md", &line), vec![None]);
+    // A provider token in a guide keeps its grade too.
+    let token = format!("token: \"{}\"\n", github_token());
+    assert_eq!(scopes("assistants/guides/ci.md", &token), vec![None]);
+}
