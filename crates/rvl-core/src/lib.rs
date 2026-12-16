@@ -93,6 +93,11 @@ pub const CONST_ARG_BOUND_ESCAPES: &str = "bound_escapes";
 /// among the ones it could not see.
 pub const CONST_ARG_BOUND_OPAQUE: &str = "bound_opaque";
 
+/// The `const_args` entry name present when a call passes options the
+/// retriever could not read (`requests.get(url, **options)`). An option the
+/// packet does not list may be among them.
+pub const CONST_ARG_OPTIONS_OPAQUE: &str = "options_opaque";
+
 /// [`ConstArg::how`] on a bound observation whose value is a NAME, not a
 /// value (`db.SetMaxOpenConns(cfg.Max)`). The bound is set; what it is set to
 /// is not known and is never resolved.
@@ -575,6 +580,13 @@ impl Site {
         self.const_args
             .iter()
             .any(|a| a.name == CONST_ARG_BOUND_OPAQUE)
+    }
+    /// Whether the call passes options the retriever could not read: see
+    /// [`CONST_ARG_OPTIONS_OPAQUE`].
+    pub fn options_opaque(&self) -> bool {
+        self.const_args
+            .iter()
+            .any(|a| a.name == CONST_ARG_OPTIONS_OPAQUE)
     }
     /// The setters and options the retriever observed on this construction:
     /// every `const_args` entry that is not one of the lane's own aggregate

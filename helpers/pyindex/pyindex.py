@@ -528,7 +528,58 @@ class FileIndex:
         return out[:MAX_CTORS_EMITTED]
 
 
-def _const_args(call, idx):
+def _dict_items(node):
+    """The (key, value node) pairs of a dict literal or a `dict(k=v)` call
+    whose keys are all written out, else None."""
+    if isinstance(node, ast.Dict):
+        if all(isinstance(k, ast.Constant) and isinstance(k.value, str)
+               for k in node.keys):
+            return [(k.value, v) for k, v in zip(node.keys, node.values)]
+    elif (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+          and node.func.id == "dict" and not node.args
+          and all(kw.arg is not None for kw in node.keywords)):
+        return [(kw.arg, kw.value) for kw in node.keywords]
+    return None
+
+
+def _expanded_items(value, call, func_node):
+    """The options a `**value` expansion passes, when they can be read: a
+    dict written at the call, or a name the enclosing function binds once to
+    one before the call and uses nowhere else but in `**` expansions."""
+    items = _dict_items(value)
+    if items is not None or not isinstance(value, ast.Name) \
+            or func_node is None:
+        return items
+    name = value.id
+    if any(a.arg == name for a in ast.walk(func_node.args)
+           if isinstance(a, ast.arg)):
+        return None
+    expanded = {id(kw.value) for n in ast.walk(func_node)
+                if isinstance(n, ast.Call) for kw in n.keywords
+                if kw.arg is None}
+    binding = None
+    for n in ast.walk(func_node):
+        if isinstance(n, (ast.Global, ast.Nonlocal)) and name in n.names:
+            return None
+        if isinstance(n, ast.Assign) and len(n.targets) == 1 \
+                and isinstance(n.targets[0], ast.Name) \
+                and n.targets[0].id == name:
+            if binding is not None:
+                return None
+            binding = n
+        elif isinstance(n, ast.Name) and n.id == name:
+            if isinstance(n.ctx, ast.Load):
+                if id(n) not in expanded:
+                    return None
+            elif binding is None or n is not binding.targets[0]:
+                return None
+    if binding is None or (binding.lineno, binding.col_offset) >= \
+            (call.lineno, call.col_offset):
+        return None
+    return _dict_items(binding.value)
+
+
+def _const_args(call, idx, func_node=None):
     """Constant-valued arguments at the call site (schema v2).
 
     Literal tokens report as "literal"; names resolved through the module-level
@@ -537,6 +588,12 @@ def _const_args(call, idx):
     "" for positional ones. Values render via repr() (source-level: 5, '5',
     True, None). Retrieval only: no deep constant propagation, and no opinion
     about what a value means — that is spec-layer knowledge.
+
+    The keys of a `**` expansion that can be read (see _expanded_items) are
+    reported as keyword arguments at the expansion's index; one whose value is
+    not a constant has an empty value and how "name". An expansion that cannot
+    be read adds `options_opaque` (how "aggregate"): an option the packet does
+    not list may be among its keys.
     """
     def resolve(node):
         if isinstance(node, ast.Constant):
@@ -552,13 +609,25 @@ def _const_args(call, idx):
         if how:
             out.append({"index": pos, "name": "", "value": value, "how": how})
         pos += 1
+    opaque = []
     for kw in call.keywords:
-        # kw.arg is None for a **kwargs expansion: a written argument slot,
-        # but not one carrying a per-argument name or constant value.
-        value, how = (None, None) if kw.arg is None else resolve(kw.value)
-        if how:
-            out.append({"index": pos, "name": kw.arg, "value": value, "how": how})
+        if kw.arg is None:
+            items = _expanded_items(kw.value, call, func_node)
+            if items is None:
+                opaque.append("**" + expr_to_str(kw.value))
+            for key, node in items or []:
+                value, how = resolve(node)
+                out.append({"index": pos, "name": key, "value": value or "",
+                            "how": how or "name"})
+        else:
+            value, how = resolve(kw.value)
+            if how:
+                out.append({"index": pos, "name": kw.arg, "value": value,
+                            "how": how})
         pos += 1
+    if opaque:
+        out.append({"index": 0, "name": "options_opaque",
+                    "value": ", ".join(opaque), "how": "aggregate"})
     return out
 
 
@@ -2392,7 +2461,7 @@ def retrieve_file(abs_path, file_path, snapshot, graph):
             "client_construction": constructions,
             # Schema v2: constant-valued arguments as evidence, and the macro
             # flag (Python has no macros; C/C++ sets it mechanically).
-            "const_args": _const_args(node, idx),
+            "const_args": _const_args(node, idx, func_node),
             "macro_expansion": False,
             # G3: a resolved scheduler/queue registration is a background-job
             # site; everything else stays the classic call site.
