@@ -11039,3 +11039,94 @@ fn no_scan_output_carries_a_literal_credential() {
         assert!(!text.contains(secret), "a credential was written: {text}");
     }
 }
+
+/// A repository whose connection URL passwords sit only in documentation and
+/// in URLs to the developer's own machine passes, with each one listed as
+/// advisory. A runtime setting with the same password to a remote host
+/// blocks, and its row shows that runtime site.
+#[test]
+fn url_passwords_in_documentation_and_for_the_local_machine_are_advisory() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    for sub in ["handbook/guides", "larkspur"] {
+        std::fs::create_dir_all(repo.join(sub)).unwrap();
+    }
+    // Assembled so no credential-shaped URL sits whole in this source.
+    let url = |host: &str| {
+        [
+            "postgres://",
+            "ledger:",
+            "Larkspur2024",
+            "@",
+            host,
+            ":5432/ledger",
+        ]
+        .concat()
+    };
+    std::fs::write(
+        repo.join("handbook/guides/backups.md"),
+        format!("# Backups\n\n```\npg_dump {}\n```\n", url("db")),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("larkspur/local.env"),
+        format!("DATABASE_URL={}\n", url("localhost")),
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("larkspur/db.py"),
+        format!("# for a local run: {}\nTIMEOUT = 5\n", url("127.0.0.1")),
+    )
+    .unwrap();
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, r#"{"apis":[],"configs":[]}"#).unwrap();
+    let out_path = dir.path().join("out.json");
+    let scan = || {
+        let out = bin()
+            .arg("scan")
+            .arg(&repo)
+            .arg("--specs-file")
+            .arg(&specs)
+            .arg("--out")
+            .arg(&out_path)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .env("HOME", dir.path().join("home"))
+            .output()
+            .expect("failed to run rvl");
+        let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(!stdout.contains("Larkspur2024"), "{stdout}");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        let rows: Vec<serde_json::Value> = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|f| f["class"] == "secret.dsn_password")
+            .cloned()
+            .collect();
+        (out.status.code(), stdout, rows)
+    };
+
+    let (code, stdout, rows) = scan();
+    assert_eq!(code, Some(0), "{stdout}");
+    assert!(!rows.is_empty(), "{stdout}");
+    for row in &rows {
+        assert_eq!(row["severity"], "advisory", "{rows:#?}");
+    }
+    let sites: u64 = rows.iter().filter_map(|r| r["site_count"].as_u64()).sum();
+    assert_eq!(sites, 3, "{rows:#?}");
+
+    std::fs::write(
+        repo.join("larkspur/settings.py"),
+        format!("LEDGER_URL = \"{}\"\n", url("db.larkspur.internal")),
+    )
+    .unwrap();
+    let (code, stdout, rows) = scan();
+    assert_eq!(code, Some(EXIT_BLOCKED), "{stdout}");
+    let blocking: Vec<&serde_json::Value> = rows
+        .iter()
+        .filter(|r| r["severity"] == "blocking")
+        .collect();
+    assert_eq!(blocking.len(), 1, "{rows:#?}");
+    assert_eq!(blocking[0]["site"], "larkspur/settings.py:1", "{rows:#?}");
+}

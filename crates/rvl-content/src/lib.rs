@@ -43,6 +43,10 @@ pub struct ContentFinding {
     /// What [`classify`] judged the value to be. Always an unsafe class: a
     /// safe class makes no finding, only a count in [`SafeCounts`].
     pub class: CredentialClass,
+    /// The connection URL names the developer's own machine. Only the
+    /// grade reads it, so it is not serialized.
+    #[serde(skip)]
+    pub local_host: bool,
 }
 
 /// What one candidate value is, as decided by [`classify`]. Four classes are
@@ -371,6 +375,52 @@ const KEY_WORDS: &[&str] = &[
     "apikey",
 ];
 
+/// Words that stand for a URL password in a format line
+/// (`http://user:pass@host:port`), beside [`KEY_WORDS`].
+const URL_PASSWORD_WORDS: &[&str] = &["pass", "pwd", "port", "yourpassword"];
+
+/// Words that stand for a URL host in a format line.
+const URL_HOST_WORDS: &[&str] = &["host", "hostname", "server"];
+
+/// Hosts that are the developer's own machine.
+const LOCAL_HOSTS: &[&str] = &["localhost", "127.0.0.1", "[::1]", "0.0.0.0"];
+
+/// The host and port written after a URL's `@` at byte `at` of `line`. The
+/// port is whatever stands after the host's colon, a number or a word.
+fn url_host(line: &str, at: usize) -> (&str, &str) {
+    let rest = &line[at..];
+    let end_of = |s: &str| {
+        s.find(|c: char| c.is_whitespace() || "/?#\"'`,;)]".contains(c))
+            .unwrap_or(s.len())
+    };
+    let host_len = if rest.starts_with('[') {
+        rest.find(']').map_or(rest.len(), |i| i + 1)
+    } else {
+        end_of(rest).min(rest.find(':').unwrap_or(rest.len()))
+    };
+    let (host, after) = rest.split_at(host_len);
+    let port = after.strip_prefix(':').map_or("", |p| &p[..end_of(p)]);
+    (host, port)
+}
+
+/// Whether a URL password candidate is a format line's stand-in, not a
+/// credential: a stand-in password, host or port word.
+fn url_placeholder(value: &str, line: &str, span_end: usize) -> bool {
+    let lower = value.to_ascii_lowercase();
+    if URL_PASSWORD_WORDS.contains(&lower.as_str()) || value.chars().all(|c| c == '*') {
+        return true;
+    }
+    let (host, port) = url_host(line, span_end + 1);
+    URL_HOST_WORDS.iter().any(|w| host.eq_ignore_ascii_case(w)) || port.eq_ignore_ascii_case("port")
+}
+
+/// Whether the URL password at `span_end` belongs to a URL on the local
+/// machine.
+fn url_is_local(line: &str, span_end: usize) -> bool {
+    let (host, _) = url_host(line, span_end + 1);
+    LOCAL_HOSTS.iter().any(|h| host.eq_ignore_ascii_case(h))
+}
+
 /// The shapes [`classify`] reads, compiled once.
 struct Shapes {
     /// Documentation and marker words, read on the value and the whole line:
@@ -482,6 +532,9 @@ fn classify(
     // applies. Strong means what the high-entropy rule asks of a value: its
     // entropy floor and its shortest length.
     if rule.in_url {
+        if url_placeholder(value, line, span.end) {
+            return Some(CredentialClass::Placeholder);
+        }
         let strong = value.chars().count() >= 16 && shannon_entropy(value) >= 3.5;
         return Some(if strong {
             CredentialClass::StrongLiteral
@@ -601,6 +654,7 @@ pub fn scan_bytes(rel_path: &str, content: &str) -> ContentScan {
                         entropy: shannon_entropy(value),
                         masked: mask(value),
                         class,
+                        local_host: rule.in_url && url_is_local(line, m.end()),
                     });
                 }
             }
@@ -740,7 +794,14 @@ pub fn to_sites(findings: &[ContentFinding], snapshot_id: &str) -> Vec<Site> {
 /// outside them leaves the path rules to decide. A provider token is graded
 /// as if those directories were not on its path, so a token in test code
 /// under `docs/` is still test support and one in plain `docs/` is not.
+///
+/// Two findings are test support wherever they are: a weak literal in a
+/// documentation file, which a guide writes on purpose, and a connection URL
+/// to the developer's own machine, which no deployment reaches.
 fn support_dir_scope(f: &ContentFinding) -> Option<ScopeClass> {
+    if f.local_host || (f.class == CredentialClass::WeakLiteral && is_doc_file(&f.file)) {
+        return Some(ScopeClass::TestSupport);
+    }
     if !in_support_dir(&f.file) {
         return None;
     }
@@ -759,8 +820,18 @@ fn support_dir_scope(f: &ContentFinding) -> Option<ScopeClass> {
 /// Directory names whose contents are demonstration material, not deployed
 /// code. Content lane only: the call-site lanes keep `rvl_core::scope_of`.
 const SUPPORT_DIRS: &[&str] = &[
-    "examples", "example", "samples", "sample", "docs", "doc", "demo", "demos",
+    "examples", "example", "samples", "sample", "docs", "doc", "demo", "demos", "golden", "goldens",
 ];
+
+/// Extensions of documentation text: prose, not configuration or code.
+const DOC_EXTS: &[&str] = &["md", "mdx", "rst", "adoc"];
+
+fn is_doc_file(path: &str) -> bool {
+    Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| DOC_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+}
 
 /// Whether any directory of the repo-relative `path` is a [`SUPPORT_DIRS`]
 /// name. Whole segments, case-insensitive: `docs/` counts, `docstring.py` and
