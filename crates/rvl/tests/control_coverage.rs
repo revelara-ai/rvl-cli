@@ -130,9 +130,6 @@ fn scan(tree: &Path, specs: Option<&str>) -> Result<serde_json::Value, String> {
         .env("RVL_CACHE_DIR", dir.path().join("cache"))
         .env("HOME", dir.path().join("home"))
         .env("RVL_OFFLINE", "1")
-        // The call-site helpers are not part of this test: a tree with
-        // source files is scanned by the lanes that need none.
-        .env("RVL_ALLOW_MISSING_HELPERS", "1")
         .output()
         .expect("failed to run rvl");
     let text = std::fs::read_to_string(&out_path).map_err(|_| {

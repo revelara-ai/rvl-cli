@@ -10,7 +10,7 @@
 //! about: a staged Go + TypeScript change whose TypeScript went unread printed
 //! a check mark and "0 code sites scanned (none in scope)".
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn combined(out: &std::process::Output) -> String {
@@ -22,7 +22,7 @@ fn combined(out: &std::process::Output) -> String {
 }
 
 /// A Go repo with one call site, read by a stub goindex, plus a TypeScript
-/// file at `ts_path` whose helper exits "prerequisite missing".
+/// file at `ts_path` whose helper is installed and fails.
 struct Repo {
     dir: tempfile::TempDir,
     root: PathBuf,
@@ -62,7 +62,7 @@ impl Repo {
         let tsindex = dir.path().join("tsindex");
         rvl_testgate::write_executable(
             &tsindex,
-            "#!/bin/sh\necho 'the TypeScript compiler is not installed' >&2\nexit 4\n",
+            "#!/bin/sh\necho 'tsindex: unexpected end of input' >&2\nexit 1\n",
         );
         std::fs::write(dir.path().join("specs.json"), r#"{"apis":[],"configs":[]}"#).unwrap();
         Repo { dir, root }
@@ -131,7 +131,6 @@ impl Repo {
             "RVL_BASE_REF",
             "GITHUB_BASE_REF",
             "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
-            "RVL_ALLOW_MISSING_HELPERS",
         ] {
             c.env_remove(k);
         }
@@ -174,7 +173,7 @@ fn an_unread_language_with_no_production_sources_keeps_the_scan_clean() {
     let all = combined(&out);
     assert_eq!(out.status.code(), Some(0), "{all}");
     assert!(
-        all.contains("TypeScript: not installed"),
+        all.contains("TypeScript: retriever failed"),
         "the TypeScript lane must have degraded for this to mean anything:\n{all}"
     );
     // The Go call has no spec, so the footer names it rather than saying
@@ -304,4 +303,399 @@ fn a_repeated_commit_scan_whose_only_language_is_unread_exits_4_each_time() {
         let all = combined(&out);
         assert_eq!(out.status.code(), Some(4), "run {run}:\n{all}");
     }
+}
+
+// --- A HELPER THAT IS NOT INSTALLED ------------------------------------------
+//
+// A language whose helper is not installed does not block a commit, does not
+// fail a scan, and is never called clean or NOT CLEAN: the verdict line names
+// it and COVERAGE carries the install command. A helper that is installed and
+// fails keeps NOT CLEAN, and exit 4 on a hook scan that read nothing.
+
+/// The command COVERAGE names for a missing C# helper.
+const CSINDEX_INSTALL: &str =
+    "dotnet build helpers/csindex -c Release -o ~/.revelara/helpers/csindex";
+
+/// One call per Python file, of a queue surface the synthetic spec fixture
+/// covers and bounds, so a scan that reads it can say "commit clean".
+const PY_BOUNDED_PUT: &str = "def push(jobs, item):\n    return jobs.put(item, timeout=5)\n";
+
+const CSPROJ: &str = "<Project Sdk=\"Microsoft.NET.Sdk\"><PropertyGroup>\
+                      <TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>\n";
+
+const CS_MAIN: &str =
+    "public class Ledger { public static void Main() { System.Console.WriteLine(1); } }\n";
+
+/// A repository with no C# helper anywhere rvl looks: a copy of the binary
+/// alone in its directory, an empty helper directory, a HOME with nothing
+/// installed and a PATH holding only `git`. Python is read by a stub that
+/// emits one site per file it is asked about.
+struct NoHelper {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+}
+
+impl NoHelper {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let root = d.join("repo");
+        for sub in ["repo", "bin", "tools", "helpers", "home"] {
+            std::fs::create_dir_all(d.join(sub)).unwrap();
+        }
+        rvl_testgate::copy_executable(Path::new(env!("CARGO_BIN_EXE_rvl")), &d.join("bin/rvl"));
+        let git = std::env::var_os("PATH")
+            .and_then(|p| {
+                std::env::split_paths(&p)
+                    .map(|dir| dir.join("git"))
+                    .find(|c| c.is_file())
+            })
+            .expect("git must exist to run this test");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(git, d.join("tools/git")).unwrap();
+        rvl_testgate::write_executable(
+            &d.join("pyindex"),
+            r#"#!/bin/sh
+root=""; files=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root) root="$2"; shift ;;
+    --files) files="$2"; shift ;;
+  esac
+  shift
+done
+echo '{"packet_schema":2,"kind":"retrieval_stats","snapshot_id":"t","lang":"python"}'
+if [ -z "$files" ]; then
+  for f in "$root"/*.py; do files="$files,${f##*/}"; done
+fi
+IFS=,
+for f in $files; do
+  [ -n "$f" ] || continue
+  echo "{\"packet_schema\":2,\"snapshot_id\":\"t\",\"site_key\":\"$f:2:queue.Queue:put\",\"file_path\":\"$f\",\"line_number\":2,\"func\":\"put\",\"client_type\":\"queue.Queue\",\"snippet\":\"return jobs.put(item, timeout=5)\",\"lang\":\"python\"}"
+done
+"#,
+        );
+        NoHelper { dir, root }
+    }
+
+    fn write(&self, rel: &str, body: &str) {
+        std::fs::write(self.root.join(rel), body).unwrap();
+    }
+
+    /// Commit the files written so far, then write and stage `staged`.
+    fn commit_then_stage(&self, staged: &[(&str, &str)]) {
+        self.git(&["init", "-q", "-b", "main"]);
+        self.git(&["config", "user.email", "dev@example.invalid"]);
+        self.git(&["config", "user.name", "Dev"]);
+        self.git(&["config", "commit.gpgsign", "false"]);
+        self.git(&["add", "-A"]);
+        self.git(&["commit", "-q", "-m", "base"]);
+        for (rel, body) in staged {
+            self.write(rel, body);
+            self.git(&["add", rel]);
+        }
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .env("HOME", self.dir.path().join("home"))
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Run the scan; returns its output and the `--out` document, when one
+    /// was written.
+    fn scan(&self, extra: &[&str]) -> (std::process::Output, Option<serde_json::Value>) {
+        self.scan_with(extra, None)
+    }
+
+    /// [`NoHelper::scan`] with a TypeScript helper at `tsindex`.
+    fn scan_with(
+        &self,
+        extra: &[&str],
+        tsindex: Option<&Path>,
+    ) -> (std::process::Output, Option<serde_json::Value>) {
+        let d = self.dir.path();
+        let doc = d.join("out.json");
+        let _ = std::fs::remove_file(&doc);
+        let mut c = Command::new(d.join("bin/rvl"));
+        c.current_dir(&self.root)
+            .args(["scan", "."])
+            .args(extra)
+            .arg("--specs-file")
+            .arg(manifest_dir().join("tests/fixtures/queue_capacity_specs.json"))
+            .arg("--out")
+            .arg(&doc)
+            .env("PATH", d.join("tools"))
+            .env("RVL_PYINDEX", d.join("pyindex"))
+            .env("RVL_HELPER_DIR", d.join("helpers"))
+            .env("HOME", d.join("home"))
+            .env("RVL_CACHE_DIR", d.join("cache"))
+            .env("RVL_INDEX_DIR", d.join("index"))
+            .env("RVL_OFFLINE", "1");
+        for k in [
+            "RVL_BASE_REF",
+            "GITHUB_BASE_REF",
+            "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
+            "RVL_CSINDEX",
+            "RVL_TSINDEX",
+            "RVL_API_KEY",
+        ] {
+            c.env_remove(k);
+        }
+        if let Some(ts) = tsindex {
+            c.env("RVL_TSINDEX", ts);
+        }
+        let out = c.output().expect("run rvl scan");
+        let doc = std::fs::read_to_string(&doc)
+            .ok()
+            .map(|t| serde_json::from_str(&t).expect("the --out document is JSON"));
+        (out, doc)
+    }
+}
+
+/// The verdict line: it starts with the mark. A blocked hook scan prints a
+/// line about overriding the block after it.
+fn verdict(all: &str) -> &str {
+    all.lines()
+        .rev()
+        .find(|l| l.starts_with(['\u{26a0}', '\u{2713}', '\u{2717}']))
+        .unwrap_or_else(|| panic!("no verdict line:\n{all}"))
+}
+
+fn manifest_dir() -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_DIR")
+        .unwrap_or_else(|| env!("CARGO_MANIFEST_DIR").into())
+        .into()
+}
+
+/// The process exit code, checked against the `--out` document's `exit`.
+fn exit_of(out: &std::process::Output, doc: &Option<serde_json::Value>, all: &str) -> i32 {
+    let code = out.status.code().expect("rvl exited");
+    let doc = doc
+        .as_ref()
+        .unwrap_or_else(|| panic!("no --out document:\n{all}"));
+    assert_eq!(doc["exit"], code, "--out exit vs process exit:\n{all}");
+    code
+}
+
+/// One row of the table: the files committed first, the files staged, the
+/// scan's flags, and what the verdict line must and must not carry.
+struct Case {
+    name: &'static str,
+    base: &'static [(&'static str, &'static str)],
+    staged: &'static [(&'static str, &'static str)],
+    flags: &'static [&'static str],
+    has: &'static str,
+    has_not: &'static [&'static str],
+}
+
+const NOT_INSTALLED: &str = "C# not checked: helper not installed";
+
+const CASES: &[Case] = &[
+    Case {
+        name: "1: hook, Python only",
+        base: &[("a.py", PY_BOUNDED_PUT)],
+        staged: &[("b.py", PY_BOUNDED_PUT)],
+        flags: PRE_COMMIT,
+        has: "commit clean",
+        has_not: &["C#"],
+    },
+    Case {
+        name: "2: hook, C# committed, Python staged",
+        base: &[
+            ("a.py", PY_BOUNDED_PUT),
+            ("L.csproj", CSPROJ),
+            ("Main.cs", CS_MAIN),
+        ],
+        staged: &[("b.py", PY_BOUNDED_PUT)],
+        flags: PRE_COMMIT,
+        has: "commit clean",
+        has_not: &["C#"],
+    },
+    Case {
+        name: "3: hook, Python and C# staged",
+        base: &[("a.py", PY_BOUNDED_PUT), ("L.csproj", CSPROJ)],
+        staged: &[("b.py", PY_BOUNDED_PUT), ("Main.cs", CS_MAIN)],
+        flags: PRE_COMMIT,
+        has: NOT_INSTALLED,
+        has_not: &["NOT CLEAN", "clean"],
+    },
+    Case {
+        name: "4: hook, C# alone staged",
+        base: &[("a.py", PY_BOUNDED_PUT), ("L.csproj", CSPROJ)],
+        staged: &[("Main.cs", CS_MAIN)],
+        flags: PRE_COMMIT,
+        has: NOT_INSTALLED,
+        has_not: &["NOT CLEAN", "rvl scan .", "retriever failed"],
+    },
+    Case {
+        name: "5: full scan, Python only",
+        base: &[("a.py", PY_BOUNDED_PUT)],
+        staged: &[],
+        flags: &[],
+        has: "commit clean",
+        has_not: &["C#"],
+    },
+    Case {
+        name: "6: full scan, Python and C#",
+        base: &[
+            ("a.py", PY_BOUNDED_PUT),
+            ("L.csproj", CSPROJ),
+            ("Main.cs", CS_MAIN),
+        ],
+        staged: &[],
+        flags: &[],
+        has: NOT_INSTALLED,
+        has_not: &["NOT CLEAN", "clean"],
+    },
+    Case {
+        name: "7: full scan, C# only",
+        base: &[("L.csproj", CSPROJ), ("Main.cs", CS_MAIN)],
+        staged: &[],
+        flags: &[],
+        has: NOT_INSTALLED,
+        has_not: &["NOT CLEAN", "clean"],
+    },
+];
+
+#[cfg(unix)]
+#[test]
+fn a_helper_that_is_not_installed_never_blocks_and_is_named() {
+    for case in CASES {
+        let repo = NoHelper::new();
+        for (rel, body) in case.base {
+            repo.write(rel, body);
+        }
+        repo.commit_then_stage(case.staged);
+        let (out, doc) = repo.scan(case.flags);
+        let all = combined(&out);
+        assert_eq!(exit_of(&out, &doc, &all), 0, "{}:\n{all}", case.name);
+        assert!(
+            !String::from_utf8_lossy(&out.stderr).contains("error:"),
+            "{}:\n{all}",
+            case.name
+        );
+        let foot = verdict(&all);
+        assert!(foot.contains(case.has), "{}: {foot}\n{all}", case.name);
+        for not in case.has_not {
+            assert!(!foot.contains(not), "{}: {foot}\n{all}", case.name);
+        }
+        if case.has == NOT_INSTALLED {
+            assert!(foot.starts_with('\u{26a0}'), "{}: {foot}", case.name);
+            assert!(
+                all.contains("C#: not installed") && all.contains(CSINDEX_INSTALL),
+                "{}: COVERAGE carries the install command:\n{all}",
+                case.name
+            );
+            assert!(
+                !all.contains("retriever failed"),
+                "{}: a missing helper did not fail:\n{all}",
+                case.name
+            );
+        }
+    }
+}
+
+/// Case 8: `--strict` still fails over a missing helper, and names the
+/// command that installs it.
+#[cfg(unix)]
+#[test]
+fn strict_still_fails_over_a_helper_that_is_not_installed() {
+    let repo = NoHelper::new();
+    repo.write("a.py", PY_BOUNDED_PUT);
+    repo.write("L.csproj", CSPROJ);
+    repo.write("Main.cs", CS_MAIN);
+    repo.commit_then_stage(&[]);
+    let (out, _) = repo.scan(&["--strict"]);
+    let all = combined(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(CSINDEX_INSTALL),
+        "{all}"
+    );
+}
+
+/// A failing helper stub for TypeScript: installed, and broken.
+fn failing_tsindex(repo: &NoHelper) -> PathBuf {
+    let ts = repo.dir.path().join("tsindex");
+    rvl_testgate::write_executable(
+        &ts,
+        "#!/bin/sh\necho 'tsindex: unexpected end of input' >&2\nexit 1\n",
+    );
+    ts
+}
+
+const TS_FETCH: &str = "export async function get(u: string) {\n  return await fetch(u);\n}\n";
+
+/// A helper that is installed and fails, for the only language of a staged
+/// change, keeps today's verdict: NOT CLEAN, exit 4.
+#[cfg(unix)]
+#[test]
+fn an_installed_helper_that_fails_still_blocks_a_change_nothing_read() {
+    let repo = NoHelper::new();
+    repo.write("a.py", PY_BOUNDED_PUT);
+    repo.commit_then_stage(&[("api.ts", TS_FETCH)]);
+    let ts = failing_tsindex(&repo);
+    let (out, doc) = repo.scan_with(PRE_COMMIT, Some(&ts));
+    let all = combined(&out);
+    assert_eq!(exit_of(&out, &doc, &all), 4, "{all}");
+    let foot = verdict(&all);
+    assert!(foot.contains("NOT CLEAN"), "{all}");
+    assert!(all.contains("TypeScript: retriever failed"), "{all}");
+    assert!(!all.contains("not checked: helper"), "{all}");
+}
+
+/// One language whose helper is not installed beside one whose helper fails:
+/// the failure decides the verdict and the exit, as before, and the missing
+/// one is still named as not installed.
+#[cfg(unix)]
+#[test]
+fn a_failure_beside_a_missing_helper_decides_and_both_are_named() {
+    // A hook scan of a change that is only those two languages: nothing read.
+    let repo = NoHelper::new();
+    repo.write("a.py", PY_BOUNDED_PUT);
+    repo.write("L.csproj", CSPROJ);
+    repo.commit_then_stage(&[("Main.cs", CS_MAIN), ("api.ts", TS_FETCH)]);
+    let ts = failing_tsindex(&repo);
+    let (out, doc) = repo.scan_with(PRE_COMMIT, Some(&ts));
+    let all = combined(&out);
+    assert_eq!(exit_of(&out, &doc, &all), 4, "{all}");
+    assert!(verdict(&all).contains("NOT CLEAN"), "{all}");
+    assert!(all.contains("TypeScript: retriever failed"), "{all}");
+    assert!(
+        all.contains("C#: not installed") && all.contains(CSINDEX_INSTALL),
+        "{all}"
+    );
+
+    // A full scan that read the Python: NOT CLEAN names the failure, and the
+    // missing helper is named beside it.
+    let repo = NoHelper::new();
+    repo.write("a.py", PY_BOUNDED_PUT);
+    repo.write("L.csproj", CSPROJ);
+    repo.write("Main.cs", CS_MAIN);
+    repo.write("tsconfig.json", "{\"compilerOptions\":{}}\n");
+    repo.write("api.ts", TS_FETCH);
+    repo.commit_then_stage(&[]);
+    let ts = failing_tsindex(&repo);
+    let (out, doc) = repo.scan_with(&[], Some(&ts));
+    let all = combined(&out);
+    assert_eq!(exit_of(&out, &doc, &all), 0, "fails open:\n{all}");
+    let foot = verdict(&all);
+    assert!(
+        foot.contains("NOT CLEAN \u{2014} TypeScript not scanned"),
+        "{foot}\n{all}"
+    );
+    assert!(foot.contains(NOT_INSTALLED), "{foot}\n{all}");
+    assert!(all.contains("C#: not installed"), "{all}");
+    let langs = doc.as_ref().unwrap()["coverage"].to_string();
+    assert!(langs.contains("not_installed"), "{langs}");
 }
