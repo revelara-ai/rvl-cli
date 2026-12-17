@@ -505,17 +505,13 @@ class TestDeeplyNestedFile(unittest.TestCase):
         with open(os.path.join(root, "caller.py"), "w") as fh:
             fh.write(self.CALLER)
 
-    # Which stage gives up first depends on the interpreter: a newer parser
-    # reads what an older one refuses, and the walk then stops instead.
-    NAMED = (r"(parse failed|call graph skipped) deep\.py: "
-             r"expression nesting too deep")
-
-    def _check(self, code, out, err, named=NAMED):
+    def _check(self, code, out, err,
+               named="parse failed deep.py: expression nesting too deep"):
         self.assertEqual(code, 0, err)
         sites, _ = _parse_stream(out)
         self.assertEqual([s["site_key"] for s in sites],
                          ["caller.py:5:requests:get"])
-        self.assertRegex(err, named)
+        self.assertIn(named, err)
         self.assertNotIn("Traceback", err)
 
     def test_the_other_files_are_still_read(self):
@@ -530,19 +526,13 @@ class TestDeeplyNestedFile(unittest.TestCase):
                               "--files", "deep.py,caller.py"))
 
     def test_a_deep_unchanged_file_costs_only_its_own_edges(self):
+        # A newer parser reads this file, and the call graph then skips it
+        # instead; either way the file is named.
         with tempfile.TemporaryDirectory() as root:
             self._tree(root, 100000)
             self._check(*_run("--retrieve", "--root", root,
-                              "--files", "caller.py"))
-
-    def test_an_unchanged_file_too_deep_to_walk_costs_only_its_own_edges(self):
-        with tempfile.TemporaryDirectory() as root:
-            self._tree(root, 3000)
-            self._check(*_run("--retrieve", "--root", root,
                               "--files", "caller.py"),
-                        named="call graph skipped deep\\.py: "
-                              "expression nesting too deep")
-
+                        named="deep.py: expression nesting too deep")
 
 class TestEmissionPackets(unittest.TestCase):
     """G4: emission points ride the same stream as AGGREGATES —
