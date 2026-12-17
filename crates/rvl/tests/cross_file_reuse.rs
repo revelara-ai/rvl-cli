@@ -69,6 +69,8 @@ enum Mode {
     PrePush,
     /// `rvl scan --incremental` with no hook flags.
     Plain,
+    /// `rvl scan` with no flags.
+    Full,
 }
 
 /// goindex built once from this tree for every test here, or `None` (with the
@@ -200,7 +202,7 @@ impl Repo {
                 self.git(&["add", "-A"]);
                 self.git(&["commit", "-q", "--allow-empty", "-m", "change"]);
             }
-            Mode::Plain => {}
+            Mode::Plain | Mode::Full => {}
         }
     }
 
@@ -221,11 +223,12 @@ impl Repo {
         let out_json = d.join("out.json");
         let mut c = Command::new(env!("CARGO_BIN_EXE_rvl"));
         c.current_dir(&self.root)
-            .args(["scan", ".", "--incremental"])
+            .args(["scan", "."])
             .args(match self.mode {
-                Mode::PreCommit => &["--changed-only", "--hook", "pre-commit"][..],
-                Mode::PrePush => &["--changed-only", "--hook", "pre-push"][..],
-                Mode::Plain => &[][..],
+                Mode::PreCommit => &["--incremental", "--changed-only", "--hook", "pre-commit"][..],
+                Mode::PrePush => &["--incremental", "--changed-only", "--hook", "pre-push"][..],
+                Mode::Plain => &["--incremental"][..],
+                Mode::Full => &[][..],
             })
             .arg("--specs-file")
             .arg(d.join("specs.json"))
@@ -338,6 +341,53 @@ fn python_pre_commit_sees_a_change_in_the_calling_file() {
 #[test]
 fn python_pre_push_sees_a_change_in_the_calling_file() {
     a_change_in_the_other_file_is_seen(&PYTHON, Mode::PrePush);
+}
+
+/// The other file loses its bound while a full scan reads the code: the
+/// commit scan after it gives the empty index's answer.
+#[cfg(unix)]
+#[test]
+fn a_change_during_a_full_scan_is_seen_by_the_next_commit_scan() {
+    use std::os::unix::fs::PermissionsExt;
+    let mut repo = Repo::new(&[&GO], true, Mode::Full);
+    let Some(goindex) = repo.goindex else {
+        return;
+    };
+    // The real helper, then the edit, once its answer holds call sites.
+    let d = repo.dir.path();
+    std::fs::write(d.join("unbounded.go"), GO.unbounded).unwrap();
+    let wrapper = d.join("goindex.sh");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\nout=$('{}' \"$@\") || exit $?\nprintf '%s\\n' \"$out\"\n\
+             case $out in *'\"site_key\"'*) cp '{}' '{}' ;; esac\n",
+            goindex.display(),
+            d.join("unbounded.go").display(),
+            repo.root.join(GO.other).display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    repo.goindex = Some(Box::leak(wrapper.into_boxed_path()));
+    let (all, code, _) = repo.scan("warm");
+    assert_eq!(code, Some(0), "full scan:\n{all}");
+    assert_eq!(
+        std::fs::read_to_string(repo.root.join(GO.other)).unwrap(),
+        GO.unbounded
+    );
+
+    repo.goindex = Some(goindex);
+    repo.mode = Mode::PreCommit;
+    repo.publish();
+    let (warm_all, warm_code, warm_findings) = repo.scan("warm");
+    let (cold_all, cold_code, cold_findings) = repo.scan("cold");
+    assert_eq!(cold_code, Some(3), "empty index:\n{cold_all}");
+    assert_eq!(
+        (warm_code, &warm_findings),
+        (cold_code, &cold_findings),
+        "warm:\n{warm_all}\nempty index:\n{cold_all}"
+    );
 }
 
 /// Nothing changed: every file is reused. Another file added or deleted:

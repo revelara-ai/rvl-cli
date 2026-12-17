@@ -5053,16 +5053,19 @@ fn run_scan(
             keyed_tier_skipped(tiers, specs_file),
         );
     }
+    // The index is built with the test-path skip in place (see the
+    // `--include-tests` guard in `run`), so a scan that lifted it does not
+    // seed one. Its fingerprint is taken before any source is read: an edit
+    // during the scan then makes the next pass's fingerprint differ.
+    let tree = (retrieved.is_none() && !include_tests)
+        .then(|| rvl_index::tree_fingerprint(path, &[index_dir, store.root()]));
     progress::step(&progress, "Retrieving call sites");
     let stream = resolve_packet_stream(retrieved, path, strict, include_tests, &limits)?;
     let budget_cut = retrieval_cut_by_budget(&limits, !stream.degraded.is_empty());
     let mut steps = budget::Steps::new(limits, hook);
     steps.ended("retrieving call sites");
-    // The index is built with the test-path skip in place (see the
-    // `--include-tests` guard in `run`), so a scan that lifted it does not
-    // seed one.
-    if !include_tests {
-        progress.suspend(|| seed_packet_index(index_dir, store.root(), path, &stream));
+    if let Some(tree) = tree {
+        progress.suspend(|| seed_packet_index(index_dir, path, tree, &stream));
     }
     progress::step(&progress, "Resolving findings");
     let (findings, mut items, sites, specs, server, empty_api_corpus, judgments, protective) =
@@ -6464,14 +6467,14 @@ fn open_pass_index(index_dir: &Path) -> anyhow::Result<rvl_index::PacketIndex> {
 /// files stay unindexed, or the next pass would reuse an emptiness nobody
 /// read. Each file is recorded the way `incremental_sites` records a
 /// retrieved one: its shard, a skipped test file as skipped, a partial parse
-/// as incomplete. Best effort: the index is a cache, so a busy or broken one
-/// is a note, never a failed scan.
-fn seed_packet_index(index_dir: &Path, cache_dir: &Path, root: &Path, stream: &RetrievedStream) {
+/// as incomplete. `tree` is the fingerprint taken before the scan read the
+/// code. Best effort: the index is a cache, so a busy or broken one is a
+/// note, never a failed scan.
+fn seed_packet_index(index_dir: &Path, root: &Path, tree: String, stream: &RetrievedStream) {
     if stream.seedable.is_empty() {
         return;
     }
     let seed = || -> anyhow::Result<usize> {
-        let tree = rvl_index::tree_fingerprint(root, &[index_dir, cache_dir]);
         let idx = open_packet_index(index_dir, rvl_index::DEFAULT_OPEN_TIMEOUT)?.with_tree(tree);
         let (sites, cfg, _) = rvl_core::parse_stream(&stream.text);
         let includes = includes_by_tu(&cfg);
