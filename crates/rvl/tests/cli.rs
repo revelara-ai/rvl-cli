@@ -676,40 +676,6 @@ fn scan_without_retrieved_runs_the_go_helper() {
 /// With no `--retrieved` and no source under the target, the scan fails closed
 /// with guidance toward the escape hatch.
 #[test]
-fn scan_errors_with_guidance_when_a_needed_retriever_is_absent() {
-    // an earlier change, the decided rule: do not bundle the helpers, probe for them
-    // and error out when one is NEEDED and absent. A gate that cannot read a
-    // language the repo contains must not pass -- reporting "commit clean"
-    // there is a clean bill of health over a language nobody looked at.
-    let dir = tempfile::tempdir().unwrap();
-    let target = dir.path().join("gorepo");
-    std::fs::create_dir_all(&target).unwrap();
-    std::fs::write(target.join("go.mod"), "module x\n\ngo 1.22\n").unwrap();
-    std::fs::write(target.join("main.go"), "package main\n\nfunc main() {}\n").unwrap();
-    let out = bin()
-        .arg("scan")
-        .arg(&target)
-        .env("RVL_CACHE_DIR", dir.path().join("cache"))
-        .env_remove("RVL_GOINDEX")
-        .env("PATH", "/nonexistent")
-        .output()
-        .expect("failed to run rvl");
-    assert!(
-        !out.status.success(),
-        "a missing needed retriever must fail"
-    );
-    let stderr = String::from_utf8(out.stderr).unwrap();
-    assert!(
-        stderr.contains("no retriever for") && stderr.contains("Go"),
-        "the error must name the language: {stderr}"
-    );
-    assert!(
-        stderr.contains("RVL_ALLOW_MISSING_HELPERS"),
-        "and it must name the deliberate escape hatch: {stderr}"
-    );
-}
-
-#[test]
 fn an_empty_dir_no_longer_fails_for_having_no_source() {
     // Nothing is NEEDED here, so there is nothing to error about. A repository
     // of pure infrastructure is the real case this unblocks; an empty directory
@@ -5270,9 +5236,6 @@ fn scan_decides_rc057_coverage_tooling_from_a_repository() {
             .arg(&out_path)
             .env("RVL_CACHE_DIR", dir.path().join("cache"))
             .env("HOME", dir.path().join("home"))
-            // The Go sources need goindex for the call-site lanes; the
-            // structure lane under test does not.
-            .env("RVL_ALLOW_MISSING_HELPERS", "1")
             .output()
             .expect("failed to run rvl");
         assert!(

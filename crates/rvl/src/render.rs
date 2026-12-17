@@ -281,6 +281,11 @@ pub struct Coverage {
     /// `--changed-only` scan. The footer names them and refuses "clean"; the
     /// exit code still fails open.
     pub unread_langs: Vec<String>,
+    /// Languages in the same scope that went unread only because their
+    /// helper, or the toolchain it needs, is not installed. The footer names
+    /// them and points at the install command under COVERAGE; neither "clean"
+    /// nor NOT CLEAN, and the exit code is unchanged.
+    pub not_installed_langs: Vec<String>,
     /// Per-language outcome for every language SEEN, including the ones that
     /// ran cleanly and the ones nothing can read.
     pub lang_status: Vec<LangStatus>,
@@ -997,6 +1002,15 @@ pub fn render_ladder(
                     format!("  call-site lane INCOMPLETE \u{2014} no sites were scanned: {note}");
                 let _ = writeln!(o, "{}", paint(&line, "33", color));
             }
+            // Not "none in scope" over a language nobody read: its helper is
+            // not installed, and the line below names the install command.
+            None if !cov.not_installed_langs.is_empty() => {
+                let line = format!(
+                    "  no API call sites read \u{2014} {} not checked",
+                    cov.not_installed_langs.join(", ")
+                );
+                let _ = writeln!(o, "{}", paint(&line, "33", color));
+            }
             None => {
                 let line = "  no API call sites in scope \u{2014} nothing to resolve";
                 let _ = writeln!(o, "{}", paint(line, "2", color));
@@ -1239,6 +1253,7 @@ pub fn render_ladder(
                 || cov.budget_cut
                 || cov.blend_incomplete.is_some()
                 || !cov.unread_langs.is_empty()
+                || !cov.not_installed_langs.is_empty()
                 || cov.unread_files() > 0
             {
                 paint("\u{26a0}", "33", color)
@@ -1335,13 +1350,17 @@ pub fn render_ladder(
             );
         } else if !cov.unread_langs.is_empty() {
             // Some languages were read and one or more were not. Same
-            // fail-open posture as above: the line carries the gap.
+            // fail-open posture as above: the line carries the gap, and a
+            // language whose helper is not installed is still named as such.
+            let missing = not_installed_note(&cov.not_installed_langs)
+                .map(|n| format!("; {n}"))
+                .unwrap_or_default();
             let _ = writeln!(
                 o,
                 "{foot} \u{00b7} {}",
                 paint(
                     &format!(
-                        "NOT CLEAN \u{2014} {} not scanned (see COVERAGE); \
+                        "NOT CLEAN \u{2014} {} not scanned (see COVERAGE){missing}; \
                          {} allowed, rvl fails open",
                         cov.unread_langs.join(", "),
                         cov.operation.as_str()
@@ -1368,6 +1387,11 @@ pub fn render_ladder(
                     color
                 )
             );
+        } else if let Some(note) = not_installed_note(&cov.not_installed_langs) {
+            // Nothing failed: a helper is simply not installed. The line says
+            // which language went unchecked and where the install command is,
+            // and vouches for nothing.
+            let _ = writeln!(o, "{foot} \u{00b7} {}", paint(&note, "33", color));
         } else if let Some(why) = &cov.blend_incomplete {
             // Same fail-open posture as above: the agent being unavailable
             // must not block a commit, so the verdict line carries it.
@@ -1414,6 +1438,22 @@ pub fn render_ladder(
         );
     }
     o
+}
+
+/// The verdict clause for languages whose helper is not installed, or `None`
+/// when there are none.
+pub fn not_installed_note(langs: &[String]) -> Option<String> {
+    match langs.len() {
+        0 => None,
+        1 => Some(format!(
+            "{} not checked: helper not installed (install command under COVERAGE)",
+            langs[0]
+        )),
+        _ => Some(format!(
+            "{} not checked: helpers not installed (install commands under COVERAGE)",
+            langs.join(", ")
+        )),
+    }
 }
 
 /// It is EXPOSURE, not criticality -- reported as such so the reader is never
@@ -2175,6 +2215,66 @@ mod budget_cut_tests {
         );
         assert!(out.contains("rvl fails open"), "{out}");
         assert!(!out.contains("commit clean"), "{out}");
+    }
+
+    /// Languages whose helper is not installed are named on the verdict line,
+    /// one or several, with neither "clean" nor NOT CLEAN; the exit is unchanged.
+    #[test]
+    fn languages_without_a_helper_are_named_and_neither_clean_nor_not_clean() {
+        let one = Coverage {
+            resolved: 1,
+            total: 1,
+            not_installed_langs: vec!["C#".into()],
+            unread_fails: true,
+            ..Default::default()
+        };
+        assert!(!one.unread_exit());
+        let out = render_ladder(&[], one, None, "0.1s", false);
+        assert!(
+            out.contains(
+                "\u{26a0} 0 advisory \u{00b7} C# not checked: helper not installed \
+                 (install command under COVERAGE)"
+            ),
+            "{out}"
+        );
+        let two = Coverage {
+            resolved: 1,
+            total: 1,
+            not_installed_langs: vec!["C#".into(), "Java".into()],
+            ..Default::default()
+        };
+        let out = render_ladder(&[], two, None, "0.1s", false);
+        assert!(
+            out.contains(
+                "C#, Java not checked: helpers not installed (install commands under COVERAGE)"
+            ),
+            "{out}"
+        );
+        assert!(
+            !out.contains("NOT CLEAN") && !out.contains("clean"),
+            "{out}"
+        );
+    }
+
+    /// A failure beside a missing helper decides the verdict, and the missing
+    /// one is still named as not installed.
+    #[test]
+    fn a_failed_language_decides_and_the_missing_helper_is_still_named() {
+        let cov = Coverage {
+            resolved: 1,
+            total: 1,
+            unread_langs: vec!["TypeScript".into()],
+            not_installed_langs: vec!["C#".into()],
+            ..Default::default()
+        };
+        let out = render_ladder(&[], cov, None, "0.1s", false);
+        assert!(
+            out.contains(
+                "NOT CLEAN \u{2014} TypeScript not scanned (see COVERAGE); C# not checked: \
+                 helper not installed"
+            ),
+            "{out}"
+        );
     }
 
     /// A file a helper could not read keeps the verdict from saying clean,

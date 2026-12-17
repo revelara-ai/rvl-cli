@@ -364,6 +364,18 @@ A scan that read no code site because there was none to read prints
 assertion that closes the remaining gap, are in
 [Gating commits and CI](gating.md).
 
+A language whose helper, or the runtime that helper needs, is not installed
+is not a failed scan. The verdict line names it and says neither `commit
+clean` nor `NOT CLEAN`, and COVERAGE gives the command that installs it:
+
+```
+⚠ 0 advisory · C# not checked: helper not installed (install command under COVERAGE)
+```
+
+A missing helper does not change the exit code: a full scan and a hook scan
+both exit `0` unless a finding blocks. `--strict` still exits `1`. A helper
+that is installed and fails is still reported `NOT CLEAN`, as above.
+
 ### Time limits
 
 A helper that hangs cannot hang the scan. Two wall-clock limits bound every
