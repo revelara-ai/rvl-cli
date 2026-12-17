@@ -158,7 +158,7 @@ enum Cmd {
         #[arg(long)]
         color: Option<String>,
         /// Warm re-scan: reuse the persistent packet index and re-retrieve only
-        /// files whose content hash changed. Ignored when `--retrieved` is given.
+        /// files it no longer matches. Ignored when `--retrieved` is given.
         #[arg(long)]
         incremental: bool,
         /// Fail CLOSED when the scan budget is exhausted or a retriever errors
@@ -5053,16 +5053,19 @@ fn run_scan(
             keyed_tier_skipped(tiers, specs_file),
         );
     }
+    // The index is built with the test-path skip in place (see the
+    // `--include-tests` guard in `run`), so a scan that lifted it does not
+    // seed one. Its fingerprint is taken before any source is read: an edit
+    // during the scan then makes the next pass's fingerprint differ.
+    let tree = (retrieved.is_none() && !include_tests)
+        .then(|| rvl_index::tree_fingerprint(path, &[index_dir, store.root()]));
     progress::step(&progress, "Retrieving call sites");
     let stream = resolve_packet_stream(retrieved, path, strict, include_tests, &limits)?;
     let budget_cut = retrieval_cut_by_budget(&limits, !stream.degraded.is_empty());
     let mut steps = budget::Steps::new(limits, hook);
     steps.ended("retrieving call sites");
-    // The index is built with the test-path skip in place (see the
-    // `--include-tests` guard in `run`), so a scan that lifted it does not
-    // seed one.
-    if !include_tests {
-        progress.suspend(|| seed_packet_index(index_dir, path, &stream));
+    if let Some(tree) = tree {
+        progress.suspend(|| seed_packet_index(index_dir, path, tree, &stream));
     }
     progress::step(&progress, "Resolving findings");
     let (findings, mut items, sites, specs, server, empty_api_corpus, judgments, protective) =
@@ -5865,8 +5868,8 @@ struct IncrementalScan {
     reused_files: usize,
     retrieved_files: usize,
     degraded_note: Option<String>,
-    /// Repo-relative paths this pass RE-PARSED because their content hash
-    /// differed from the index — a retrieval fact, nothing more.
+    /// Repo-relative paths this pass RE-PARSED because the index held no
+    /// current entry for them — a retrieval fact, nothing more.
     ///
     /// DELIBERATELY NOT THE GATE'S CHANGED SET. It used to be, and
     /// that made `--changed-only` a function of cache state: a cold index has
@@ -5905,8 +5908,8 @@ struct IncrementalScan {
     /// whole request when retrieval was cut, or the files of a language whose
     /// helper degraded. Not indexed, so the next pass asks for them again.
     unread_files: Vec<String>,
-    /// Languages with a candidate this pass served from the index at its
-    /// current content hash: read by an earlier pass, so read for this one.
+    /// Languages with a candidate this pass served from a current index
+    /// entry: read by an earlier pass, so read for this one.
     indexed_langs: std::collections::BTreeSet<Lang>,
 }
 
@@ -6116,6 +6119,7 @@ where
 /// retrieved. See [`scoped_candidates`].
 fn incremental_scan_pass(
     index_dir: &std::path::Path,
+    cache_dir: &std::path::Path,
     path: &std::path::Path,
     strict: bool,
     limits: &budget::Limits,
@@ -6152,7 +6156,12 @@ fn incremental_scan_pass(
         return Ok(IncrementalScan::no_source());
     }
 
-    let index = progress.suspend(|| open_pass_index(index_dir))?;
+    // Taken before any file is read: an edit during the pass then makes the
+    // next pass's fingerprint differ, and its entries a miss.
+    let tree = rvl_index::tree_fingerprint(path, &[index_dir, cache_dir]);
+    let index = progress
+        .suspend(|| open_pass_index(index_dir))?
+        .with_tree(tree);
     let candidates = pass_candidates(&index, path, candidates, scope)?;
     let name = snapshot_name(path);
     let root = path.to_path_buf();
@@ -6337,8 +6346,8 @@ fn langs_of_paths(files: &[PathBuf]) -> std::collections::BTreeSet<Lang> {
 ///
 /// The DENOMINATOR is the code the scan was asked about (the changed set
 /// under `--changed-only`, else the repository): the languages this pass
-/// asked a helper for, plus those whose candidates came out of the index at
-/// their CURRENT content hash. Those were read by an earlier pass, which is a
+/// asked a helper for, plus those whose candidates came out of a CURRENT
+/// index entry. Those were read by an earlier pass, which is a
 /// real scan, not a gap. Counting only the re-parsed files made the same
 /// commit scan answer twice: a Go + Python change with no `go` read Python on
 /// the first run and exited 0, then reused Python on the second, saw only the
@@ -6458,14 +6467,15 @@ fn open_pass_index(index_dir: &Path) -> anyhow::Result<rvl_index::PacketIndex> {
 /// files stay unindexed, or the next pass would reuse an emptiness nobody
 /// read. Each file is recorded the way `incremental_sites` records a
 /// retrieved one: its shard, a skipped test file as skipped, a partial parse
-/// as incomplete. Best effort: the index is a cache, so a busy or broken one
-/// is a note, never a failed scan.
-fn seed_packet_index(index_dir: &Path, root: &Path, stream: &RetrievedStream) {
+/// as incomplete. `tree` is the fingerprint taken before the scan read the
+/// code. Best effort: the index is a cache, so a busy or broken one is a
+/// note, never a failed scan.
+fn seed_packet_index(index_dir: &Path, root: &Path, tree: String, stream: &RetrievedStream) {
     if stream.seedable.is_empty() {
         return;
     }
     let seed = || -> anyhow::Result<usize> {
-        let idx = open_packet_index(index_dir, rvl_index::DEFAULT_OPEN_TIMEOUT)?;
+        let idx = open_packet_index(index_dir, rvl_index::DEFAULT_OPEN_TIMEOUT)?.with_tree(tree);
         let (sites, cfg, _) = rvl_core::parse_stream(&stream.text);
         let includes = includes_by_tu(&cfg);
         let paths = |v: &[String]| -> std::collections::HashSet<String> {
@@ -6681,6 +6691,8 @@ fn run_index_build(
             .collect(),
         None => walk_source_files(&root),
     };
+    let tree = rvl_index::tree_fingerprint(&root, &[&cfg.index_dir, &cfg.cache_dir]);
+    let idx = idx.with_tree(tree);
     let candidates = with_header_dependents(&idx, candidates)?;
     anyhow::ensure!(
         !candidates.is_empty(),
@@ -6901,7 +6913,15 @@ fn run_scan_incremental(
     // `scoped_candidates`).
     let scope = retrieval_scope(&resolved, changed_only);
     progress::step(&progress, "Retrieving call sites");
-    let scan = incremental_scan_pass(index_dir, path, strict, &limits, scope.as_ref(), &progress)?;
+    let scan = incremental_scan_pass(
+        index_dir,
+        cache_dir,
+        path,
+        strict,
+        &limits,
+        scope.as_ref(),
+        &progress,
+    )?;
     let budget_cut = retrieval_cut_by_budget(
         &limits,
         scan.degraded_note.is_some() || !scan.lang_degraded.is_empty(),
@@ -7431,6 +7451,7 @@ fn run_report(
         // report is read-only and never blocks a workflow: fail-open (strict=false).
         let scan = incremental_scan_pass(
             index_dir,
+            store.root(),
             path,
             false,
             &budget::Limits::resolve(path, None, None, None),
@@ -11964,7 +11985,9 @@ mod tests {
         // Two sites at the SAME file:line, different client_type, must survive
         // put -> get -> plan_reload without collision.
         let dir = tempfile::tempdir().unwrap();
-        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb"))
+            .unwrap()
+            .with_tree("tree".into());
         let f = dir.path().join("x.go");
         std::fs::write(&f, "package x\n").unwrap();
         let h = rvl_index::hash_file(&f).unwrap();
@@ -11989,7 +12012,9 @@ mod tests {
     fn incremental_reuses_unchanged_and_retrieves_only_changed() {
         use std::cell::Cell;
         let dir = tempfile::tempdir().unwrap();
-        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb"))
+            .unwrap()
+            .with_tree("tree".into());
         let warm = dir.path().join("warm.go");
         let cold = dir.path().join("cold.go");
         std::fs::write(&warm, "package warm\n").unwrap();
@@ -12056,7 +12081,9 @@ mod tests {
     #[test]
     fn a_cut_hook_scan_reindexes_exactly_the_unread_files() {
         let dir = tempfile::tempdir().unwrap();
-        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb"))
+            .unwrap()
+            .with_tree("tree".into());
         let warm = dir.path().join("warm.go");
         std::fs::write(&warm, "package warm\n").unwrap();
         std::fs::write(dir.path().join("cold.go"), "package cold\n").unwrap();
@@ -12574,6 +12601,7 @@ mod tests {
 
         let scan = incremental_scan_pass(
             &dir.path().join("index"),
+            &dir.path().join("cache"),
             &repo,
             false,
             &budget::Limits::none(),
@@ -12696,7 +12724,7 @@ mod tests {
     }
 
     // The denominator is the DELTA, not the repository: files that did not
-    // change were served from the index at their current content hash, which
+    // change were served from a current index entry, which
     // is a real scan and must not be counted as a language that failed.
     #[test]
     fn the_attempted_language_count_comes_from_the_changed_files() {

@@ -82,7 +82,9 @@ fn index_returns_packets_only_for_a_matching_hash() {
 #[test]
 fn plan_reload_splits_on_content_hash() {
     let dir = tempfile::tempdir().unwrap();
-    let idx = PacketIndex::open(&dir.path().join("index.redb")).unwrap();
+    let idx = PacketIndex::open(&dir.path().join("index.redb"))
+        .unwrap()
+        .with_tree("t".into());
     let stable = write(dir.path(), "stable.go", "package a\n");
     let edited = write(dir.path(), "edited.go", "package b\n");
     let fresh = write(dir.path(), "fresh.go", "package c\n");
@@ -163,7 +165,9 @@ fn open_succeeds_when_the_holder_releases_during_the_wait() {
 #[test]
 fn a_skipped_test_file_is_flagged_and_reused_like_any_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let idx = PacketIndex::open(&dir.path().join("index.redb")).unwrap();
+    let idx = PacketIndex::open(&dir.path().join("index.redb"))
+        .unwrap()
+        .with_tree("t".into());
     let t = write(dir.path(), "test_a.py", "def test(): pass\n");
     let p = write(dir.path(), "a.py", "x = 1\n");
     let h_t = hash_file(&t).unwrap();
@@ -253,8 +257,8 @@ fn an_entry_written_before_the_incomplete_flag_is_retrieved_again() {
         files.to_vec(),
         "an entry with no record of its parse is not trusted"
     );
-    // A language that never reports an incomplete parse reuses it as before.
-    assert_eq!(idx.plan_reload(&files).unchanged, files.to_vec());
+    // Elsewhere it holds no repository fingerprint, so it is retrieved too.
+    assert_eq!(idx.plan_reload(&files).changed, files.to_vec());
     assert!(!idx.lookup(&tu, &h).unwrap().unwrap().parse_incomplete);
 }
 
@@ -263,7 +267,9 @@ fn an_entry_written_before_the_incomplete_flag_is_retrieved_again() {
 #[test]
 fn an_entry_goes_stale_when_a_recorded_dependency_changes() {
     let dir = tempfile::tempdir().unwrap();
-    let idx = PacketIndex::open(&dir.path().join("i.redb")).unwrap();
+    let idx = PacketIndex::open(&dir.path().join("i.redb"))
+        .unwrap()
+        .with_tree("t".into());
     let tu = write(dir.path(), "main.c", "#include \"api.h\"\n");
     let header = write(dir.path(), "api.h", "int f(void);\n");
     let h = hash_file(&tu).unwrap();
@@ -464,7 +470,7 @@ fn an_entry_written_under_a_newer_packet_schema_is_not_reused() {
 fn a_stale_stamped_entry_is_planned_for_retrieval_and_a_put_heals_it() {
     let dir = tempfile::tempdir().unwrap();
     let (index, f) = index_with_entry_stamped(dir.path(), None);
-    let idx = PacketIndex::open(&index).unwrap();
+    let idx = PacketIndex::open(&index).unwrap().with_tree("t".into());
 
     let first = idx.plan_reload(std::slice::from_ref(&f));
     assert_eq!((first.unchanged.len(), first.changed.len()), (0, 1));

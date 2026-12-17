@@ -1,5 +1,8 @@
 //! Incremental scan: a persistent per-repo packet index keyed by content
 //! hash, so a warm pre-commit scan re-retrieves only what actually changed.
+//! A file's own hash does not prove its packets current: they also hold facts
+//! from other files (a client built elsewhere, a caller elsewhere). See
+//! [`tree_fingerprint`].
 //!
 //! Two invariants shape this crate:
 //!
@@ -31,6 +34,42 @@ pub fn hash_bytes(bytes: &[u8]) -> String {
     blake3::hash(bytes).to_hex().to_string()
 }
 
+/// One hash over the metadata of every file the repository walk sees, sorted
+/// by path: its length and modification time (and on Unix its change time).
+/// No content is read, so it is cheap on a large tree. Any edit, addition or
+/// removal changes it. Directories in `skip` (rvl's own index and caches,
+/// which a pass writes to) are left out, or every pass would change it.
+pub fn tree_fingerprint(root: &Path, skip: &[&Path]) -> String {
+    let root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let skip: Vec<PathBuf> = skip.iter().filter_map(|d| d.canonicalize().ok()).collect();
+    let mut files: Vec<PathBuf> = rvl_core::walk::walker(&root)
+        .prune(move |d| skip.iter().any(|s| s == d))
+        .files()
+        .collect();
+    files.sort();
+    let mut h = blake3::Hasher::new();
+    for f in &files {
+        h.update(f.as_os_str().as_encoded_bytes());
+        h.update(&[0]);
+        let Ok(m) = std::fs::symlink_metadata(f) else {
+            h.update(b"?");
+            continue;
+        };
+        let mtime = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+        h.update(format!("{} {:?}", m.len(), mtime).as_bytes());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            h.update(format!(" {} {}", m.ctime(), m.ctime_nsec()).as_bytes());
+        }
+        h.update(&[0]);
+    }
+    h.finalize().to_hex().to_string()
+}
+
 /// Stable identity for one retrieved site. A location alone is ambiguous:
 /// the same file:line can yield several sites with different client types.
 pub fn site_key(site: &Site) -> String {
@@ -44,10 +83,12 @@ pub fn site_key(site: &Site) -> String {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ReloadPlan {
     /// Files whose content hash matches an index entry written under the
-    /// current packet contract: packets are reused.
+    /// current packet contract, with the rest of the repository as it was
+    /// then (see [`tree_fingerprint`]): packets are reused.
     pub unchanged: Vec<PathBuf>,
-    /// Files that must be re-retrieved (changed, new, never indexed, or
-    /// indexed under another packet contract version).
+    /// Files that must be re-retrieved (changed, new, never indexed,
+    /// indexed under another packet contract version, or indexed before
+    /// another file changed).
     pub changed: Vec<PathBuf>,
 }
 
@@ -62,6 +103,8 @@ pub trait Retriever {
 pub struct PacketIndex {
     db: redb::Database,
     rebuilt_from_old_format: bool,
+    /// The [`tree_fingerprint`] of this pass, stored on each entry it writes.
+    tree: Option<String>,
 }
 
 /// path -> JSON {hash, packet_schema, sites}. One table keeps the store
@@ -106,6 +149,12 @@ struct Entry {
     /// which is "unknown", not "none".
     #[serde(default)]
     deps: Option<Vec<(String, String)>>,
+    /// The [`tree_fingerprint`] of the pass that wrote this entry. Outside
+    /// C/C++, whose entries name their dependencies in `deps`, the entry is
+    /// reusable only under the same fingerprint. `None` on an entry written
+    /// without one, or before it was recorded, which is always a miss.
+    #[serde(default)]
+    tree: Option<String>,
 }
 
 /// Content hashes of dependency files, memoized for one pass. Many
@@ -255,6 +304,7 @@ impl PacketIndex {
         Ok(Self {
             db,
             rebuilt_from_old_format,
+            tree: None,
         })
     }
 
@@ -267,7 +317,15 @@ impl PacketIndex {
         Ok(Self {
             db: with_table(db)?,
             rebuilt_from_old_format: false,
+            tree: None,
         })
+    }
+
+    /// Stamp every entry this index writes with `tree`, and reuse only
+    /// entries stamped with it. See [`tree_fingerprint`].
+    pub fn with_tree(mut self, tree: String) -> Self {
+        self.tree = Some(tree);
+        self
     }
 
     /// Record the packets retrieved from `file` at content hash `hash`.
@@ -325,6 +383,7 @@ impl PacketIndex {
                 parse_incomplete: Some(parse_incomplete),
                 sites: sites.to_vec(),
                 deps: Some(deps),
+                tree: self.tree.clone(),
             },
         )
     }
@@ -342,6 +401,7 @@ impl PacketIndex {
                 parse_incomplete: Some(false),
                 sites: Vec::new(),
                 deps: Some(Vec::new()),
+                tree: self.tree.clone(),
             },
         )
     }
@@ -376,7 +436,9 @@ impl PacketIndex {
     /// was skipped as test material rather than scanned. `None` when the
     /// stored hash differs, a recorded dependency has changed since, or the
     /// entry was written under another packet contract version, so the
-    /// caller re-retrieves the file and overwrites the entry.
+    /// caller re-retrieves the file and overwrites the entry. It does not
+    /// compare the repository fingerprint, which depends on the language:
+    /// [`PacketIndex::plan_reload_with`] does.
     pub fn lookup(&self, file: &Path, hash: &str) -> anyhow::Result<Option<Indexed>> {
         Ok(self
             .entry(file)?
@@ -436,7 +498,8 @@ impl PacketIndex {
     }
 
     /// Hash-gate the candidate files: split into reusable and must-retrieve.
-    /// Unreadable files count as changed (fail toward doing the work).
+    /// Unreadable files count as changed (fail toward doing the work), and so
+    /// does every file once the repository fingerprint has moved.
     pub fn plan_reload(&self, files: &[PathBuf]) -> ReloadPlan {
         self.plan_reload_with(files, |_| false)
     }
@@ -447,7 +510,9 @@ impl PacketIndex {
     /// dependencies were recorded counts as changed: nothing says which
     /// headers it saw, so it is retrieved again, once. The same holds for an
     /// entry written before the incomplete-parse flag: nothing says whether
-    /// its packets are the whole answer.
+    /// its packets are the whole answer. Every other file is reusable only
+    /// under this index's repository fingerprint: its packets hold facts from
+    /// files nothing records.
     pub fn plan_reload_with(
         &self,
         files: &[PathBuf],
@@ -462,8 +527,9 @@ impl PacketIndex {
                     .ok()
                     .flatten()
                     .filter(|e| e.current_at(&h) && e.deps_fresh(&mut memo))
-                    .is_some_and(|e| {
-                        (e.deps.is_some() && e.parse_incomplete.is_some()) || !needs_deps(f)
+                    .is_some_and(|e| match needs_deps(f) {
+                        true => e.deps.is_some() && e.parse_incomplete.is_some(),
+                        false => e.tree.is_some() && e.tree == self.tree,
                     }),
                 Err(_) => false,
             };
@@ -589,16 +655,19 @@ mod tests {
     #[test]
     fn a_pre_dependency_entry_is_replanned_only_where_dependencies_matter() {
         let dir = tempfile::tempdir().unwrap();
-        let idx = PacketIndex::open(&dir.path().join("i.redb")).unwrap();
+        let idx = PacketIndex::open(&dir.path().join("i.redb"))
+            .unwrap()
+            .with_tree("t".into());
         let tu = dir.path().join("main.c");
         std::fs::write(&tu, "x\n").unwrap();
         let h = hash_file(&tu).unwrap();
         let files = std::slice::from_ref(&tu);
 
-        // Stamped with the current packet contract: an unstamped entry is a
-        // miss on that ground alone, which is not what this test is about.
+        // Stamped with the current packet contract and the index's tree: an
+        // entry without either is a miss on that ground alone, which is not
+        // what this test is about.
         let legacy: Entry = serde_json::from_str(&format!(
-            r#"{{"hash":"{h}","packet_schema":{PACKET_SCHEMA},"sites":[]}}"#
+            r#"{{"hash":"{h}","packet_schema":{PACKET_SCHEMA},"sites":[],"tree":"t"}}"#
         ))
         .unwrap();
         idx.put_entry(&tu, legacy).unwrap();
@@ -698,6 +767,28 @@ mod tests {
             .expect("a read-only directory cannot hold a new index");
         assert!(e.downcast_ref::<IndexBusy>().is_none(), "{e:#}");
         assert!(waited < timeout / 2, "waited {waited:?} before: {e:#}");
+    }
+
+    /// The fingerprint moves with any edit, addition or removal, and not with
+    /// a write under a skipped directory.
+    #[test]
+    fn the_tree_fingerprint_moves_with_any_file_but_a_skipped_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (root, index) = (dir.path(), dir.path().join("index"));
+        std::fs::create_dir_all(&index).unwrap();
+        std::fs::write(root.join("a.go"), "package a\n").unwrap();
+        let fp = || tree_fingerprint(root, &[&index]);
+        let first = fp();
+        assert_eq!(fp(), first);
+        std::fs::write(index.join("packets.redb"), "x").unwrap();
+        assert_eq!(fp(), first, "a skipped directory is not the repository");
+        std::fs::write(root.join("notes.txt"), "n\n").unwrap();
+        let added = fp();
+        assert_ne!(added, first);
+        std::fs::write(root.join("notes.txt"), "longer\n").unwrap();
+        assert_ne!(fp(), added);
+        std::fs::remove_file(root.join("notes.txt")).unwrap();
+        assert_ne!(fp(), added);
     }
 
     /// The in-memory index reuses nothing and leaves nothing on disk.

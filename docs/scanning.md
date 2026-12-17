@@ -432,8 +432,8 @@ The installed shim runs
 `rvl scan . --incremental --changed-only --hook <name>`:
 
 - pre-commit scans exactly your staged changes. It reuses the incremental
-  packet index and re-reads only files whose content hash changed, under
-  the scan's time limits.
+  packet index while nothing in the repository has changed, and otherwise
+  re-reads the staged files, under the scan's time limits.
 - pre-push scans the pushed range against a base ref. The base resolves
   through a chain (`--base`, `RVL_BASE_REF`, `GITHUB_BASE_REF`,
   `CI_MERGE_REQUEST_TARGET_BRANCH_NAME`, then `scanner.base_ref` in
