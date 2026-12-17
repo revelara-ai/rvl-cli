@@ -558,10 +558,11 @@ pub fn render_lang_status(cov: &Coverage, color: bool) -> String {
         );
         let _ = writeln!(o, "{}", paint(&line, "2", color));
     }
-    // Files parsed only partly: one line per language, in the
-    // warning color, because the counts above it are a floor for those
-    // files. Not repeated for a lane the roll-call already printed as
-    // partial, which says the same with its causes.
+    // Files parsed only partly, or not read at all: one line per language,
+    // in the warning color, because the counts above it are a floor for
+    // those files. An unread file is named, so the reader can find it. Not
+    // repeated for a lane the roll-call already printed as partial, which
+    // says the same with its causes.
     for p in cov.parse_incomplete.iter().filter(|p| p.count > 0) {
         let in_roll_call = cov
             .lang_status
@@ -570,13 +571,25 @@ pub fn render_lang_status(cov: &Coverage, color: bool) -> String {
         if in_roll_call {
             continue;
         }
-        let line = format!(
-            "  {}: {} file{} INCOMPLETE: parse errors (a header not found or an \
+        let line = if p.unread {
+            let one = p.count == 1;
+            format!(
+                "  {}: {} file{} NOT READ (could not be parsed); {} calls are not scanned: {}",
+                p.lang,
+                p.count,
+                if one { "" } else { "s" },
+                if one { "its" } else { "their" },
+                name_paths(&p.paths)
+            )
+        } else {
+            format!(
+                "  {}: {} file{} INCOMPLETE: parse errors (a header not found or an \
              undeclared identifier); calls clang could not build are not counted",
-            p.lang,
-            p.count,
-            if p.count == 1 { "" } else { "s" }
-        );
+                p.lang,
+                p.count,
+                if p.count == 1 { "" } else { "s" }
+            )
+        };
         let _ = writeln!(o, "{}", paint(&line, "33", color));
     }
     // A lane that scanned without its installed dependencies:
@@ -605,11 +618,34 @@ pub struct DependenciesUninstalled {
     pub count: usize,
 }
 
-/// How many of one language's files the helper parsed only partly.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// How many of one language's files the helper parsed only partly, or, when
+/// `unread`, could not read at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParseIncomplete {
     pub lang: String,
     pub count: usize,
+    /// The files behind the count, repo-relative.
+    pub paths: Vec<String>,
+    /// The files were not read at all, so none of their calls was scanned
+    /// and the verdict is not clean. A C/C++ unit with parse errors is read
+    /// in part and is not `unread`.
+    pub unread: bool,
+}
+
+/// Up to five of `paths`, then how many more: a COVERAGE line names the
+/// files without growing with the repository.
+fn name_paths(paths: &[String]) -> String {
+    const SHOWN: usize = 5;
+    let mut out = paths
+        .iter()
+        .take(SHOWN)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > SHOWN {
+        out.push_str(&format!(" and {} more", paths.len() - SHOWN));
+    }
+    out
 }
 
 /// How many test files one language's helper declined to read.
@@ -725,6 +761,15 @@ impl Coverage {
     /// "I could not look", never "I found nothing".
     pub fn nothing_scanned(&self) -> bool {
         self.total == 0 && self.degraded_note.is_some()
+    }
+
+    /// Files in the scan's scope that a helper could not read at all.
+    pub fn unread_files(&self) -> usize {
+        self.parse_incomplete
+            .iter()
+            .filter(|p| p.unread)
+            .map(|p| p.count)
+            .sum()
     }
 
     /// [`Coverage::nothing_scanned`] on a pass that refuses to fail open over
@@ -1194,6 +1239,7 @@ pub fn render_ladder(
                 || cov.budget_cut
                 || cov.blend_incomplete.is_some()
                 || !cov.unread_langs.is_empty()
+                || cov.unread_files() > 0
             {
                 paint("\u{26a0}", "33", color)
             } else {
@@ -1298,6 +1344,24 @@ pub fn render_ladder(
                         "NOT CLEAN \u{2014} {} not scanned (see COVERAGE); \
                          {} allowed, rvl fails open",
                         cov.unread_langs.join(", "),
+                        cov.operation.as_str()
+                    ),
+                    "33",
+                    color
+                )
+            );
+        } else if cov.unread_files() > 0 {
+            // A file in scope that could not be read: the rest was scanned,
+            // so the same fail-open posture as an unread language.
+            let n = cov.unread_files();
+            let _ = writeln!(
+                o,
+                "{foot} \u{00b7} {}",
+                paint(
+                    &format!(
+                        "NOT CLEAN \u{2014} {n} file{} not read (see COVERAGE); \
+                         {} allowed, rvl fails open",
+                        if n == 1 { "" } else { "s" },
                         cov.operation.as_str()
                     ),
                     "33",
@@ -2111,6 +2175,32 @@ mod budget_cut_tests {
         );
         assert!(out.contains("rvl fails open"), "{out}");
         assert!(!out.contains("commit clean"), "{out}");
+    }
+
+    /// A file a helper could not read keeps the verdict from saying clean,
+    /// and the scan still fails open. A C/C++ unit read in part does not.
+    #[test]
+    fn a_scan_with_an_unread_file_is_not_clean() {
+        let unread = |unread| Coverage {
+            resolved: 1,
+            total: 1,
+            parse_incomplete: vec![ParseIncomplete {
+                lang: "Python".into(),
+                count: 1,
+                paths: vec!["svc/broken.py".into()],
+                unread,
+            }],
+            ..Default::default()
+        };
+        let out = render_ladder(&[], unread(true), None, "0.1s", false);
+        assert!(
+            out.contains("\u{26a0} 0 advisory \u{00b7} NOT CLEAN \u{2014} 1 file not read"),
+            "{out}"
+        );
+        assert!(out.contains("rvl fails open"), "{out}");
+        assert!(!out.contains("commit clean"), "{out}");
+        let out = render_ladder(&[], unread(false), None, "0.1s", false);
+        assert!(out.contains("commit clean"), "{out}");
     }
 
     /// The full scan still fails open, but does not call the result clean.

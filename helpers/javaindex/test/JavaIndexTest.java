@@ -56,9 +56,12 @@ class JavaIndexTest {
                 "--name", "fx");
         List<Map<String, Object>> sites = new ArrayList<>();
         Map<String, Object> repoConfig = null;
+        Map<String, Object> stats = null;
         for (Map<String, Object> rec : all) {
             if ("repo_config".equals(rec.get("kind"))) {
                 repoConfig = rec;
+            } else if ("retrieval_stats".equals(rec.get("kind"))) {
+                stats = rec;
             } else {
                 sites.add(rec);
             }
@@ -66,6 +69,8 @@ class JavaIndexTest {
 
         // --- shared packet invariants ---
         check(repoConfig != null, "exactly one repo_config record rides the stream");
+        check(stats != null && new ArrayList<>().equals(stats.get("files_failed_paths")),
+                "the retrieval_stats record names no unread file on the fixture, got " + stats);
         Set<String> keys = new HashSet<>();
         for (Map<String, Object> s : sites) {
             check(((Long) s.get("packet_schema")) == 2L,
@@ -644,9 +649,33 @@ class JavaIndexTest {
             check(send != null && "Fetcher.java".equals(send.get("file_path")),
                     "beside the 200000-link chain, the call site of Fetcher.java is reported, got "
                             + siteKeys(sites));
+            check(List.of("Endless.java").equals(unreadOf(outErr[0])),
+                    "the retrieval_stats record names Endless.java, got " + unreadOf(outErr[0]));
+            // A run asked for the other file alone does not name it.
+            String[] fetcherOnly = runCapture("--retrieve", "--root", dir.toString(), "--name",
+                    "deep", "--files", "Fetcher.java");
+            check(List.of().equals(unreadOf(fetcherOnly[0])),
+                    "a --files run that leaves the deep file out names no unread file, got "
+                            + unreadOf(fetcherOnly[0]));
         } finally {
             deleteTree(dir);
         }
+    }
+
+    // unreadOf is the files_failed_paths of the retrieval_stats record in a
+    // captured stream, or null when the stream has no such record.
+    static Object unreadOf(String stream) {
+        for (String line : stream.split("\n")) {
+            if (line.trim().isEmpty()) {
+                continue;
+            }
+            @SuppressWarnings("unchecked")
+            Map<String, Object> rec = (Map<String, Object>) new Json(line).parse();
+            if ("retrieval_stats".equals(rec.get("kind"))) {
+                return rec.get("files_failed_paths");
+            }
+        }
+        return null;
     }
 
     // tryRetrieve is retrieve that counts a failed helper run as a failed

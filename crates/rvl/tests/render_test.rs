@@ -1306,6 +1306,7 @@ fn incompletely_parsed_files_are_reported_per_language_in_the_warning_color() {
     c.parse_incomplete = vec![ParseIncomplete {
         lang: "C/C++".into(),
         count: 1,
+        ..Default::default()
     }];
     let out = render_lang_status(&c, false);
     assert!(
@@ -1343,9 +1344,57 @@ fn the_incomplete_line_is_not_repeated_under_a_roll_call_that_says_it() {
     c.parse_incomplete = vec![ParseIncomplete {
         lang: "C/C++".into(),
         count: 1,
+        ..Default::default()
     }];
     let out = render_lang_status(&c, false);
     assert_eq!(out.matches("INCOMPLETE").count(), 1, "got: {out}");
+}
+
+#[test]
+fn a_file_a_helper_could_not_read_is_named_and_the_verdict_is_not_clean() {
+    let mut c = cov();
+    c.parse_incomplete = vec![ParseIncomplete {
+        lang: "Python".into(),
+        count: 1,
+        paths: vec!["svc/broken.py".into()],
+        unread: true,
+    }];
+    let out = render_lang_status(&c, false);
+    assert!(
+        out.contains(
+            "  Python: 1 file NOT READ (could not be parsed); its calls are not scanned: \
+             svc/broken.py"
+        ),
+        "got: {out}"
+    );
+    assert!(
+        !out.contains("clang"),
+        "the C/C++ cause is not the cause: {out}"
+    );
+    assert_eq!(c.unread_files(), 1);
+    // Five names at most, then how many more.
+    c.parse_incomplete[0].paths = (1..=7).map(|i| format!("m{i}.py")).collect();
+    c.parse_incomplete[0].count = 7;
+    assert!(
+        render_lang_status(&c, false).contains(
+            "7 files NOT READ (could not be parsed); their calls are not scanned: \
+             m1.py, m2.py, m3.py, m4.py, m5.py and 2 more"
+        ),
+        "{}",
+        render_lang_status(&c, false)
+    );
+}
+
+#[test]
+fn a_partly_parsed_c_file_does_not_make_the_verdict_not_clean() {
+    let mut c = cov();
+    c.parse_incomplete = vec![ParseIncomplete {
+        lang: "C/C++".into(),
+        count: 1,
+        paths: vec!["src/a.c".into()],
+        unread: false,
+    }];
+    assert_eq!(c.unread_files(), 0);
 }
 
 // --- the retrieval denominator ---

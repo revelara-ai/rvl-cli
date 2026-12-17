@@ -347,6 +347,13 @@ Install the dependencies and scan again to get the full resolution. A warm
 scan prints the line when it re-parses TypeScript in this pass; packets it
 reuses from the index keep the resolution they were retrieved with.
 
+A file rvl cannot read, such as a Python file with a syntax error, is named in
+COVERAGE and the scan is reported `NOT CLEAN`; `--strict` fails it.
+
+```
+  Python: 1 file NOT READ (could not be parsed); its calls are not scanned: svc/broken.py
+```
+
 Check the per-language roll-call: a lane that ran and read nothing is
 different from a lane with nothing to find. A helper that exits cleanly
 having emitted nothing is reported as a failed lane, the report prints
