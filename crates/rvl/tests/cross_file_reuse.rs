@@ -370,11 +370,20 @@ fn a_repeated_push_with_go_unreadable_gives_the_same_verdict() {
     if repo.goindex.is_none() {
         return;
     }
+    // A closed PATH of the tools the scan needs: `git` and `go` can share a
+    // directory, so dropping the directories that hold `go` can drop `git`.
+    let bin = repo.dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
     let path = std::env::var_os("PATH").unwrap_or_default();
-    let without_go: Vec<PathBuf> = std::env::split_paths(&path)
-        .filter(|d| !d.join("go").exists())
-        .collect();
-    repo.path = Some(std::env::join_paths(without_go).unwrap());
+    for tool in ["git", "sh", "python3"] {
+        let src = std::env::split_paths(&path)
+            .map(|d| d.join(tool))
+            .find(|c| c.is_file())
+            .unwrap_or_else(|| panic!("{tool} must exist to run this test"));
+        std::os::unix::fs::symlink(&src, bin.join(tool)).unwrap();
+    }
+    assert!(!bin.join("go").exists());
+    repo.path = Some(bin.into_os_string());
     let mut seen = Vec::new();
     for run in 1..=3 {
         let (all, code, _) = repo.scan("warm");
