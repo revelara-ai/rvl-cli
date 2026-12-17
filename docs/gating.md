@@ -240,9 +240,11 @@ chain: `--base`, `RVL_BASE_REF`, `GITHUB_BASE_REF`,
 
 `--strict` matters more than it looks. By default a scan fails open: when
 a retriever errors, the scan degrades to whatever it did read and exits `0`
-so a commit is not held hostage to a broken toolchain. A full scan's verdict line then
+so a commit is not held hostage to a broken toolchain. The verdict line then
 prints `NOT CLEAN` and names each language with production sources that went
-unread, never `commit clean`. That is the right
+unread, never `commit clean`. A commit or push scan does the same for the
+languages of the code it was asked about, so a change in one language is not
+marked by a helper of another that failed. That is the right
 default on a laptop and the wrong one on a build runner, where an image
 missing a language toolchain would otherwise produce a green gate forever.
 `--strict` turns that case into exit `1`.

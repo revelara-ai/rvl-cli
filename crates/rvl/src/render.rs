@@ -276,9 +276,10 @@ pub struct Coverage {
     /// and could not decide. These are languages it never got to look at, so
     /// the resolved/total ratio says nothing about them.
     pub degraded: Vec<DegradedLang>,
-    /// Languages with production sources that a full scan could not read
-    /// while others were read. The footer names them and refuses "clean"; the
-    /// exit code still fails open. Empty on the incremental path.
+    /// Languages with production sources that the scan could not read while
+    /// others were read: in the repository, or in the change on a
+    /// `--changed-only` scan. The footer names them and refuses "clean"; the
+    /// exit code still fails open.
     pub unread_langs: Vec<String>,
     /// Per-language outcome for every language SEEN, including the ones that
     /// ran cleanly and the ones nothing can read.

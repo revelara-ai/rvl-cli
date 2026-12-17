@@ -1635,6 +1635,32 @@ fn unread_production_langs(root: &Path, degraded: &[LangDegradation]) -> Vec<Str
     langs.iter().map(Lang::to_string).collect()
 }
 
+/// [`unread_production_langs`] for a scan asked about the changed files only:
+/// a degraded language counts when one changed production file is its source.
+/// A change in Python alone is not marked by a Go helper that failed.
+fn unread_changed_langs(
+    root: &Path,
+    changed: &[String],
+    degraded: &[LangDegradation],
+) -> Vec<String> {
+    let mut langs: Vec<Lang> = Vec::new();
+    for d in degraded {
+        let exts = language_source_exts(d.lang);
+        let touched = changed.iter().map(|f| normalize_rel(f)).any(|rel| {
+            Path::new(&rel)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| exts.contains(&e))
+                && rvl_core::scope_of(&rel) == rvl_core::ScopeClass::Runtime
+                && root.join(&rel).is_file()
+        });
+        if touched && !langs.contains(&d.lang) {
+            langs.push(d.lang);
+        }
+    }
+    langs.iter().map(Lang::to_string).collect()
+}
+
 /// The language a file is EVIDENCE for: a source file its helper reads, a
 /// C/C++ header, or a project file (the markers `detect_languages` knows).
 fn lang_evidenced_by(path: &Path) -> Option<Lang> {
@@ -5291,8 +5317,8 @@ fn render_scan_output(
     color: Option<&str>,
     start: std::time::Instant,
     degraded: &[LangDegradation],
-    // The degraded languages with production sources, on a full scan: the
-    // verdict line names them and does not say "clean".
+    // The degraded languages with production sources in the code the scan
+    // was asked about: the verdict line names them and does not say "clean".
     unread_langs: Vec<String>,
     // Every language seen and what happened to it.
     lang_status: Vec<render::LangStatus>,
@@ -7124,6 +7150,14 @@ fn run_scan_incremental(
     let (budget_cut, overran) = end_of_scan(&steps, budget_cut, limits.elapsed());
     refuse_overrun(strict, &limits, overran)?;
     let hook_cut = hook.is_some() && budget_cut;
+    // The verdict names a language it could not read, as a full scan's does,
+    // when that language has production code in what this scan was asked
+    // about: the change under --changed-only, else the repository.
+    let unread_langs = if changed_only {
+        unread_changed_langs(path, &changed_files, &scan.lang_degraded)
+    } else {
+        unread_production_langs(path, &scan.lang_degraded)
+    };
     progress.finish_and_clear();
     render_scan_output(
         state_path,
@@ -7143,8 +7177,7 @@ fn run_scan_incremental(
         color,
         start,
         &scan.lang_degraded,
-        // The hook path keeps its own verdicts over the changed code.
-        Vec::new(),
+        unread_langs,
         lang_status,
         Vec::new(),
         scan.degraded_note.clone(),
@@ -10689,6 +10722,32 @@ mod tests {
             kind,
             reason: "test".into(),
         }
+    }
+
+    #[test]
+    fn an_unread_language_counts_on_a_change_only_when_the_change_has_its_code() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("testdata")).unwrap();
+        for f in ["src/a.go", "src/b.py", "testdata/c.py"] {
+            std::fs::write(root.join(f), "x\n").unwrap();
+        }
+        let failed = [degraded(Lang::Python, DegradeKind::Failed)];
+        let changed = |files: &[&str]| files.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+        // A Go-only change is not marked by the Python helper.
+        assert!(unread_changed_langs(root, &changed(&["src/a.go"]), &failed).is_empty());
+        // Nor is a change whose Python is test material only.
+        assert!(
+            unread_changed_langs(root, &changed(&["src/a.go", "testdata/c.py"]), &failed)
+                .is_empty()
+        );
+        // A deleted file is not code the scan could read.
+        assert!(unread_changed_langs(root, &changed(&["src/gone.py"]), &failed).is_empty());
+        assert_eq!(
+            unread_changed_langs(root, &changed(&["src/a.go", "./src/b.py"]), &failed),
+            vec!["Python".to_string()]
+        );
     }
 
     #[test]
