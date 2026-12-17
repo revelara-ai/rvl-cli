@@ -552,6 +552,7 @@ class JavaIndexTest {
                 + "    }\n}\n";
         deepBesideNormal("Chain.java", chainSrc, fetcherSrc);
         deepBesideNormal("Concat.java", concatSrc, fetcherSrc);
+        tooDeepBesideNormal(fetcherSrc);
 
         // The fixture's own packets do not change when a deep file sits
         // beside it.
@@ -595,6 +596,53 @@ class JavaIndexTest {
             Map<String, Object> send = byTypeFunc(sites, "java.net.http.HttpClient", "send");
             check(send != null && "Fetcher.java".equals(send.get("file_path")),
                     "beside a deep " + deepName + ", the call site of Fetcher.java is reported, got "
+                            + siteKeys(sites));
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    // A 200000-link call chain is deeper than the helper reads: it is named
+    // on stderr and skipped, the run still succeeds, and the file beside it
+    // is reported.
+    static void tooDeepBesideNormal(String normalSrc) throws Exception {
+        StringBuilder chain = new StringBuilder("new StringBuilder()");
+        for (int i = 0; i < 200000; i++) {
+            chain.append(".append(1)");
+        }
+        String deepSrc = "package com.example.deep;\n\nclass Endless {\n"
+                + "    String build() {\n        return " + chain + ".toString();\n    }\n}\n";
+        Path dir = Files.createTempDirectory("javaindex-deep");
+        try {
+            Files.writeString(dir.resolve("Endless.java"), deepSrc);
+            Files.writeString(dir.resolve("Fetcher.java"), normalSrc);
+            String[] outErr;
+            try {
+                outErr = runCapture("--retrieve", "--root", dir.toString(), "--name", "deep");
+            } catch (AssertionError e) {
+                String msg = e.getMessage();
+                check(false, "beside a 200000-link chain the helper exits 0, got "
+                        + (msg.length() > 400 ? msg.substring(0, 400) + "..." : msg));
+                return;
+            }
+            check(outErr[1].contains("parse failed Endless.java: expression nesting too deep"),
+                    "the 200000-link chain is named on stderr, got "
+                            + (outErr[1].length() > 400 ? outErr[1].substring(0, 400) + "..."
+                                    : outErr[1]));
+            List<Map<String, Object>> sites = new ArrayList<>();
+            for (String line : outErr[0].split("\n")) {
+                if (line.trim().isEmpty()) {
+                    continue;
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> rec = (Map<String, Object>) new Json(line).parse();
+                if (!rec.containsKey("kind")) {
+                    sites.add(rec);
+                }
+            }
+            Map<String, Object> send = byTypeFunc(sites, "java.net.http.HttpClient", "send");
+            check(send != null && "Fetcher.java".equals(send.get("file_path")),
+                    "beside the 200000-link chain, the call site of Fetcher.java is reported, got "
                             + siteKeys(sites));
         } finally {
             deleteTree(dir);
@@ -780,6 +828,12 @@ class JavaIndexTest {
     // --- subprocess plumbing ---
 
     static String run(String... helperArgs) throws Exception {
+        return runCapture(helperArgs)[0];
+    }
+
+    // runCapture is run that also returns what the helper wrote to stderr:
+    // {stdout, stderr}.
+    static String[] runCapture(String... helperArgs) throws Exception {
         List<String> cmd = new ArrayList<>();
         cmd.add(System.getProperty("java.home") + "/bin/java");
         cmd.add("javaindex.java");
@@ -802,7 +856,8 @@ class JavaIndexTest {
                 throw new AssertionError("helper exited " + code + ": "
                         + new String(Files.readAllBytes(errFile), StandardCharsets.UTF_8));
             }
-            return out.toString(StandardCharsets.UTF_8.name());
+            return new String[] {out.toString(StandardCharsets.UTF_8.name()),
+                    new String(Files.readAllBytes(errFile), StandardCharsets.UTF_8)};
         } finally {
             Files.deleteIfExists(errFile);
         }

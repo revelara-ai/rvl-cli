@@ -392,9 +392,9 @@ class JavaIndex {
     // Stack size of the thread that does the work. javac's attribution and
     // the scanners below recurse once per level of an expression, so a long
     // call chain or string concatenation needs far more stack than the
-    // default thread has. The memory is reserved, and only the depth that is
-    // used is committed.
-    static final long WORKER_STACK_BYTES = 1L << 30;
+    // default thread has. 64 MiB reads a call chain of 50000 links; a file
+    // deeper than that is named and skipped.
+    static final long WORKER_STACK_BYTES = 64L << 20;
 
     public static void main(String[] args) throws Exception {
         Throwable[] failure = new Throwable[1];
@@ -405,13 +405,7 @@ class JavaIndex {
                 failure[0] = t;
             }
         }, "main", WORKER_STACK_BYTES);
-        try {
-            worker.start();
-        } catch (OutOfMemoryError e) {
-            // No room to reserve that stack: work here, as before.
-            cli(args);
-            return;
-        }
+        worker.start();
         worker.join();
         // Rethrown on the main thread, so the exit code and the trace are
         // what they were when the work ran there.
