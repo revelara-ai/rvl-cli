@@ -2458,6 +2458,11 @@ fn run_helper(
             )
         })
         .flatten();
+    let java_heap = java_heap_arg(
+        helper.kind,
+        std::env::var("JAVA_TOOL_OPTIONS").ok().as_deref(),
+        std::env::var("JDK_JAVA_OPTIONS").ok().as_deref(),
+    );
     // Once per helper, not per batch: it walks the tree.
     let node_path = (helper.kind == HelperKind::NodeScript).then(|| node_path_for(root));
     let mut merged = String::new();
@@ -2482,14 +2487,8 @@ fn run_helper(
             batch,
             file_list.as_ref().map(FileList::path),
         );
-        let (program, args) = argv.split_first().expect("argv always has a program");
-        let mut cmd = std::process::Command::new(program);
-        if let Some(mb) = node_heap_mb {
-            // Ahead of the script: V8 reads its flags at startup, and anything
-            // after `tsindex.js` is the helper's argument, not node's.
-            cmd.arg(format!("--max-old-space-size={mb}"));
-        }
-        cmd.args(args);
+        let program = &argv[0];
+        let mut cmd = helper_command(&argv, node_heap_mb, java_heap);
         if let Some(node_path) = &node_path {
             cmd.env("NODE_PATH", node_path);
             if let Some(dir) = typescript_install_dir() {
@@ -2554,6 +2553,24 @@ fn run_helper(
     Ok(Ok(merged))
 }
 
+/// The command for a helper's `argv`, with the interpreter's heap limit
+/// ahead of the script: V8 and the JVM read their options at startup, and
+/// anything after `tsindex.js` or `javaindex.java` is the helper's argument.
+fn helper_command(
+    argv: &[String],
+    node_heap_mb: Option<u64>,
+    java_heap: Option<&str>,
+) -> std::process::Command {
+    let (program, args) = argv.split_first().expect("argv always has a program");
+    let mut cmd = std::process::Command::new(program);
+    if let Some(mb) = node_heap_mb {
+        cmd.arg(format!("--max-old-space-size={mb}"));
+    }
+    cmd.args(java_heap);
+    cmd.args(args);
+    cmd
+}
+
 /// Operator override for the heap limit a `node` helper runs under, in MB.
 /// `0` passes no limit at all and leaves node to its own default.
 const NODE_HEAP_ENV: &str = "RVL_NODE_MAX_OLD_SPACE_MB";
@@ -2592,6 +2609,34 @@ fn node_heap_limit_mb(
     physical_mb
         .map(|mb| (mb / 2).min(NODE_HEAP_CAP_MB))
         .filter(|mb| *mb > 0)
+}
+
+/// The heap limit a `java` helper runs under: half of the memory the JVM
+/// sees, which is the container's limit inside one. Java's own default is a
+/// quarter, too little for the analysis of a large tree.
+const JAVA_HEAP_ARG: &str = "-XX:MaxRAMPercentage=50";
+
+/// The JVM options that set a heap limit. An operator who sets one in
+/// `JAVA_TOOL_OPTIONS` or `JDK_JAVA_OPTIONS` meant it, and a command-line
+/// option would override it.
+const JAVA_HEAP_OPTIONS: [&str; 3] = ["-Xmx", "-XX:MaxHeapSize", "-XX:MaxRAMPercentage"];
+
+/// The option to start `kind` with ahead of its script: [`JAVA_HEAP_ARG`] for
+/// a Java source helper whose inherited options set no heap limit, else none.
+fn java_heap_arg(
+    kind: HelperKind,
+    java_tool_options: Option<&str>,
+    jdk_java_options: Option<&str>,
+) -> Option<&'static str> {
+    let sets_heap = |opts: Option<&str>| {
+        opts.unwrap_or("")
+            .split_whitespace()
+            .any(|o| JAVA_HEAP_OPTIONS.iter().any(|h| o.starts_with(h)))
+    };
+    (kind == HelperKind::JavaSource
+        && !sets_heap(java_tool_options)
+        && !sets_heap(jdk_java_options))
+    .then_some(JAVA_HEAP_ARG)
 }
 
 /// Physical memory of this host in MB, when the platform will say.
@@ -11773,6 +11818,79 @@ mod tests {
                 "--name",
                 "repo"
             ]
+        );
+    }
+
+    /// The args a helper of `kind` is started with when no JVM option is
+    /// inherited, after the program.
+    fn started_args(kind: HelperKind, path: &str) -> Vec<String> {
+        let helper = ResolvedHelper {
+            path: PathBuf::from(path),
+            kind,
+            source: "test".into(),
+        };
+        let argv = helper_argv(&helper, Path::new("/repo"), "repo", &[], None);
+        helper_command(&argv, None, java_heap_arg(kind, None, None))
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn java_helper_starts_with_the_heap_limit_ahead_of_the_script() {
+        let args = started_args(HelperKind::JavaSource, "/opt/javaindex.java");
+        assert_eq!(
+            args[..2],
+            [JAVA_HEAP_ARG, "/opt/javaindex.java"],
+            "{args:?}"
+        );
+        assert_eq!(
+            args.iter().filter(|a| a.as_str() == JAVA_HEAP_ARG).count(),
+            1,
+            "{args:?}"
+        );
+    }
+
+    #[test]
+    fn no_other_helper_gets_the_java_heap_limit() {
+        for (kind, path) in [
+            (HelperKind::Executable, "/opt/goindex"),
+            (HelperKind::PyScript, "/opt/pyindex.py"),
+            (HelperKind::NodeScript, "/opt/tsindex.js"),
+            (HelperKind::DotnetAssembly, "/opt/csindex.dll"),
+        ] {
+            assert_eq!(java_heap_arg(kind, None, None), None, "{kind:?}");
+            let args = started_args(kind, path);
+            assert!(
+                !args.iter().any(|a| a.starts_with("-XX:")),
+                "{kind:?}: {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_operator_heap_limit_for_java_is_left_alone() {
+        for set in ["-Xmx3g", "-XX:MaxHeapSize=3g", "-XX:MaxRAMPercentage=80"] {
+            let opts = format!("-Dfile.encoding=UTF-8 {set}");
+            assert_eq!(
+                java_heap_arg(HelperKind::JavaSource, Some(&opts), None),
+                None,
+                "JAVA_TOOL_OPTIONS={opts}"
+            );
+            assert_eq!(
+                java_heap_arg(HelperKind::JavaSource, None, Some(&opts)),
+                None,
+                "JDK_JAVA_OPTIONS={opts}"
+            );
+        }
+        // Options that set no heap limit do not switch it off.
+        assert_eq!(
+            java_heap_arg(
+                HelperKind::JavaSource,
+                Some("-Dfile.encoding=UTF-8"),
+                Some("-XX:+UseSerialGC")
+            ),
+            Some(JAVA_HEAP_ARG)
         );
     }
 
