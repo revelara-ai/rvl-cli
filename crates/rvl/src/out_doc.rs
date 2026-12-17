@@ -334,6 +334,11 @@ pub struct OutCoverage {
     /// Non-zero means the site counts are a floor for those
     /// files; the per-language split is in the COVERAGE block.
     pub parse_incomplete_files: usize,
+    /// The files in that count a retriever could not read at all,
+    /// repo-relative. Non-empty means the scan is not clean. Left out when
+    /// empty. Additive.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unread_files: Vec<String>,
     /// Workspaces scanned without their installed dependencies, summed
     /// across languages. Non-zero means those lanes resolved
     /// client types from import syntax; the per-language split is in the
@@ -468,6 +473,12 @@ pub fn build(
             proto_builders_skipped: coverage.proto_builders_skipped,
             test_files_skipped: coverage.test_files_skipped.iter().map(|t| t.count).sum(),
             parse_incomplete_files: coverage.parse_incomplete.iter().map(|p| p.count).sum(),
+            unread_files: coverage
+                .parse_incomplete
+                .iter()
+                .filter(|p| p.unread)
+                .flat_map(|p| p.paths.iter().cloned())
+                .collect(),
             dependency_trees_uninstalled: coverage
                 .dependencies_uninstalled
                 .iter()

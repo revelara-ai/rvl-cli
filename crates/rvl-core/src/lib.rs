@@ -818,8 +818,11 @@ pub struct RepoConfig {
     pub test_files_skipped_paths: Vec<String>,
     /// The repo-relative files whose parse raised errors, so the packets
     /// retrieved from them are a floor and not the whole answer.
-    /// Only cindex reports it, as `tus_incomplete_paths` on
-    /// its `retrieval_stats` record, which [`parse_stream`] collects here.
+    /// cindex reports the units it parsed only partly, as
+    /// `tus_incomplete_paths` on its `retrieval_stats` record; pyindex and
+    /// javaindex report the files they could not read at all, as
+    /// `files_failed_paths` on theirs. [`parse_stream`] collects both here;
+    /// the language of the path says which it is.
     /// The packet index flags each file, for the same reason it flags a
     /// skipped test file: a warm scan reuses the entry and has to say so.
     /// Concatenated by [`RepoConfig::absorb`]: a batch names the units it
@@ -1026,10 +1029,13 @@ pub fn parse_stream(text: &str) -> (Vec<Site>, RepoConfig, usize) {
                         .extend(paths.iter().filter_map(|p| p.as_str().map(String::from)));
                 }
                 // cindex names the units that parsed with errors on the same
-                // record.
-                if let Some(paths) = v.get("tus_incomplete_paths").and_then(|p| p.as_array()) {
-                    cfg.parse_incomplete_paths
-                        .extend(paths.iter().filter_map(|p| p.as_str().map(String::from)));
+                // record, and pyindex and javaindex the files they could not
+                // read.
+                for field in ["tus_incomplete_paths", "files_failed_paths"] {
+                    if let Some(paths) = v.get(field).and_then(|p| p.as_array()) {
+                        cfg.parse_incomplete_paths
+                            .extend(paths.iter().filter_map(|p| p.as_str().map(String::from)));
+                    }
                 }
             } else if kind == "tu_includes" {
                 if let Ok(edges) = serde_json::from_value::<TuIncludes>(v) {
@@ -1341,6 +1347,19 @@ mod tests {
         // Only the documented carrier is read, like the test-file skip.
         let other = r#"{"packet_schema":2,"kind":"repo_structure","snapshot_id":"x","tus_incomplete_paths":["x.c"]}"#;
         assert!(parse_stream(other).1.parse_incomplete_paths.is_empty());
+    }
+
+    /// pyindex and javaindex name the files they could not read on their own
+    /// `retrieval_stats` record, and the paths join the same list.
+    #[test]
+    fn files_a_helper_could_not_read_join_the_incomplete_paths() {
+        let py = r#"{"kind":"retrieval_stats","packet_schema":2,"snapshot_id":"x","lang":"python","files_total":2,"files_parsed":1,"files_failed":1,"files_failed_paths":["svc/broken.py"],"sites":0}"#;
+        let java = r#"{"kind":"retrieval_stats","packet_schema":2,"snapshot_id":"x","lang":"java","files_failed":1,"files_failed_paths":["src/Deep.java"]}"#;
+        let (_, cfg, _) = parse_stream(&format!("{py}\n{java}\n"));
+        assert_eq!(
+            cfg.parse_incomplete_paths,
+            vec!["svc/broken.py", "src/Deep.java"]
+        );
     }
 
     /// cindex writes one `tu_includes` record per parsed TU.

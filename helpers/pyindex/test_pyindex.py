@@ -476,11 +476,32 @@ class TestRetrievalStatsRecord(unittest.TestCase):
         with tempfile.TemporaryDirectory() as root:
             with open(os.path.join(root, "broken.py"), "w") as fh:
                 fh.write("def broken(:\n")
-            code, out, _ = self._run_root(root)
+            code, out, err = self._run_root(root)
             self.assertEqual(code, 2)
             rec = self._stats(out)
             self.assertEqual(rec["files_failed"], 1)
             self.assertEqual(rec["files_parsed"], 0)
+            # rvl quotes the last line as the reason the lane failed, so it
+            # names the file.
+            self.assertIn("(broken.py)", err.strip().splitlines()[-1])
+
+    def test_a_file_that_does_not_parse_is_named_on_the_record(self):
+        with tempfile.TemporaryDirectory() as root:
+            os.mkdir(os.path.join(root, "svc"))
+            with open(os.path.join(root, "svc", "broken.py"), "w") as fh:
+                fh.write("def broken(:\n")
+            with open(os.path.join(root, "svc", "fine.py"), "w") as fh:
+                fh.write("x = 1\n")
+            code, out, err = self._run_root(root)
+            self.assertEqual(code, 0, err)
+            rec = self._stats(out)
+            self.assertEqual(rec["files_failed"], 1)
+            self.assertEqual(rec["files_failed_paths"], ["svc/broken.py"])
+
+    def test_a_clean_tree_names_no_failed_file(self):
+        code, out, err = _run("--retrieve", "--root", FIXTURE_ROOT)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self._stats(out)["files_failed_paths"], [])
 
     def test_a_missing_root_is_an_error_not_an_empty_scan(self):
         code, _, err = _run("--retrieve", "--root", "/does/not/exist/anywhere")
@@ -506,13 +527,18 @@ class TestDeeplyNestedFile(unittest.TestCase):
             fh.write(self.CALLER)
 
     def _check(self, code, out, err,
-               named="parse failed deep.py: expression nesting too deep"):
+               named="parse failed deep.py: expression nesting too deep",
+               failed=("deep.py",)):
         self.assertEqual(code, 0, err)
-        sites, _ = _parse_stream(out)
+        sites, kinds = _parse_stream(out)
         self.assertEqual([s["site_key"] for s in sites],
                          ["caller.py:5:requests:get"])
         self.assertIn(named, err)
         self.assertNotIn("Traceback", err)
+        # The record names the file too, so rvl can: only a file this run
+        # was asked for.
+        stats = [r for r in kinds if r["kind"] == "retrieval_stats"]
+        self.assertEqual(stats[0]["files_failed_paths"], list(failed))
 
     def test_the_other_files_are_still_read(self):
         with tempfile.TemporaryDirectory() as root:
@@ -532,7 +558,8 @@ class TestDeeplyNestedFile(unittest.TestCase):
             self._tree(root, 100000)
             self._check(*_run("--retrieve", "--root", root,
                               "--files", "caller.py"),
-                        named="deep.py: expression nesting too deep")
+                        named="deep.py: expression nesting too deep",
+                        failed=())
 
 class TestEmissionPackets(unittest.TestCase):
     """G4: emission points ride the same stream as AGGREGATES —

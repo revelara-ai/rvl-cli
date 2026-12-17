@@ -99,10 +99,12 @@ parameters it reads by bare name).
 
 After the site packets, pyindex writes exactly one repo-scoped line,
 `{"packet_schema":2,"kind":"retrieval_stats","lang":"python","files_total":…,
-"files_parsed":…,"files_failed":…,"sites":…,"test_files_skipped":…,
-"test_files_skipped_paths":[…]}`, on every successful run, even one that
-found no sites: rvl's silent-zero guard keys on it to tell "ran and found
-nothing" from "never ran". `test_files_skipped` (v2, additive) is how many
+"files_parsed":…,"files_failed":…,"files_failed_paths":[…],"sites":…,
+"test_files_skipped":…,"test_files_skipped_paths":[…]}`, on every successful
+run, even one that found no sites: rvl's silent-zero guard keys on it to tell
+"ran and found nothing" from "never ran". `files_failed_paths` names the files
+the run could not read or parse (repo-relative), so rvl can name each in
+COVERAGE and not call the scan clean. `test_files_skipped` (v2, additive) is how many
 test files the run declined to read, and `test_files_skipped_paths` names
 them (repo-relative, in discovery order) so rvl's packet index can flag
 each one and a warm scan can report the repository-wide count; those files

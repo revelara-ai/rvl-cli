@@ -60,7 +60,8 @@ The run compiles the repo **without its dependency classpath**:
   honest, never fabricated.
 - A file whose expressions are nested too deep to scan is named on stderr
   (`parse failed <path>: expression nesting too deep`) and left out; the
-  other files are still read and reported.
+  other files are still read and reported. The `retrieval_stats` record
+  names it too, so rvl can.
 
 Documented abstention classes: wildcard type imports (`import okhttp3.*`)
 abstain rather than risk misattributing a same-package class; a
@@ -163,6 +164,14 @@ type whose **inline builder chain** sets at least one timeout-ish name
 the built type. Emitted even when empty. Detection limit (documented, the
 tsindex options-variable analog): only inline chains — a builder handed
 around as a variable is not traced.
+
+## The `retrieval_stats` record (one per run)
+
+After `repo_config`, one line
+`{"packet_schema":2,"kind":"retrieval_stats","lang":"java","files_failed":…,"files_failed_paths":[…]}`:
+the files this run could not read, repo-relative and sorted. A `--files` run
+names only the listed files. rvl names each in COVERAGE and does not call the
+scan clean.
 
 ## Tests
 

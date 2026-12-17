@@ -2685,6 +2685,7 @@ def discover(root, files_arg, listed=None):
 def run_retrieve(root, snapshot, files_arg, include_tests=False, listed=None):
     """Retrieve every discovered file. Returns (records, stats) where stats
     counts what was attempted: {"files_total", "files_parsed", "files_failed"}
+    and names the failed files in "files_failed_paths",
     plus "test_files_skipped", which is NOT in files_total: a skipped file was
     never attempted, and counting it would make a tests-only tree read as
     "every file failed to parse".
@@ -2697,7 +2698,11 @@ def run_retrieve(root, snapshot, files_arg, include_tests=False, listed=None):
     records = []
     graph = CallGraph()
     seen = set()
-    total = parsed = failed = 0
+    total = parsed = 0
+    # The files that could not be read or parsed, named like the skipped
+    # test files below: rvl prints them, and a scan that left one out is not
+    # clean.
+    failed = []
     # NAMED, not just counted: rvl's packet index flags each skipped file so
     # a warm scan can report the repository-wide number from reused entries.
     skipped = []
@@ -2709,7 +2714,7 @@ def run_retrieve(root, snapshot, files_arg, include_tests=False, listed=None):
         seen.add(file_path)
         got = retrieve_file(abs_path, file_path, snapshot, graph)
         if got is None:
-            failed += 1
+            failed.append(file_path)
             continue
         parsed += 1
         records.extend(got)
@@ -2738,10 +2743,21 @@ def run_retrieve(root, snapshot, files_arg, include_tests=False, listed=None):
     return records, {
         "files_total": total,
         "files_parsed": parsed,
-        "files_failed": failed,
+        "files_failed": len(failed),
+        "files_failed_paths": failed,
         "test_files_skipped": len(skipped),
         "test_files_skipped_paths": skipped,
     }
+
+
+def name_paths(paths, limit=5):
+    """Up to `limit` of `paths`, then how many more: rvl quotes this line as
+    the reason a lane failed, so it names the files without growing with the
+    repository."""
+    shown = ", ".join(paths[:limit])
+    if len(paths) > limit:
+        shown += " and {} more".format(len(paths) - limit)
+    return shown
 
 
 def emit_stats(snapshot, stats, n_sites, out=sys.stdout):
@@ -2767,6 +2783,7 @@ def emit_stats(snapshot, stats, n_sites, out=sys.stdout):
         "files_total": stats["files_total"],
         "files_parsed": stats["files_parsed"],
         "files_failed": stats["files_failed"],
+        "files_failed_paths": stats["files_failed_paths"],
         "sites": n_sites,
         "test_files_skipped": stats["test_files_skipped"],
         "test_files_skipped_paths": stats["test_files_skipped_paths"],
@@ -2862,8 +2879,10 @@ def main(argv=None):
                   .format(root), file=sys.stderr)
             return 2
         if stats["files_total"] > 0 and stats["files_parsed"] == 0:
-            print("pyindex: every discovered file failed to read or parse; "
-                  "no Python source was retrieved", file=sys.stderr)
+            print("pyindex: every discovered file failed to read or parse "
+                  "({}); no Python source was retrieved"
+                  .format(name_paths(stats["files_failed_paths"])),
+                  file=sys.stderr)
             return 2
         return 0
 

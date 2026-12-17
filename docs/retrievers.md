@@ -617,6 +617,11 @@ includes changes. A full `rvl scan` (without `--incremental`) parses every
 unit and shows the current state. An index entry for a C or C++ file that
 was written before the flag existed is parsed again one time.
 
+`pyindex` and `javaindex` name, on their `retrieval_stats` record, the files
+they could not read at all (`files_failed_paths`). They take the same path:
+the packet index flags each one, COVERAGE prints `Python: 1 file NOT READ
+...` with the file names, and the verdict line says `NOT CLEAN`.
+
 `tsindex` also reports, on the same `repo_config` record, the workspaces
 that declare dependencies with no installed tree
 (`dependency_trees_uninstalled`, with the directories beside it as

@@ -2820,18 +2820,58 @@ fn helper_degrade_reason(
     }
 }
 
-/// The files one stream's helper parsed only partly, as a COVERAGE row for
-/// `lang`. Empty when the helper named none. The roll-call
+/// The files one stream's helper parsed only partly or could not read, as
+/// COVERAGE rows: one for `lang`, or, for a stream of no known language, one
+/// per language of the paths. Empty when the helper named none. The roll-call
 /// note below says WHY from the same record; this is the count the `--out`
 /// document carries, the same on the full and the incremental path.
-fn parse_incomplete_of(lang: &str, cfg: &rvl_core::RepoConfig) -> Vec<render::ParseIncomplete> {
-    match cfg.parse_incomplete_paths.len() {
-        0 => Vec::new(),
-        count => vec![render::ParseIncomplete {
-            lang: lang.to_string(),
-            count,
-        }],
+fn parse_incomplete_of(
+    lang: Option<Lang>,
+    cfg: &rvl_core::RepoConfig,
+) -> Vec<render::ParseIncomplete> {
+    let mut by_lang: std::collections::BTreeMap<Option<Lang>, Vec<String>> = Default::default();
+    for p in &cfg.parse_incomplete_paths {
+        let l = lang.or_else(|| lang_of_path(Path::new(p)));
+        by_lang.entry(l).or_default().push(p.clone());
     }
+    by_lang
+        .into_iter()
+        .map(|(l, paths)| parse_incomplete_row(l, paths))
+        .collect()
+}
+
+/// One language's COVERAGE row for the files it parsed only partly or could
+/// not read. Only cindex reads a file in part; every other helper names a
+/// file it could not read at all, which keeps the verdict from saying clean.
+fn parse_incomplete_row(lang: Option<Lang>, mut paths: Vec<String>) -> render::ParseIncomplete {
+    paths.sort();
+    render::ParseIncomplete {
+        lang: lang.map_or_else(|| "retrieved stream".to_string(), |l| l.to_string()),
+        count: paths.len(),
+        unread: lang.is_some_and(|l| l != Lang::CCpp),
+        paths,
+    }
+}
+
+/// `--strict` asks for a whole answer or none, so a file in scope that a
+/// helper could not read fails the scan, as a degraded language does.
+fn refuse_unread_files(strict: bool, rows: &[render::ParseIncomplete]) -> anyhow::Result<()> {
+    let unread: Vec<&String> = rows
+        .iter()
+        .filter(|p| p.unread)
+        .flat_map(|p| &p.paths)
+        .collect();
+    anyhow::ensure!(
+        !strict || unread.is_empty(),
+        "--strict: {} file(s) could not be read: {}. Re-run without --strict to scan the rest.",
+        unread.len(),
+        unread
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    Ok(())
 }
 
 /// Did the helper parse some of its units only PARTLY? Read off the
@@ -3376,7 +3416,7 @@ fn resolve_packet_stream(
         // is named for what it is.
         let cfg = rvl_core::parse_stream(&text).1;
         let dependencies_uninstalled = dependencies_uninstalled_of("retrieved stream", &cfg);
-        let parse_incomplete = parse_incomplete_of("retrieved stream", &cfg);
+        let parse_incomplete = parse_incomplete_of(None, &cfg);
         let test_files_skipped = match cfg.test_files_skipped {
             0 => Vec::new(),
             count => vec![render::TestFilesSkipped {
@@ -3586,7 +3626,7 @@ fn resolve_packet_stream(
                 dependencies_uninstalled
                     .extend(dependencies_uninstalled_of(&lang.to_string(), &cfg));
                 retrieval.extend(cfg.retrieval.clone());
-                parse_incomplete.extend(parse_incomplete_of(&lang.to_string(), &cfg));
+                parse_incomplete.extend(parse_incomplete_of(Some(lang), &cfg));
                 let held_back = listed.map(|l| l.tests).unwrap_or_default();
                 let skipped = cfg.test_files_skipped + held_back.len();
                 tests_not_listed.extend(held_back);
@@ -3656,6 +3696,7 @@ fn resolve_packet_stream(
         });
     }
     let total_failure = retrieval_verdict(detected, &degraded, strict)?;
+    refuse_unread_files(strict, &parse_incomplete)?;
     Ok(RetrievedStream {
         text: combined,
         generated_skipped,
@@ -6015,10 +6056,13 @@ where
     // Likewise an entry flagged as parsed only partly: its
     // packets are reused, and it is counted, or the unit reads as a clean
     // parse on every pass after the one that parsed it.
-    let mut incompletes: std::collections::BTreeMap<Lang, usize> = Default::default();
+    let mut incompletes: std::collections::BTreeMap<Lang, Vec<String>> = Default::default();
     let mut count_incomplete = |f: &Path| {
         if let Some(lang) = lang_of_path(f) {
-            *incompletes.entry(lang).or_default() += 1;
+            incompletes
+                .entry(lang)
+                .or_default()
+                .push(repo_relative(root, f));
         }
     };
     for f in &plan.unchanged {
@@ -6141,10 +6185,7 @@ where
             .collect(),
         parse_incomplete: incompletes
             .into_iter()
-            .map(|(lang, count)| render::ParseIncomplete {
-                lang: lang.to_string(),
-                count,
-            })
+            .map(|(lang, paths)| parse_incomplete_row(Some(lang), paths))
             .collect(),
         dependencies_uninstalled: rr.dependencies_uninstalled,
         // This function is only reached with a candidate set in hand; the
@@ -6286,6 +6327,7 @@ fn incremental_scan_pass(
         .union(&scan.indexed_langs)
         .count();
     apply_retrieval_policy(&mut scan, attempted, strict)?;
+    refuse_unread_files(strict, &scan.parse_incomplete)?;
     Ok(scan)
 }
 

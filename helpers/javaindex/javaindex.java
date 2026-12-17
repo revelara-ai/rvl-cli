@@ -501,6 +501,10 @@ class JavaIndex {
         sb.setLength(0);
         writeJson(sb, ix.repoConfigRecord());
         sb.append('\n');
+        // The files this run could not read, on the record the other helpers
+        // name theirs on, so rvl can name them too.
+        writeJson(sb, ix.retrievalStatsRecord());
+        sb.append('\n');
         w.write(sb.toString());
         w.flush();
         System.err.println(snapshot + ": " + sites + " retrieved sites, "
@@ -553,6 +557,9 @@ class JavaIndex {
     // on a receiver of that type anywhere (built across ALL units in pass A,
     // so a --files reload carries the same type-level observations).
     final Map<String, TreeSet<String>> boundTypeMethods = new HashMap<>();
+    // The files left out for nesting too deep, among those whose packets this
+    // run emits: a --files run names only the files it was asked for.
+    final TreeSet<String> unread = new TreeSet<>();
 
     Trees trees;
     SourcePositions positions;
@@ -656,6 +663,7 @@ class JavaIndex {
             try {
                 scanner.scan(cu, null);
             } catch (StackOverflowError e) {
+                tooDeep.add(rel);
                 reportTooDeep(rel);
                 continue;
             }
@@ -664,6 +672,11 @@ class JavaIndex {
             out.addAll(scanner.misuseRecords());
             count += out.size();
             sink.accept(out);
+        }
+        for (String rel : tooDeep) {
+            if (only.isEmpty() || only.contains(rel)) {
+                unread.add(rel);
+            }
         }
         return count;
     }
@@ -692,6 +705,19 @@ class JavaIndex {
 
     static void reportTooDeep(String rel) {
         System.err.println("parse failed " + rel + ": expression nesting too deep");
+    }
+
+    // The retrieval_stats record: the files this run was asked for and could
+    // not read, repo-relative and sorted.
+    Map<String, Object> retrievalStatsRecord() {
+        Map<String, Object> rec = new LinkedHashMap<>();
+        rec.put("packet_schema", PACKET_SCHEMA);
+        rec.put("kind", "retrieval_stats");
+        rec.put("snapshot_id", snapshot);
+        rec.put("lang", "java");
+        rec.put("files_failed", unread.size());
+        rec.put("files_failed_paths", new ArrayList<>(unread));
+        return rec;
     }
 
     Map<String, Object> repoConfigRecord() {
