@@ -5905,6 +5905,9 @@ struct IncrementalScan {
     /// whole request when retrieval was cut, or the files of a language whose
     /// helper degraded. Not indexed, so the next pass asks for them again.
     unread_files: Vec<String>,
+    /// Languages with a candidate this pass served from the index at its
+    /// current content hash: read by an earlier pass, so read for this one.
+    indexed_langs: std::collections::BTreeSet<Lang>,
 }
 
 impl IncrementalScan {
@@ -5924,6 +5927,7 @@ impl IncrementalScan {
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: true,
             unread_files: Vec::new(),
+            indexed_langs: Default::default(),
         }
     }
 }
@@ -5953,6 +5957,7 @@ where
     // skipped test file is reused like any other (it has no packets) and
     // counted, so the COVERAGE line describes the repository, not the delta.
     let mut reused = Vec::new();
+    let mut indexed_langs = std::collections::BTreeSet::new();
     let mut test_skips: std::collections::BTreeMap<Lang, usize> = Default::default();
     let mut count_skip = |f: &Path| {
         if let Some(lang) = lang_of_path(f) {
@@ -5971,6 +5976,7 @@ where
     for f in &plan.unchanged {
         let h = rvl_index::hash_file(f)?;
         if let Some(cached) = index.planned(f, &h)? {
+            indexed_langs.extend(lang_of_path(f));
             if cached.test_skipped {
                 count_skip(f);
             }
@@ -6097,6 +6103,7 @@ where
         // no-source case short-circuits in `incremental_scan_pass`.
         no_supported_sources: false,
         unread_files,
+        indexed_langs,
     })
 }
 
@@ -6155,12 +6162,13 @@ fn incremental_scan_pass(
     // budget thread.
     let lang_degraded: std::sync::Arc<std::sync::Mutex<Vec<LangDegradation>>> = Default::default();
     let collector = std::sync::Arc::clone(&lang_degraded);
-    // How many languages this pass ASKED a helper for -- the denominator
+    // The languages this pass ASKED a helper for -- half the denominator
     // `retrieval_verdict` needs, recorded where the question is actually put.
     // Shared for the same reason `lang_degraded` is: the
     // closure is `FnOnce` and moves.
-    let attempted: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();
-    let attempted_w = std::sync::Arc::clone(&attempted);
+    let asked: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<Lang>>> =
+        Default::default();
+    let asked_w = std::sync::Arc::clone(&asked);
     // What the helpers said about the dependency trees they resolved against;
     // the retriever moves into the budget thread, so this is the handle that
     // outlives it.
@@ -6168,10 +6176,9 @@ fn incremental_scan_pass(
         Default::default();
     let bar = progress.clone();
     let mut scan = incremental_sites(&index, path, &candidates, move |changed| {
-        attempted_w.store(
-            langs_of_paths(changed).len(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        if let Ok(mut g) = asked_w.lock() {
+            *g = langs_of_paths(changed);
+        }
         // THE CHANGE IS READ WHOLE. This pass used to cap retrieval at 10 s
         // and fall back to the reused portion. A helper loads the whole
         // program before it filters to `--files`, so the cap measured helper
@@ -6215,11 +6222,16 @@ fn incremental_scan_pass(
     if let Ok(mut g) = lang_degraded.lock() {
         scan.lang_degraded = std::mem::take(&mut g);
     }
-    apply_retrieval_policy(
-        &mut scan,
-        attempted.load(std::sync::atomic::Ordering::Relaxed),
-        strict,
-    )?;
+    // The other half: a language whose candidates came out of the index at
+    // their current hash was read, by an earlier pass. Counting only the
+    // re-parsed files made a repeat of the same scan see just the language
+    // that failed, and call a scan that read code one that read none.
+    let attempted = asked
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .union(&scan.indexed_langs)
+        .count();
+    apply_retrieval_policy(&mut scan, attempted, strict)?;
     Ok(scan)
 }
 
@@ -6323,13 +6335,14 @@ fn langs_of_paths(files: &[PathBuf]) -> std::collections::BTreeSet<Lang> {
 /// passed, which gets noticed in seconds; this one passes commits that should
 /// have blocked, which is never noticed at all.
 ///
-/// The DENOMINATOR is the delta, not the repository. A language whose files
-/// did not change was not retrieved and did not fail -- its packets came out
-/// of the index keyed by the files' CURRENT content hash, which is a real
-/// scan, not a gap. Counting repo-wide languages here would report a Go+Python
-/// repo as fully degraded whenever a Python-only commit hit a missing
-/// `python3`, and calling a scan incomplete that was in fact complete is the
-/// false alarm that teaches people to ignore the word.
+/// The DENOMINATOR is the code the scan was asked about (the changed set
+/// under `--changed-only`, else the repository): the languages this pass
+/// asked a helper for, plus those whose candidates came out of the index at
+/// their CURRENT content hash. Those were read by an earlier pass, which is a
+/// real scan, not a gap. Counting only the re-parsed files made the same
+/// commit scan answer twice: a Go + Python change with no `go` read Python on
+/// the first run and exited 0, then reused Python on the second, saw only the
+/// failed Go, and exited 4.
 ///
 /// The note is APPENDED rather than assigned: `resolve_budgeted` may already
 /// have recorded a wall-budget degradation, and the two are independent facts
@@ -12605,6 +12618,7 @@ mod tests {
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: false,
             unread_files: Vec::new(),
+            indexed_langs: Default::default(),
         }
     }
 
