@@ -15,13 +15,16 @@ import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 
 class JavaIndexTest {
 
@@ -271,7 +274,7 @@ class JavaIndexTest {
                         + fullServiceKeys + " inc=" + incServiceKeys);
 
         // --- --file-list: the listed files are read, and no other ---
-        java.nio.file.Path list = Files.createTempFile("javaindex-list", "");
+        Path list = Files.createTempFile("javaindex-list", "");
         Files.write(list, "src/com/example/Service.java\0".getBytes(StandardCharsets.UTF_8));
         Set<String> listedFiles = new HashSet<>();
         try {
@@ -320,6 +323,7 @@ class JavaIndexTest {
         checkOverbroad(classicMisuse, "work", "java.lang.Exception", "1", 21L);
 
         unsizedConstructions();
+        deepExpressions(all);
 
         if (failures > 0) {
             System.err.println(failures + " assertion(s) FAILED");
@@ -520,6 +524,154 @@ class JavaIndexTest {
         check(typed, symbol + " carries " + typeMethod + " with how: type");
     }
 
+    // --- a file nested too deep for a default thread stack: a 5000-link call
+    // chain and a 5000-term concatenation. The other files are still read ---
+
+    static void deepExpressions(List<Map<String, Object>> fixture) throws Exception {
+        StringBuilder chain = new StringBuilder("new StringBuilder()");
+        StringBuilder concat = new StringBuilder("part");
+        for (int i = 0; i < 5000; i++) {
+            chain.append(".append(1)");
+            if (i > 0) {
+                concat.append(" + part");
+            }
+        }
+        String chainSrc = "package com.example.deep;\n\nclass Chain {\n"
+                + "    String build() {\n        return " + chain + ".toString();\n    }\n}\n";
+        String concatSrc = "package com.example.deep;\n\nclass Concat {\n"
+                + "    String join(String part) {\n        return " + concat + ";\n    }\n}\n";
+        String fetcherSrc = "package com.example.deep;\n\n"
+                + "import java.net.URI;\n"
+                + "import java.net.http.HttpClient;\n"
+                + "import java.net.http.HttpRequest;\n"
+                + "import java.net.http.HttpResponse;\n\n"
+                + "class Fetcher {\n"
+                + "    String fetch(HttpClient client) throws Exception {\n"
+                + "        HttpRequest req = HttpRequest.newBuilder(URI.create(\"https://orders.example.test/v1\")).build();\n"
+                + "        return client.send(req, HttpResponse.BodyHandlers.ofString()).body();\n"
+                + "    }\n}\n";
+        deepBesideNormal("Chain.java", chainSrc, fetcherSrc);
+        deepBesideNormal("Concat.java", concatSrc, fetcherSrc);
+        tooDeepBesideNormal(fetcherSrc);
+
+        // The fixture's own packets do not change when a deep file sits
+        // beside it.
+        Path dir = Files.createTempDirectory("javaindex-deep");
+        try {
+            Path from = Paths.get("testdata/fixture");
+            try (Stream<Path> walk = Files.walk(from)) {
+                for (Path f : (Iterable<Path>) walk::iterator) {
+                    Path to = dir.resolve(from.relativize(f).toString());
+                    if (Files.isDirectory(f)) {
+                        Files.createDirectories(to);
+                    } else {
+                        Files.copy(f, to);
+                    }
+                }
+            }
+            Files.createDirectories(dir.resolve("src/com/example/deep"));
+            Files.writeString(dir.resolve("src/com/example/deep/Chain.java"), chainSrc);
+            List<Map<String, Object>> beside = tryRetrieve("--retrieve", "--root", dir.toString(),
+                    "--name", "fx");
+            check(fixture.equals(beside), "the fixture's packets are the same with a deep file"
+                    + " beside it");
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    static void deepBesideNormal(String deepName, String deepSrc, String normalSrc)
+            throws Exception {
+        Path dir = Files.createTempDirectory("javaindex-deep");
+        try {
+            Files.writeString(dir.resolve(deepName), deepSrc);
+            Files.writeString(dir.resolve("Fetcher.java"), normalSrc);
+            List<Map<String, Object>> sites = new ArrayList<>();
+            for (Map<String, Object> rec : tryRetrieve("--retrieve", "--root", dir.toString(),
+                    "--name", "deep")) {
+                if (!rec.containsKey("kind")) {
+                    sites.add(rec);
+                }
+            }
+            Map<String, Object> send = byTypeFunc(sites, "java.net.http.HttpClient", "send");
+            check(send != null && "Fetcher.java".equals(send.get("file_path")),
+                    "beside a deep " + deepName + ", the call site of Fetcher.java is reported, got "
+                            + siteKeys(sites));
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    // A 200000-link call chain is deeper than the helper reads: it is named
+    // on stderr and skipped, the run still succeeds, and the file beside it
+    // is reported.
+    static void tooDeepBesideNormal(String normalSrc) throws Exception {
+        StringBuilder chain = new StringBuilder("new StringBuilder()");
+        for (int i = 0; i < 200000; i++) {
+            chain.append(".append(1)");
+        }
+        String deepSrc = "package com.example.deep;\n\nclass Endless {\n"
+                + "    String build() {\n        return " + chain + ".toString();\n    }\n}\n";
+        Path dir = Files.createTempDirectory("javaindex-deep");
+        try {
+            Files.writeString(dir.resolve("Endless.java"), deepSrc);
+            Files.writeString(dir.resolve("Fetcher.java"), normalSrc);
+            String[] outErr;
+            try {
+                outErr = runCapture("--retrieve", "--root", dir.toString(), "--name", "deep");
+            } catch (AssertionError e) {
+                String msg = e.getMessage();
+                check(false, "beside a 200000-link chain the helper exits 0, got "
+                        + (msg.length() > 400 ? msg.substring(0, 400) + "..." : msg));
+                return;
+            }
+            check(outErr[1].contains("parse failed Endless.java: expression nesting too deep"),
+                    "the 200000-link chain is named on stderr, got "
+                            + (outErr[1].length() > 400 ? outErr[1].substring(0, 400) + "..."
+                                    : outErr[1]));
+            List<Map<String, Object>> sites = new ArrayList<>();
+            for (String line : outErr[0].split("\n")) {
+                if (line.trim().isEmpty()) {
+                    continue;
+                }
+                @SuppressWarnings("unchecked")
+                Map<String, Object> rec = (Map<String, Object>) new Json(line).parse();
+                if (!rec.containsKey("kind")) {
+                    sites.add(rec);
+                }
+            }
+            Map<String, Object> send = byTypeFunc(sites, "java.net.http.HttpClient", "send");
+            check(send != null && "Fetcher.java".equals(send.get("file_path")),
+                    "beside the 200000-link chain, the call site of Fetcher.java is reported, got "
+                            + siteKeys(sites));
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    // tryRetrieve is retrieve that counts a failed helper run as a failed
+    // check, so the remaining checks still run.
+    static List<Map<String, Object>> tryRetrieve(String... helperArgs) throws Exception {
+        try {
+            return retrieve(helperArgs);
+        } catch (AssertionError e) {
+            String msg = e.getMessage();
+            check(false, msg.length() > 400 ? msg.substring(0, 400) + "..." : msg);
+            return new ArrayList<>();
+        }
+    }
+
+    static void deleteTree(Path dir) throws Exception {
+        try (Stream<Path> walk = Files.walk(dir)) {
+            List<Path> all = new ArrayList<>();
+            walk.forEach(all::add);
+            Collections.reverse(all);
+            for (Path p : all) {
+                Files.delete(p);
+            }
+        }
+    }
+
     // --- assertions and lookups ---
 
     static void check(boolean ok, String what) {
@@ -676,33 +828,39 @@ class JavaIndexTest {
     // --- subprocess plumbing ---
 
     static String run(String... helperArgs) throws Exception {
+        return runCapture(helperArgs)[0];
+    }
+
+    // runCapture is run that also returns what the helper wrote to stderr:
+    // {stdout, stderr}.
+    static String[] runCapture(String... helperArgs) throws Exception {
         List<String> cmd = new ArrayList<>();
         cmd.add(System.getProperty("java.home") + "/bin/java");
         cmd.add("javaindex.java");
         cmd.addAll(java.util.Arrays.asList(helperArgs));
-        Process p = new ProcessBuilder(cmd).start();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        try (InputStream is = p.getInputStream()) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = is.read(buf)) > 0) {
-                out.write(buf, 0, n);
+        // stderr goes to a file: a long trace there would fill the pipe and
+        // block the helper while this side waits on stdout.
+        Path errFile = Files.createTempFile("javaindex-stderr", ".txt");
+        try {
+            Process p = new ProcessBuilder(cmd).redirectError(errFile.toFile()).start();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            try (InputStream is = p.getInputStream()) {
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = is.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
             }
-        }
-        ByteArrayOutputStream err = new ByteArrayOutputStream();
-        try (InputStream es = p.getErrorStream()) {
-            byte[] buf = new byte[8192];
-            int n;
-            while ((n = es.read(buf)) > 0) {
-                err.write(buf, 0, n);
+            int code = p.waitFor();
+            if (code != 0) {
+                throw new AssertionError("helper exited " + code + ": "
+                        + new String(Files.readAllBytes(errFile), StandardCharsets.UTF_8));
             }
+            return new String[] {out.toString(StandardCharsets.UTF_8.name()),
+                    new String(Files.readAllBytes(errFile), StandardCharsets.UTF_8)};
+        } finally {
+            Files.deleteIfExists(errFile);
         }
-        int code = p.waitFor();
-        if (code != 0) {
-            throw new AssertionError("helper exited " + code + ": "
-                    + err.toString(StandardCharsets.UTF_8.name()));
-        }
-        return out.toString(StandardCharsets.UTF_8.name());
     }
 
     @SuppressWarnings("unchecked")
