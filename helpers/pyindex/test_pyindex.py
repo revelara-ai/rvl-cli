@@ -491,6 +491,46 @@ class TestRetrievalStatsRecord(unittest.TestCase):
         return _run("--retrieve", "--root", root)
 
 
+class TestDeeplyNestedFile(unittest.TestCase):
+    """A file nested deeper than the parser or a walk can follow is left
+    out and named; it does not stop the other files."""
+
+    CALLER = ("import requests\n\n\n"
+              "def fetch():\n"
+              "    return requests.get(\"https://api.example.test/items\")\n")
+
+    def _tree(self, root, terms):
+        with open(os.path.join(root, "deep.py"), "w") as fh:
+            fh.write("total = 0" + " + 1" * terms + "\n")
+        with open(os.path.join(root, "caller.py"), "w") as fh:
+            fh.write(self.CALLER)
+
+    def _check(self, code, out, err):
+        self.assertEqual(code, 0, err)
+        sites, _ = _parse_stream(out)
+        self.assertEqual([s["site_key"] for s in sites],
+                         ["caller.py:5:requests:get"])
+        self.assertIn("parse failed deep.py: expression nesting too deep", err)
+        self.assertNotIn("Traceback", err)
+
+    def test_the_other_files_are_still_read(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._tree(root, 5000)
+            self._check(*_run("--retrieve", "--root", root))
+
+    def test_the_same_when_the_deep_file_is_a_changed_file(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._tree(root, 5000)
+            self._check(*_run("--retrieve", "--root", root,
+                              "--files", "deep.py,caller.py"))
+
+    def test_a_deep_unchanged_file_costs_only_its_own_edges(self):
+        with tempfile.TemporaryDirectory() as root:
+            self._tree(root, 100000)
+            self._check(*_run("--retrieve", "--root", root,
+                              "--files", "caller.py"))
+
+
 class TestEmissionPackets(unittest.TestCase):
     """G4: emission points ride the same stream as AGGREGATES —
     one packet per (enclosing function, framework, category), never one per
