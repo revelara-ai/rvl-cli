@@ -290,6 +290,21 @@ class JavaIndexTest {
         check(listedFiles.equals(Set.of("src/com/example/Service.java")),
                 "--file-list reads only the listed file, got " + listedFiles);
 
+        // --- output order: each file's records together, the files in path
+        // order, then the one repo_config record ---
+        checkOrder(all, "full run");
+        checkOrder(onlyService, "--files");
+        Path pair = Files.createTempFile("javaindex-list", "");
+        // Listed out of order: the output still follows the paths.
+        Files.write(pair, "src/com/example/Web.java\0src/com/example/Service.java\0"
+                .getBytes(StandardCharsets.UTF_8));
+        try {
+            checkOrder(retrieve("--retrieve", "--root", "testdata/fixture", "--name", "fx",
+                    "--file-list", pair.toString()), "--file-list");
+        } finally {
+            Files.deleteIfExists(pair);
+        }
+
         // --- misuse shapes: overbroad_catch ---
         List<Map<String, Object>> misuse = new ArrayList<>();
         for (Map<String, Object> rec : retrieve("--retrieve", "--root",
@@ -673,6 +688,19 @@ class JavaIndexTest {
     }
 
     // --- assertions and lookups ---
+
+    static void checkOrder(List<Map<String, Object>> records, String run) {
+        check(!records.isEmpty()
+                && "repo_config".equals(records.get(records.size() - 1).get("kind")),
+                run + ": the repo_config record comes last");
+        String prev = "";
+        for (int i = 0; i + 1 < records.size(); i++) {
+            String path = (String) records.get(i).get("file_path");
+            check(path != null && path.compareTo(prev) >= 0,
+                    run + ": records follow the file paths, got " + path + " after " + prev);
+            prev = path == null ? prev : path;
+        }
+    }
 
     static void check(boolean ok, String what) {
         if (!ok) {
