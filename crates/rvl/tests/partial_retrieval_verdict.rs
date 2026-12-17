@@ -5,6 +5,10 @@
 //! read. The same repo with no Go printed NOT CLEAN. The verdict now names the
 //! unread language either way; the exit code still fails open, and `--strict`
 //! still exits 1. A language present only as test material does not count.
+//!
+//! A commit or push scan gives the same verdict over the code it was asked
+//! about: a staged Go + TypeScript change whose TypeScript went unread printed
+//! a check mark and "0 code sites scanned (none in scope)".
 
 use std::path::PathBuf;
 use std::process::Command;
@@ -62,6 +66,39 @@ impl Repo {
         );
         std::fs::write(dir.path().join("specs.json"), r#"{"apis":[],"configs":[]}"#).unwrap();
         Repo { dir, root }
+    }
+
+    /// Make the repo a git work tree: commit `seed` (and nothing else), then
+    /// stage every other file.
+    fn git_init(&self, seed: &[&str]) {
+        self.git(&["init", "-q", "-b", "main"]);
+        self.git(&["config", "user.email", "dev@example.invalid"]);
+        self.git(&["config", "user.name", "Dev"]);
+        self.git(&["config", "commit.gpgsign", "false"]);
+        for f in seed {
+            self.git(&["add", f]);
+        }
+        self.git(&["commit", "-q", "--allow-empty", "-m", "seed"]);
+        self.git(&["add", "-A"]);
+    }
+
+    fn git(&self, args: &[&str]) {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.root)
+            .args(args)
+            .env("HOME", self.dir.path().join("home"))
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    fn write(&self, rel: &str, body: &str) {
+        std::fs::write(self.root.join(rel), body).unwrap();
     }
 
     fn scan(&self, extra: &[&str]) -> std::process::Output {
@@ -132,4 +169,87 @@ fn an_unread_language_with_no_production_sources_keeps_the_scan_clean() {
     // "commit clean"; the unread TypeScript lane does not change that.
     assert!(footer(&all).starts_with("\u{2713}"), "{all}");
     assert!(!all.contains("NOT CLEAN"), "{all}");
+}
+
+/// The gate a commit runs.
+const PRE_COMMIT: &[&str] = &["--incremental", "--changed-only", "--hook", "pre-commit"];
+
+/// A fake AWS key, assembled so no key-shaped literal sits in this source.
+/// The content lane blocks on it.
+fn planted_secret() -> String {
+    format!(
+        "package main\n\nconst awsKey = \"{}\"\n",
+        ["AKIA", "QX7RVL42PARTIAL9"].concat()
+    )
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staged_change_with_one_language_unread_is_not_clean_and_names_it() {
+    let repo = Repo::new("src/api.ts");
+    repo.git_init(&[]);
+    let out = repo.scan(PRE_COMMIT);
+    let all = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "fails open:\n{all}");
+    let foot = footer(&all);
+    assert!(foot.contains("NOT CLEAN"), "{all}");
+    assert!(
+        foot.contains("TypeScript"),
+        "names the unread language:\n{all}"
+    );
+    assert!(foot.contains("commit allowed"), "{all}");
+    assert!(!foot.contains("Go"), "Go was read:\n{all}");
+    assert!(!foot.starts_with('\u{2713}'), "no check mark:\n{all}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_pushed_change_with_one_language_unread_says_push_allowed() {
+    let repo = Repo::new("src/api.ts");
+    repo.git_init(&[]);
+    let remote = repo.dir.path().join("origin.git");
+    repo.git(&["init", "-q", "--bare", remote.to_str().unwrap()]);
+    repo.git(&["remote", "add", "origin", remote.to_str().unwrap()]);
+    repo.git(&["push", "-q", "-u", "origin", "main"]);
+    repo.git(&["commit", "-qm", "change"]);
+    let out = repo.scan(&["--incremental", "--changed-only", "--hook", "pre-push"]);
+    let all = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "fails open:\n{all}");
+    let foot = footer(&all);
+    assert!(foot.contains("NOT CLEAN"), "{all}");
+    assert!(foot.contains("TypeScript"), "{all}");
+    assert!(foot.contains("push allowed"), "{all}");
+    assert!(!foot.contains("commit"), "{all}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_staged_change_in_the_readable_language_only_keeps_its_verdict() {
+    let repo = Repo::new("src/api.ts");
+    // TypeScript is committed already; the change is Go alone.
+    repo.git_init(&["src/api.ts"]);
+    let out = repo.scan(PRE_COMMIT);
+    let all = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{all}");
+    let foot = footer(&all);
+    assert!(foot.starts_with('\u{2713}'), "{all}");
+    assert!(!all.contains("NOT CLEAN"), "{all}");
+    assert!(!foot.contains("TypeScript"), "{all}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_blocking_finding_beside_an_unread_language_still_blocks() {
+    let repo = Repo::new("src/api.ts");
+    repo.write("keys.go", &planted_secret());
+    repo.git_init(&[]);
+    let out = repo.scan(PRE_COMMIT);
+    let all = combined(&out);
+    assert_eq!(out.status.code(), Some(3), "the finding blocks:\n{all}");
+    assert!(footer(&all).contains("blocked"), "{all}");
+    let coverage = all
+        .split_once("COVERAGE")
+        .map(|(_, rest)| rest)
+        .unwrap_or_else(|| panic!("no COVERAGE:\n{all}"));
+    assert!(coverage.contains("TypeScript"), "COVERAGE names it:\n{all}");
 }
