@@ -2354,7 +2354,26 @@ def retrieve_file(abs_path, file_path, snapshot, graph):
 
     The module joins `graph`, and its call-site records wait there for their
     callers and callees: CallGraph.attach() fills them once every module is
-    in."""
+    in.
+
+    A file that nests deeper than the parser or a walk can follow fails as
+    a whole: what it had put in `graph` is taken back, so none of its
+    records is written, and the other files are read as usual."""
+    marks = (len(graph.modules), len(graph.pending),
+             len(graph.framework_pending))
+    try:
+        return _retrieve_file(abs_path, file_path, snapshot, graph)
+    except RecursionError:
+        del graph.modules[marks[0]:]
+        del graph.pending[marks[1]:]
+        del graph.framework_pending[marks[2]:]
+        print("parse failed {}: expression nesting too deep"
+              .format(file_path), file=sys.stderr)
+        return None
+
+
+def _retrieve_file(abs_path, file_path, snapshot, graph):
+    """retrieve_file without the guard against deep nesting."""
     parsed = _parse(abs_path, file_path)
     if parsed is None:
         return None
@@ -2705,7 +2724,12 @@ def run_retrieve(root, snapshot, files_arg, include_tests=False, listed=None):
                 continue
             if not include_tests and is_test_path(file_path):
                 continue
-            neighbour = _parse(abs_path, file_path)
+            try:
+                neighbour = _parse(abs_path, file_path)
+            except RecursionError:
+                print("parse failed {}: expression nesting too deep"
+                      .format(file_path), file=sys.stderr)
+                continue
             if neighbour is not None:
                 summary = _summarize(file_path, *neighbour)
                 if summary is not None:
