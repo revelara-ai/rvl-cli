@@ -480,19 +480,21 @@ class JavaIndex {
         List<Path> listed = fileList == null ? null : readFileList(rootPath, Paths.get(fileList));
 
         JavaIndex ix = new JavaIndex(rootPath, snapshot);
-        List<Map<String, Object>> records = ix.run(only, listed);
-
         java.io.BufferedWriter w = new java.io.BufferedWriter(
                 new java.io.OutputStreamWriter(System.out, StandardCharsets.UTF_8), 1 << 20);
         StringBuilder sb = new StringBuilder();
-        for (Map<String, Object> rec : records) {
-            rec.put("packet_schema", PACKET_SCHEMA);
-            rec.put("site_key", siteKey(rec));
-            sb.setLength(0);
-            writeJson(sb, rec);
-            sb.append('\n');
-            w.write(sb.toString());
-        }
+        // Each file's records are written as soon as the file is scanned and
+        // not kept after, so memory does not grow with the sites of the run.
+        int sites = ix.run(only, listed, records -> {
+            for (Map<String, Object> rec : records) {
+                rec.put("packet_schema", PACKET_SCHEMA);
+                rec.put("site_key", siteKey(rec));
+                sb.setLength(0);
+                writeJson(sb, rec);
+                sb.append('\n');
+                w.write(sb.toString());
+            }
+        });
         // One repo-scoped record per run, after the site packets. rvl_core's
         // parse_stream keys on kind:"repo_config" to route it away from
         // sites. Emitted even when empty, like tsindex.
@@ -505,8 +507,13 @@ class JavaIndex {
         sb.append('\n');
         w.write(sb.toString());
         w.flush();
-        System.err.println(snapshot + ": " + records.size() + " retrieved sites, "
+        System.err.println(snapshot + ": " + sites + " retrieved sites, "
                 + ix.repoConfig.size() + " config constructions");
+    }
+
+    // Receives the records of one file, in output order.
+    interface RecordSink {
+        void accept(List<Map<String, Object>> records) throws java.io.IOException;
     }
 
     // The .java files a --file-list names: repo-relative paths, each ended by
@@ -586,12 +593,13 @@ class JavaIndex {
     }
 
     // `listed` (--file-list) is the set of files the caller chose; null walks
-    // the root.
-    List<Map<String, Object>> run(Set<String> only, List<Path> listed) throws Exception {
+    // the root. Hands each file's records to `sink` and returns how many there
+    // were in all.
+    int run(Set<String> only, List<Path> listed, RecordSink sink) throws Exception {
         List<Path> files = listed != null ? new ArrayList<>(listed) : walkSources();
         files.sort(null);
         if (files.isEmpty()) {
-            return new ArrayList<>();
+            return 0;
         }
 
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
@@ -643,7 +651,7 @@ class JavaIndex {
         // Pass B: sites. ALL units stay in the analysis (that is what keeps
         // full-load and --files retrieval identical per file); `only` filters
         // which files' packets are EMITTED.
-        List<Map<String, Object>> out = new ArrayList<>();
+        int count = 0;
         for (CompilationUnitTree cu : parsed) {
             String rel = relPath(cu);
             if ((!only.isEmpty() && !only.contains(rel)) || tooDeep.contains(rel)) {
@@ -659,16 +667,18 @@ class JavaIndex {
                 reportTooDeep(rel);
                 continue;
             }
-            out.addAll(scanner.sites);
+            List<Map<String, Object>> out = new ArrayList<>(scanner.sites);
             out.addAll(scanner.emissionRecords());
             out.addAll(scanner.misuseRecords());
+            count += out.size();
+            sink.accept(out);
         }
         for (String rel : tooDeep) {
             if (only.isEmpty() || only.contains(rel)) {
                 unread.add(rel);
             }
         }
-        return out;
+        return count;
     }
 
     // scanConstructions runs pass A over every unit not in tooDeep. It adds
