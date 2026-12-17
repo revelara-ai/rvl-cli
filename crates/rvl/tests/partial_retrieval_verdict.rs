@@ -97,6 +97,18 @@ impl Repo {
         );
     }
 
+    /// Make the Go file one with no call site, read by a goindex that finds
+    /// none.
+    fn go_without_call_sites(&self) {
+        self.write("main.go", "package main\n\nfunc main() {}\n");
+        rvl_testgate::write_executable(
+            &self.dir.path().join("goindex"),
+            "#!/bin/sh\n\
+             echo '{\"packet_schema\":2,\"kind\":\"repo_config\",\"snapshot_id\":\"t\",\"constructions\":[]}'\n\
+             exit 0\n",
+        );
+    }
+
     fn write(&self, rel: &str, body: &str) {
         std::fs::write(self.root.join(rel), body).unwrap();
     }
@@ -252,4 +264,44 @@ fn a_blocking_finding_beside_an_unread_language_still_blocks() {
         .map(|(_, rest)| rest)
         .unwrap_or_else(|| panic!("no COVERAGE:\n{all}"));
     assert!(coverage.contains("TypeScript"), "COVERAGE names it:\n{all}");
+}
+
+// The TypeScript files stay unread, so they are asked for on every run; the
+// Go file is read once and served from the index after that. A repeat of the
+// same scan must not then read as one that read no code at all.
+#[cfg(unix)]
+#[test]
+fn a_repeated_commit_scan_with_one_language_unread_gives_the_same_verdict() {
+    let repo = Repo::new("src/api.ts");
+    repo.go_without_call_sites();
+    repo.git_init(&[]);
+    let mut seen = Vec::new();
+    for run in 1..=3 {
+        let out = repo.scan(PRE_COMMIT);
+        let all = combined(&out);
+        assert_eq!(out.status.code(), Some(0), "run {run}:\n{all}");
+        let foot = footer(&all).to_string();
+        assert!(foot.contains("TypeScript"), "run {run}:\n{all}");
+        if run > 1 {
+            assert!(
+                all.contains("reused 1 files"),
+                "run {run} must reuse the Go file for this to mean anything:\n{all}"
+            );
+        }
+        seen.push(foot);
+    }
+    assert!(seen.windows(2).all(|w| w[0] == w[1]), "{seen:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_repeated_commit_scan_whose_only_language_is_unread_exits_4_each_time() {
+    let repo = Repo::new("src/api.ts");
+    // Go is committed already; the change is TypeScript alone.
+    repo.git_init(&["go.mod", "main.go"]);
+    for run in 1..=2 {
+        let out = repo.scan(PRE_COMMIT);
+        let all = combined(&out);
+        assert_eq!(out.status.code(), Some(4), "run {run}:\n{all}");
+    }
 }
