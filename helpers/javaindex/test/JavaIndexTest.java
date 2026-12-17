@@ -296,7 +296,8 @@ class JavaIndexTest {
                 "--file-list reads only the listed file, got " + listedFiles);
 
         // --- output order: each file's records together, the files in path
-        // order, then the one repo_config record ---
+        // order, then the one repo_config record, then the one
+        // retrieval_stats record ---
         checkOrder(all, "full run");
         checkOrder(onlyService, "--files");
         Path pair = Files.createTempFile("javaindex-list", "");
@@ -719,11 +720,13 @@ class JavaIndexTest {
     // --- assertions and lookups ---
 
     static void checkOrder(List<Map<String, Object>> records, String run) {
-        check(!records.isEmpty()
-                && "repo_config".equals(records.get(records.size() - 1).get("kind")),
-                run + ": the repo_config record comes last");
+        int n = records.size();
+        check(n >= 2 && "repo_config".equals(records.get(n - 2).get("kind")),
+                run + ": the repo_config record follows the site records");
+        check(n >= 1 && "retrieval_stats".equals(records.get(n - 1).get("kind")),
+                run + ": the retrieval_stats record comes last");
         String prev = "";
-        for (int i = 0; i + 1 < records.size(); i++) {
+        for (int i = 0; i + 2 < n; i++) {
             String path = (String) records.get(i).get("file_path");
             check(path != null && path.compareTo(prev) >= 0,
                     run + ": records follow the file paths, got " + path + " after " + prev);
