@@ -58,6 +58,9 @@ The run compiles the repo **without its dependency classpath**:
   is never guessed at. If `analyze()` itself fails, element resolution
   degrades to nothing and every receiver lands on the strong-verb/low path —
   honest, never fabricated.
+- A file whose expressions are nested too deep to scan is named on stderr
+  (`parse failed <path>: expression nesting too deep`) and left out; the
+  other files are still read and reported.
 
 Documented abstention classes: wildcard type imports (`import okhttp3.*`)
 abstain rather than risk misattributing a same-package class; a

@@ -389,7 +389,41 @@ class JavaIndex {
     // CLI
     // =======================================================================
 
+    // Stack size of the thread that does the work. javac's attribution and
+    // the scanners below recurse once per level of an expression, so a long
+    // call chain or string concatenation needs far more stack than the
+    // default thread has. The memory is reserved, and only the depth that is
+    // used is committed.
+    static final long WORKER_STACK_BYTES = 1L << 30;
+
     public static void main(String[] args) throws Exception {
+        Throwable[] failure = new Throwable[1];
+        Thread worker = new Thread(null, () -> {
+            try {
+                cli(args);
+            } catch (Throwable t) {
+                failure[0] = t;
+            }
+        }, "main", WORKER_STACK_BYTES);
+        try {
+            worker.start();
+        } catch (OutOfMemoryError e) {
+            // No room to reserve that stack: work here, as before.
+            cli(args);
+            return;
+        }
+        worker.join();
+        // Rethrown on the main thread, so the exit code and the trace are
+        // what they were when the work ran there.
+        if (failure[0] instanceof Exception) {
+            throw (Exception) failure[0];
+        }
+        if (failure[0] instanceof Error) {
+            throw (Error) failure[0];
+        }
+    }
+
+    static void cli(String[] args) throws Exception {
         boolean packetSchema = false;
         boolean retrieve = false;
         String root = ".";
@@ -595,11 +629,14 @@ class JavaIndex {
         positions = trees.getSourcePositions();
 
         // Pass A: constructions (client_construction registry + repo_config).
-        for (CompilationUnitTree cu : parsed) {
-            String rel = relPath(cu);
-            String src = sourceOf(cu);
-            UnitImports imps = importsOf(cu);
-            new ConstructionScanner(cu, rel, src, imps).scan(cu, null);
+        // A file too deep to scan is left out of the whole run. Pass A then
+        // runs again without it, so nothing it half-registered stays behind.
+        Set<String> tooDeep = new HashSet<>();
+        if (!scanConstructions(parsed, tooDeep)) {
+            constructions.clear();
+            repoConfig.clear();
+            boundTypeMethods.clear();
+            scanConstructions(parsed, tooDeep);
         }
 
         // Pass B: sites. ALL units stay in the analysis (that is what keeps
@@ -608,18 +645,49 @@ class JavaIndex {
         List<Map<String, Object>> out = new ArrayList<>();
         for (CompilationUnitTree cu : parsed) {
             String rel = relPath(cu);
-            if (!only.isEmpty() && !only.contains(rel)) {
+            if ((!only.isEmpty() && !only.contains(rel)) || tooDeep.contains(rel)) {
                 continue;
             }
             String src = sourceOf(cu);
             UnitImports imps = importsOf(cu);
             SiteScanner scanner = new SiteScanner(cu, rel, src, imps);
-            scanner.scan(cu, null);
+            try {
+                scanner.scan(cu, null);
+            } catch (StackOverflowError e) {
+                reportTooDeep(rel);
+                continue;
+            }
             out.addAll(scanner.sites);
             out.addAll(scanner.emissionRecords());
             out.addAll(scanner.misuseRecords());
         }
         return out;
+    }
+
+    // scanConstructions runs pass A over every unit not in tooDeep. It adds
+    // each unit it could not finish to tooDeep and returns false.
+    boolean scanConstructions(List<CompilationUnitTree> parsed, Set<String> tooDeep) {
+        boolean finished = true;
+        for (CompilationUnitTree cu : parsed) {
+            String rel = relPath(cu);
+            if (tooDeep.contains(rel)) {
+                continue;
+            }
+            String src = sourceOf(cu);
+            UnitImports imps = importsOf(cu);
+            try {
+                new ConstructionScanner(cu, rel, src, imps).scan(cu, null);
+            } catch (StackOverflowError e) {
+                tooDeep.add(rel);
+                reportTooDeep(rel);
+                finished = false;
+            }
+        }
+        return finished;
+    }
+
+    static void reportTooDeep(String rel) {
+        System.err.println("parse failed " + rel + ": expression nesting too deep");
     }
 
     Map<String, Object> repoConfigRecord() {
