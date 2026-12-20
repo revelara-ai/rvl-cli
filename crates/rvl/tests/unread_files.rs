@@ -43,11 +43,6 @@ struct Case {
     specs: PathBuf,
     good: (&'static str, String),
     bad: (&'static str, String),
-    /// What a hook scan whose only staged file is the bad one exits with.
-    /// pyindex fails the whole run when it reads no file at all, which the
-    /// gate reports as code it never read (4); javaindex reads the run and
-    /// names the file, which fails open (0).
-    hook_exit: i32,
 }
 
 fn python_ready(test: &str) -> bool {
@@ -89,7 +84,6 @@ fn python_case(name: &'static str, bad: String) -> Case {
             .join("sentinel_seed_specs.json"),
         good: ("svc/fetch.py", GOOD_PY.to_string()),
         bad: ("svc/broken.py", bad),
-        hook_exit: 4,
     }
 }
 
@@ -135,7 +129,6 @@ fn call_chain_case() -> Case {
             .join("java_seed_specs.json"),
         good: ("src/com/example/orders/Fetcher.java", good.to_string()),
         bad: ("src/com/example/orders/Endless.java", bad),
-        hook_exit: 0,
     }
 }
 
@@ -278,12 +271,9 @@ fn check_hook(case: &Case) {
         case,
         &["--incremental", "--changed-only", "--hook", "pre-commit"],
     );
-    assert_eq!(
-        out.status.code(),
-        Some(case.hook_exit),
-        "{}: {all}",
-        case.name
-    );
+    // The helper read none of the files it was given, which the gate
+    // reports as code it never read.
+    assert_eq!(out.status.code(), Some(4), "{}: {all}", case.name);
     assert!(
         all.contains(case.bad.0),
         "{}: the hook names the file: {all}",

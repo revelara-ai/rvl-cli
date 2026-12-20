@@ -250,7 +250,8 @@ missing a language toolchain would otherwise produce a green gate forever.
 `--strict` turns that case into exit `1`.
 
 One case does not fail open: when the retrievers read no code at all. A full
-scan prints `NOT CLEAN — nothing was scanned (see COVERAGE)` and exits `0`.
+scan prints `NOT CLEAN — nothing was scanned (Go not read; see COVERAGE)`,
+naming each language that went unread, and exits `0`.
 An `--incremental` scan, which is what the hooks run, prints
 `NOT CLEAN — 0 code sites scanned` with the next step and exits `4`, so the
 commit or push is refused rather than passed over code nobody read. The

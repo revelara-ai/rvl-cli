@@ -252,6 +252,8 @@ fn c_fixture_emits_the_planted_g1_sites_with_const_args_and_macro_flag() {
     assert_eq!(st["tus_total"], 2);
     assert_eq!(st["tus_parsed"], 2);
     assert_eq!(st["tus_failed"], 0);
+    assert_eq!(st["files_total"], 2);
+    assert_eq!(st["files_parsed"], 2);
     // Every header resolves, so this is a genuinely clean parse, and the
     // stats must say so in the terms the missing-header case uses.
     assert_eq!(st["tus_incomplete"], 0, "clean parse: {st}");

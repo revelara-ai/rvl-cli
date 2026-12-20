@@ -105,6 +105,7 @@ impl Repo {
             &self.dir.path().join("goindex"),
             "#!/bin/sh\n\
              echo '{\"packet_schema\":2,\"kind\":\"repo_config\",\"snapshot_id\":\"t\",\"constructions\":[]}'\n\
+             echo '{\"packet_schema\":2,\"kind\":\"retrieval_stats\",\"snapshot_id\":\"t\",\"files_total\":1,\"files_parsed\":1}'\n\
              exit 0\n",
         );
     }

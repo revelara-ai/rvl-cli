@@ -556,11 +556,17 @@ func main() {
 				len(scan.Discovered), abs2)
 			os.Exit(3)
 		}
+		var wanted []string
+		if given != nil {
+			wanted = given.rel
+		}
 		if *files != "" {
-			sites = filterToFiles(sites, strings.Split(*files, ","))
+			wanted = strings.Split(*files, ",")
+			sites = filterToFiles(sites, wanted)
 		}
 		emitRetrieved(sites)
 		emitRepoConfig(repoConfigFor(scan, snap))
+		emitRetrievalStats(retrievalStatsFor(abs2, snap, wanted))
 		// REPORT THE SKIP ON EVERY PATH, not just the failing ones. Passing
 		// over an empty module is now routine, and a routine skip that says
 		// nothing is how "goindex read one module of seven" would look exactly

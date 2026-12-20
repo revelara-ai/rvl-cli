@@ -71,6 +71,10 @@ class JavaIndexTest {
         check(repoConfig != null, "exactly one repo_config record rides the stream");
         check(stats != null && new ArrayList<>().equals(stats.get("files_failed_paths")),
                 "the retrieval_stats record names no unread file on the fixture, got " + stats);
+        check(stats != null && stats.get("files_total") instanceof Long
+                        && ((Long) stats.get("files_total")) > 0
+                        && stats.get("files_total").equals(stats.get("files_parsed")),
+                "the retrieval_stats record counts every fixture file as read, got " + stats);
         Set<String> keys = new HashSet<>();
         for (Map<String, Object> s : sites) {
             check(((Long) s.get("packet_schema")) == 2L,
@@ -573,6 +577,7 @@ class JavaIndexTest {
         deepBesideNormal("Chain.java", chainSrc, fetcherSrc);
         deepBesideNormal("Concat.java", concatSrc, fetcherSrc);
         tooDeepBesideNormal(fetcherSrc);
+        tooDeepAlone();
 
         // The fixture's own packets do not change when a deep file sits
         // beside it.
@@ -672,6 +677,32 @@ class JavaIndexTest {
             check(List.of().equals(unreadOf(fetcherOnly[0])),
                     "a --files run that leaves the deep file out names no unread file, got "
                             + unreadOf(fetcherOnly[0]));
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    // Given one file and able to read none of it, the run read nothing: it
+    // exits non-zero and says so.
+    static void tooDeepAlone() throws Exception {
+        StringBuilder chain = new StringBuilder("new StringBuilder()");
+        for (int i = 0; i < 200000; i++) {
+            chain.append(".append(1)");
+        }
+        String deepSrc = "package com.example.deep;\n\nclass Endless {\n"
+                + "    String build() {\n        return " + chain + ".toString();\n    }\n}\n";
+        Path dir = Files.createTempDirectory("javaindex-alone");
+        try {
+            Files.writeString(dir.resolve("Endless.java"), deepSrc);
+            try {
+                runCapture("--retrieve", "--root", dir.toString(), "--name", "alone");
+                check(false, "given only a file it cannot read, the helper exits non-zero");
+            } catch (AssertionError e) {
+                String msg = e.getMessage();
+                check(msg.contains("read none of the 1 file(s) it was given"),
+                        "the helper says it read none of its files, got "
+                                + (msg.length() > 400 ? msg.substring(msg.length() - 400) : msg));
+            }
         } finally {
             deleteTree(dir);
         }

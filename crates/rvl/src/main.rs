@@ -2417,6 +2417,65 @@ fn empty_stream_degradation(lang: Lang, stream: &str) -> Option<(DegradeKind, St
     ))
 }
 
+/// The guard one level down from [`empty_stream_degradation`]: a helper that
+/// exited 0 and wrote its records, but READ NONE of the files it was given.
+/// A helper that swallows an error inside its parser (running out of memory,
+/// say) can still reach its emit path, and the lane then reads `0 sites`
+/// under a green check over code nothing read.
+///
+/// Every helper counts what it was given and what it read on its
+/// `retrieval_stats` record (`files_total`, `files_parsed`); a batched run
+/// carries one record per batch, so the counts SUM. A stream with no such
+/// record and no site packet says nothing about what it read, and is treated
+/// the same way when the helper was given files. `given` is the number rvl
+/// handed it, or `None` for a helper that finds its own files (Rust, C/C++).
+fn unread_files_degradation(
+    lang: Lang,
+    stream: &str,
+    given: Option<usize>,
+) -> Option<(DegradeKind, String)> {
+    let (mut total, mut parsed, mut reported) = (0u64, 0u64, false);
+    for line in stream.lines().filter(|l| l.contains("\"retrieval_stats\"")) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if v.get("kind").and_then(|k| k.as_str()) != Some("retrieval_stats") {
+            continue;
+        }
+        let n = |k: &str| v.get(k).and_then(|n| n.as_u64());
+        if let (Some(t), Some(p)) = (n("files_total"), n("files_parsed")) {
+            total += t;
+            parsed += p;
+            reported = true;
+        }
+    }
+    let files = if reported {
+        if total == 0 || parsed > 0 {
+            return None;
+        }
+        format!("{total} {lang} file{}", if total == 1 { "" } else { "s" })
+    } else {
+        let wrote_a_site = stream
+            .lines()
+            .any(|l| l.contains("\"file_path\"") && !has_non_empty_kind(l));
+        if given == Some(0) || wrote_a_site {
+            return None;
+        }
+        match given {
+            Some(n) => format!("{n} {lang} file{}", if n == 1 { "" } else { "s" }),
+            None => format!("{lang} files"),
+        }
+    };
+    Some((
+        DegradeKind::Failed,
+        format!(
+            "{} exited 0 but read none of the {files} it was given, so no {lang} source was \
+             scanned",
+            lang.helper_base()
+        ),
+    ))
+}
+
 fn run_helper(
     lang: Lang,
     helper: &ResolvedHelper,
@@ -2548,6 +2607,14 @@ fn run_helper(
     // batch legitimately contributing nothing is not the failure being looked
     // for, a whole run contributing nothing is.
     if let Some(d) = empty_stream_degradation(lang, &merged) {
+        return Ok(Err(d));
+    }
+    let given = if files.is_empty() {
+        listed.map(<[String]>::len)
+    } else {
+        Some(files.len())
+    };
+    if let Some(d) = unread_files_degradation(lang, &merged, given) {
         return Ok(Err(d));
     }
     Ok(Ok(merged))
@@ -10739,9 +10806,10 @@ mod tests {
         rvl_testgate::write_executable(
             &script,
             &format!(
-                "#!/bin/sh\ntouch '{}'\necho '{}'\n",
+                "#!/bin/sh\ntouch '{}'\necho '{}'\necho '{}'\n",
                 ran.display(),
-                r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"x","constructions":[]}"#
+                r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"x","constructions":[]}"#,
+                r#"{"packet_schema":2,"kind":"retrieval_stats","snapshot_id":"x","files_total":1,"files_parsed":1}"#
             ),
         );
         (script, ran)
@@ -10962,6 +11030,43 @@ mod tests {
         assert!(empty_stream_degradation(Lang::Python, py).is_none());
         let cs = r#"{"packet_schema":2,"kind":"retrieval_stats","snapshot_id":"x","lang":"csharp","files_total":1,"files_parsed":1,"files_failed":0,"sites":0}"#;
         assert!(empty_stream_degradation(Lang::CSharp, cs).is_none());
+    }
+
+    /// A helper that ran and read none of its files has scanned nothing,
+    /// whatever it exited with; one that read them and found no site has.
+    #[test]
+    fn a_helper_that_read_none_of_its_files_fails_the_lane() {
+        let stats = |total: u64, parsed: u64| {
+            format!(
+                r#"{{"packet_schema":2,"kind":"retrieval_stats","snapshot_id":"x","files_total":{total},"files_parsed":{parsed}}}"#
+            )
+        };
+        let (kind, reason) =
+            unread_files_degradation(Lang::Java, &stats(2, 0), Some(2)).expect("read none of two");
+        assert_eq!(kind, DegradeKind::Failed);
+        assert!(
+            reason.contains("read none of the 2 Java files it was given"),
+            "{reason}"
+        );
+        assert!(unread_files_degradation(Lang::Java, &stats(2, 1), Some(2)).is_none());
+        assert!(unread_files_degradation(Lang::Java, &stats(0, 0), Some(0)).is_none());
+        // Batches sum: one batch reading nothing is not a lane reading nothing.
+        let batches = format!("{}\n{}", stats(1, 0), stats(1, 1));
+        assert!(unread_files_degradation(Lang::Go, &batches, Some(2)).is_none());
+
+        // No record of what it read: given files and no site, it read none.
+        let repo =
+            r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"x","constructions":[]}"#;
+        let (_, reason) =
+            unread_files_degradation(Lang::Go, repo, Some(1)).expect("no record, no site");
+        assert!(
+            reason.contains("read none of the 1 Go file it was given"),
+            "{reason}"
+        );
+        assert!(unread_files_degradation(Lang::Rust, repo, None).is_some());
+        assert!(unread_files_degradation(Lang::Go, repo, Some(0)).is_none());
+        let site = r#"{"site_key":"a.go:1:http.Client:Get","file_path":"a.go"}"#;
+        assert!(unread_files_degradation(Lang::Go, site, Some(1)).is_none());
     }
 
     #[test]

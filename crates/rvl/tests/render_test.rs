@@ -947,6 +947,17 @@ fn an_empty_lane_after_a_degraded_pass_does_not_render_the_clean_verdict() {
         out.contains("fails open"),
         "and must say the commit is still allowed, or the reader reads it as a block: {out}"
     );
+    // When the languages that went unread are known, the line names them.
+    let cov = Coverage {
+        degraded_note: Some("every detected language failed to retrieve".into()),
+        unread_langs: vec!["Java".into()],
+        ..Default::default()
+    };
+    let out = render_ladder(&[], cov, None, "0.1s", false);
+    assert!(
+        out.contains("NOT CLEAN \u{2014} nothing was scanned (Java not read; see COVERAGE)"),
+        "{out}"
+    );
 }
 
 // The genuinely empty scope is not a failure: "nothing to scan"

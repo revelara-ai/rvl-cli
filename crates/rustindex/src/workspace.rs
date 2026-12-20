@@ -130,6 +130,46 @@ pub fn wanted(rel: &str, only: Option<&[String]>) -> bool {
     files.iter().any(|f| f.starts_with(&prefix))
 }
 
+/// How many of a workspace's `.rs` files an index read: `(given, read)`.
+///
+/// The files are those the shared walk finds under `dir`, repo-relative
+/// (prefixed by `rel`), kept to `only` on an incremental run. One counts as
+/// read when the index holds a document for it, which is what rust-analyzer
+/// writes for every file it loaded.
+pub fn files_read(
+    dir: &Path,
+    rel: &str,
+    index: &scip::types::Index,
+    only: Option<&[String]>,
+) -> (u64, u64) {
+    let docs: std::collections::HashSet<&str> = index
+        .documents
+        .iter()
+        .map(|d| d.relative_path.as_str())
+        .collect();
+    let prefix = rel.trim_end_matches('/');
+    let (mut given, mut read) = (0u64, 0u64);
+    for path in rvl_core::walk::walker(dir).files() {
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let inner = relative(dir, &path);
+        let f = if prefix.is_empty() {
+            inner
+        } else {
+            format!("{prefix}/{inner}")
+        };
+        if only.is_some_and(|o| !o.contains(&f)) {
+            continue;
+        }
+        given += 1;
+        if docs.contains(f.as_str()) {
+            read += 1;
+        }
+    }
+    (given, read)
+}
+
 /// `dir` relative to `root`, `/`-separated; empty when they are the same.
 fn relative(root: &Path, dir: &Path) -> String {
     dir.strip_prefix(root)
@@ -163,6 +203,27 @@ mod tests {
             std::fs::write(p, "[package]\nname = \"x\"\nversion = \"0.1.0\"\n").unwrap();
         }
         root
+    }
+
+    #[test]
+    fn files_read_counts_the_walked_sources_the_index_holds() {
+        let root = fixture(&[], &["svc/Cargo.toml"]);
+        for f in ["svc/src/main.rs", "svc/src/lantern.rs", "svc/notes.txt"] {
+            let p = root.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "fn main() {}\n").unwrap();
+        }
+        let mut index = scip::types::Index::new();
+        let mut doc = scip::types::Document::new();
+        doc.relative_path = "svc/src/main.rs".into();
+        index.documents.push(doc);
+        let dir = root.join("svc");
+        assert_eq!(files_read(&dir, "svc", &index, None), (2, 1));
+        let only = ["svc/src/lantern.rs".to_string()];
+        assert_eq!(files_read(&dir, "svc", &index, Some(&only)), (1, 0));
+        let empty = scip::types::Index::new();
+        assert_eq!(files_read(&dir, "svc", &empty, None), (2, 0));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn rel(root: &Path, found: &[PathBuf]) -> Vec<String> {

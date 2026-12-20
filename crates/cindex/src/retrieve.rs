@@ -133,6 +133,10 @@ struct StatsOut {
     tus_parsed: u32,
     /// TUs that failed to parse: counted and documented, never guessed at.
     tus_failed: u32,
+    /// `tus_total` and `tus_parsed` under the names every helper's record
+    /// uses: rvl fails the lane when the run read none of its files.
+    files_total: u32,
+    files_parsed: u32,
     /// Parsed TUs whose parse raised at least one error. Clang
     /// recovers from an error by DROPPING the construct it could not build:
     /// with `<curl/curl.h>` missing, `CURL *h = curl_easy_init();` parses as
@@ -1645,6 +1649,8 @@ pub fn run(root: &Path, name: &str, files: &[String]) -> anyhow::Result<()> {
         tus_total,
         tus_parsed,
         tus_failed,
+        files_total: tus_total,
+        files_parsed: tus_parsed,
         tus_incomplete: tus_incomplete_paths.len() as u32,
         tus_incomplete_paths,
         includes_missing,
