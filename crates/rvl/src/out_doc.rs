@@ -41,7 +41,8 @@ pub fn lever_of(reason: &str) -> &'static str {
 pub struct OutDoc {
     pub schema: &'static str,
     /// Duplicates the process exit code so a consumer holding only this file
-    /// knows whether the gate fired (0 clean, 3 blocking, 4 code unread).
+    /// knows whether the gate fired (0 no blocking finding, 3 blocking, 4
+    /// code unread). 0 is not "clean": `coverage` says what went unread.
     pub exit: u8,
     pub findings: Vec<OutFinding>,
     pub coverage: OutCoverage,

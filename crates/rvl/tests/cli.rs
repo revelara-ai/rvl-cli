@@ -4248,6 +4248,114 @@ fn scan_decides_typescript_background_job_sites_end_to_end() {
     );
 }
 
+/// TypeScript e2e: a client built with a custom fetch that times out every
+/// request bounds the calls made on it in another module, and the reason
+/// says where the bound is set. The same client without that fetch is a
+/// finding.
+#[test]
+fn a_timeout_in_a_clients_custom_fetch_bounds_its_calls() {
+    let name = "a_timeout_in_a_clients_custom_fetch_bounds_its_calls";
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        rvl_testgate::skip(name, "no node");
+        return;
+    }
+    let manifest = manifest_dir();
+    let workspace = manifest.parent().and_then(|p| p.parent()).unwrap();
+    let tsindex_dir = workspace.join("helpers").join("tsindex");
+    if !tsindex_dir.join("node_modules").join("typescript").is_dir() {
+        rvl_testgate::skip(name, "run `npm install` in helpers/tsindex first");
+        return;
+    }
+    let tsindex_js = tsindex_dir.join("tsindex.js");
+    let specs = r#"{"apis":[{"type":"apiwire.Client","method":"GET","site_count":1,"blocking":"yes","bounded_by":["client_config"],"confidence":0.95,"rationale":"GET waits for the response"}],"configs":[{"type":"apiwire.Client","bounds":"whole_call","scope":"this_client","confidence":1,"fields":["timeout"],"family":"http","rationale":"a client bounds each request only when it is given a timeout"}]}"#;
+    let scan = |client_options: &str| -> Vec<(String, String)> {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("shelf");
+        let pkg = root.join("node_modules").join("apiwire");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(root.join("src").join("routes")).unwrap();
+        std::fs::write(
+            pkg.join("package.json"),
+            r#"{"name":"apiwire","version":"2.4.0","types":"index.d.ts"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg.join("index.d.ts"),
+            "export interface ClientOptions { baseUrl?: string; fetch?: (input: Request) => Promise<Response>; }\n\
+             export interface Client<P> { GET(path: string): Promise<unknown>; }\n\
+             export default function createClient<P>(options?: ClientOptions): Client<P>;\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"shelf","private":true,"dependencies":{"apiwire":"2.4.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src").join("client.ts"),
+            format!(
+                "import createClient from \"apiwire\";\n\n\
+                 const SHELF_MS = 12_000;\n\n\
+                 function shelfFetch(input: Request): Promise<Response> {{\n  \
+                 return fetch(input, {{ signal: AbortSignal.timeout(SHELF_MS) }});\n}}\n\n\
+                 export const api = createClient<{{}}>({client_options});\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src").join("routes").join("items.ts"),
+            "import { api } from \"../client\";\n\n\
+             export async function listItems() {\n  return api.GET(\"/items\");\n}\n",
+        )
+        .unwrap();
+        let specs_path = dir.path().join("specs.json");
+        std::fs::write(&specs_path, specs).unwrap();
+        let out_path = dir.path().join("findings.json");
+        let out = bin()
+            .arg("scan")
+            .arg(&root)
+            .arg("--specs-file")
+            .arg(&specs_path)
+            .arg("--out")
+            .arg(&out_path)
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .env("RVL_TSINDEX", &tsindex_js)
+            .output()
+            .expect("failed to run rvl");
+        assert!(
+            out.status.success() || out.status.code() == Some(1),
+            "scan errored: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        verdicts_for(rows["sites"].as_array().expect("sites"), "items.ts")
+    };
+
+    let bounded = scan(r#"{ baseUrl: "/api", fetch: shelfFetch }"#);
+    assert!(
+        !bounded.is_empty() && bounded.iter().all(|(v, _)| v == "satisfies"),
+        "the custom fetch bounds api.GET: {bounded:?}"
+    );
+    assert!(
+        bounded
+            .iter()
+            .any(|(_, r)| r.contains("its fetch function at src/client.ts:5")),
+        "the reason names where the bound is set: {bounded:?}"
+    );
+
+    let bare = scan(r#"{ baseUrl: "/api" }"#);
+    assert!(
+        bare.iter().any(|(v, _)| v == "violates"),
+        "without the custom fetch api.GET is unbounded: {bare:?}"
+    );
+}
+
 // --- C/C++ G1 lane ---
 
 /// Locate the cindex helper (a workspace bin built alongside rvl) and

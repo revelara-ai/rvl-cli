@@ -1544,6 +1544,7 @@ name = "rvl-propagate"
 version = "1.19.3"
 dependencies = [
  "anyhow",
+ "rvl-config",
  "rvl-core",
  "rvl-spec",
  "serde",

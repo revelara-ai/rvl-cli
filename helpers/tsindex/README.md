@@ -141,6 +141,12 @@ case-insensitive substring match: `query_timeout`, `statement_timeout`,
 `commandTimeout`, `requestTimeout`, `idleTimeoutMillis`, `socketTimeout`,
 `timeout`, `deadline`.
 
+`timeout_via` (additive, left off when empty) names a config property whose
+value is a function in the repository that puts a timeout on each request the
+client makes, as `{file, line, symbol}`: where the function is declared, and
+the property name (`fetch`). A construction with only `timeout_via` is listed
+with empty `fields`.
+
 **`type` resolution** reuses the site packets' package-identity resolver: the
 constructed type resolves to `<pkg>.<TypeName>` (`typeorm.DataSource`, `pg.Pool`,
 `axios.AxiosInstance`); on an uninstalled tree it resolves syntactically to the

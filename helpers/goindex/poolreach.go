@@ -124,6 +124,7 @@ type poolIndex struct {
 	ix    *reachIndex
 	funcs map[string]*retFunc
 	rel   func(*packages.Package, ast.Node) (string, int)
+	mods  []string // the repository's module paths
 
 	built bool
 	uses  map[*types.Var][]poolUse
@@ -138,8 +139,8 @@ type poolIndex struct {
 }
 
 func newPoolIndex(pkgs []*packages.Package, ix *reachIndex, funcs map[string]*retFunc,
-	rel func(*packages.Package, ast.Node) (string, int)) *poolIndex {
-	return &poolIndex{pkgs: pkgs, ix: ix, funcs: funcs, rel: rel}
+	rel func(*packages.Package, ast.Node) (string, int), mods []string) *poolIndex {
+	return &poolIndex{pkgs: pkgs, ix: ix, funcs: funcs, rel: rel, mods: mods}
 }
 
 // at returns the pool facts for the call site whose receiver is recv, or nil
@@ -481,7 +482,7 @@ func (pi *poolIndex) readFunc(p *packages.Package, me *retFunc) {
 			}
 			_, isServer := serverEntryPkgFuncs[callee.FullName()]
 			if sel, ok := ast.Unparen(s.Fun).(*ast.SelectorExpr); ok {
-				_, isServer = serverEntryClientType(info, sel, callee)
+				_, isServer = serverEntryClientType(info, sel, callee, pi.mods)
 			}
 			job := jobFrameworkType(callee)
 			switch {
