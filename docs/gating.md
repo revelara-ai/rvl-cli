@@ -247,11 +247,17 @@ languages of the code it was asked about, so a change in one language is not
 marked by a helper of another that failed. That is the right
 default on a laptop and the wrong one on a build runner, where an image
 missing a language toolchain would otherwise produce a green gate forever.
-`--strict` turns that case into exit `1`.
+`--strict` turns that case into exit `1`. C# without its helper installed
+is the one gap that is not called `NOT CLEAN`: the verdict line says
+`C# not checked: helper not installed`, COVERAGE gives the install command,
+and the exit code does not change (`--strict` still exits `1`). So exit `0`
+can mean that C# went unread because its helper is not installed; a CI job
+that must fail on that should pass `--strict`.
 
-One case does not fail open: when the retrievers read no code at all. A full
-scan prints `NOT CLEAN — nothing was scanned (Go not read; see COVERAGE)`,
-naming each language that went unread, and exits `0`.
+One case does not fail open: when the retrievers read no code at all, for a
+reason other than the missing C# helper above. A full scan prints
+`NOT CLEAN — nothing was scanned (Go not read; see COVERAGE)`, naming each
+language that went unread, and exits `0`.
 An `--incremental` scan, which is what the hooks run, prints
 `NOT CLEAN — 0 code sites scanned` with the next step and exits `4`, so the
 commit or push is refused rather than passed over code nobody read. The

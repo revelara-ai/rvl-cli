@@ -65,6 +65,7 @@ import com.sun.source.util.JavacTask;
 import com.sun.source.util.SourcePositions;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
+import com.sun.source.util.TreeScanner;
 import com.sun.source.util.Trees;
 import java.io.PrintWriter;
 import java.io.Writer;
@@ -392,9 +393,15 @@ class JavaIndex {
     // Stack size of the thread that does the work. javac's attribution and
     // the scanners below recurse once per level of an expression, so a long
     // call chain or string concatenation needs far more stack than the
-    // default thread has. 64 MiB reads a call chain of 50000 links; a file
-    // deeper than that is named and skipped.
+    // default thread has. 64 MiB reads a call chain of 50000 links.
     static final long WORKER_STACK_BYTES = 64L << 20;
+
+    // The deepest tree a file may nest, counted in tree levels (a call-chain
+    // link is two: the call and the member it selects). A file deeper than
+    // this is named and skipped before anything recurses into it. It sits
+    // well inside what WORKER_STACK_BYTES reads, so the answer is the same on
+    // every run.
+    static final int MAX_NESTING = 40_000;
 
     public static void main(String[] args) throws Exception {
         Throwable[] failure = new Throwable[1];
@@ -622,20 +629,39 @@ class JavaIndex {
         DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
         StandardJavaFileManager fm =
                 compiler.getStandardFileManager(diags, null, StandardCharsets.UTF_8);
-        // getJavaFileObjectsFromFiles: the JDK 11-safe overload (the Paths
-        // variants moved around in later JDKs).
         List<java.io.File> asFiles = new ArrayList<>();
         for (Path f : files) {
             asFiles.add(f.toFile());
         }
-        Iterable<? extends JavaFileObject> units = fm.getJavaFileObjectsFromFiles(asFiles);
-        // -proc:none: never run annotation processors over scanned code.
-        JavacTask task = (JavacTask) compiler.getTask(
-                new PrintWriter(Writer.nullWriter()), fm, diags,
-                Arrays.asList("-proc:none"), null, units);
+        JavacTask task = newTask(compiler, fm, diags, asFiles);
         List<CompilationUnitTree> parsed = new ArrayList<>();
         for (CompilationUnitTree cu : task.parse()) {
             parsed.add(cu);
+        }
+        // A file nested deeper than MAX_NESTING is left out of the whole run,
+        // attribution included: it is measured before javac or a scanner
+        // recurses into it, so whether it is read never depends on how much
+        // stack a run happens to use. Parsing does not recurse per level, so
+        // the files that remain are parsed again in a task without it.
+        Set<String> tooDeep = new HashSet<>();
+        List<java.io.File> kept = new ArrayList<>();
+        for (CompilationUnitTree cu : parsed) {
+            String rel = relPath(cu);
+            if (new NestingProbe().exceeds(cu, MAX_NESTING)) {
+                tooDeep.add(rel);
+                reportTooDeep(rel);
+            } else {
+                kept.add(Paths.get(cu.getSourceFile().toUri()).toFile());
+            }
+        }
+        if (!tooDeep.isEmpty()) {
+            parsed.clear();
+            if (!kept.isEmpty()) {
+                task = newTask(compiler, fm, diags, kept);
+                for (CompilationUnitTree cu : task.parse()) {
+                    parsed.add(cu);
+                }
+            }
         }
         try {
             // Attribution over ALL units, classpath-less: platform types
@@ -650,9 +676,9 @@ class JavaIndex {
         positions = trees.getSourcePositions();
 
         // Pass A: constructions (client_construction registry + repo_config).
-        // A file too deep to scan is left out of the whole run. Pass A then
-        // runs again without it, so nothing it half-registered stays behind.
-        Set<String> tooDeep = new HashSet<>();
+        // A file a scanner still cannot finish is left out of the whole run.
+        // Pass A then runs again without it, so nothing it half-registered
+        // stays behind.
         if (!scanConstructions(parsed, tooDeep)) {
             constructions.clear();
             repoConfig.clear();
@@ -707,6 +733,47 @@ class JavaIndex {
             }
         }
         return count;
+    }
+
+    // -proc:none: never run annotation processors over scanned code.
+    static JavacTask newTask(JavaCompiler compiler, StandardJavaFileManager fm,
+            DiagnosticCollector<JavaFileObject> diags, List<java.io.File> files) {
+        // getJavaFileObjectsFromFiles: the JDK 11-safe overload (the Paths
+        // variants moved around in later JDKs).
+        Iterable<? extends JavaFileObject> units = fm.getJavaFileObjectsFromFiles(files);
+        return (JavacTask) compiler.getTask(new PrintWriter(Writer.nullWriter()), fm, diags,
+                Arrays.asList("-proc:none"), null, units);
+    }
+
+    // NestingProbe measures how deep a tree nests without recursing: scan()
+    // queues a child instead of visiting it, and exceeds() visits the queue,
+    // so the probe's own stack stays flat however deep the file is.
+    static final class NestingProbe extends TreeScanner<Void, Void> {
+        final Deque<Tree> pending = new ArrayDeque<>();
+        final Deque<Integer> depths = new ArrayDeque<>();
+        int depth;
+
+        @Override
+        public Void scan(Tree tree, Void unused) {
+            if (tree != null) {
+                pending.push(tree);
+                depths.push(depth + 1);
+            }
+            return null;
+        }
+
+        boolean exceeds(Tree root, int limit) {
+            scan(root, null);
+            while (!pending.isEmpty()) {
+                Tree tree = pending.pop();
+                depth = depths.pop();
+                if (depth > limit) {
+                    return true;
+                }
+                tree.accept(this, null);
+            }
+            return false;
+        }
     }
 
     // scanConstructions runs pass A over every unit not in tooDeep. It adds

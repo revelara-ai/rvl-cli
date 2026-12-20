@@ -16,7 +16,9 @@ for the map.
 ## Install
 
 ```sh
-brew install --cask revelara-ai/tap/rvl
+brew tap revelara-ai/tap
+brew trust revelara-ai/tap
+brew install --cask rvl
 ```
 
 `rvl` ships as a Homebrew cask, not a formula, so the `--cask` flag is
@@ -363,6 +365,21 @@ A scan that read no code site because there was none to read prints
 `0 code sites scanned (none in scope)`, never `commit clean`. Details, and the CI
 assertion that closes the remaining gap, are in
 [Gating commits and CI](gating.md).
+
+C# without its helper installed is not a failed scan. The verdict line
+names it and says neither `commit clean` nor `NOT CLEAN`, and COVERAGE gives
+the command that installs it:
+
+```
+⚠ 0 advisory · C# not checked: helper not installed (install command under COVERAGE)
+```
+
+A missing C# helper does not change the exit code: a full scan and a hook
+scan both exit `0` unless a finding blocks. `--strict` still exits `1`. Any
+other language whose helper is missing, or a helper that is installed and
+fails, is still reported `NOT CLEAN`, as above, and a full scan that can read
+none of the repository's languages is refused unless
+`RVL_ALLOW_MISSING_HELPERS=1` is set.
 
 ### Time limits
 

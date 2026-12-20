@@ -241,7 +241,7 @@ jobs:
       - name: Test
         run: cargo test --workspace
 
-  # helpers: go vet and go test for goindex, plus pyindex and tsindex.
+  # helpers: go vet and go test for goindex, plus pyindex, tsindex and javaindex.
   helpers:
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     steps:
@@ -295,6 +295,17 @@ jobs:
         run: |
           npm ci
           node --test
+
+      # The README's floor, so the suite also proves the helper still runs
+      # on the oldest JDK it claims.
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '11'
+
+      - name: javaindex tests
+        working-directory: helpers/javaindex
+        run: java test/JavaIndexTest.java
 
       - name: No internal codenames
         run: |

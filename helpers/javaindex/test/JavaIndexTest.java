@@ -300,7 +300,8 @@ class JavaIndexTest {
                 "--file-list reads only the listed file, got " + listedFiles);
 
         // --- output order: each file's records together, the files in path
-        // order, then the one repo_config record ---
+        // order, then the one repo_config record, then the one
+        // retrieval_stats record ---
         checkOrder(all, "full run");
         checkOrder(onlyService, "--files");
         Path pair = Files.createTempFile("javaindex-list", "");
@@ -578,6 +579,7 @@ class JavaIndexTest {
         deepBesideNormal("Concat.java", concatSrc, fetcherSrc);
         tooDeepBesideNormal(fetcherSrc);
         tooDeepAlone();
+        pastTheLimitIsNamed(fetcherSrc);
 
         // The fixture's own packets do not change when a deep file sits
         // beside it.
@@ -708,6 +710,29 @@ class JavaIndexTest {
         }
     }
 
+    // A 25000-link chain fits the worker's stack, but it nests past the
+    // helper's limit: it is named and skipped on every run, not read on a
+    // run that happens to have the stack for it. A file it can read sits
+    // beside it, so the run itself succeeds.
+    static void pastTheLimitIsNamed(String normalSrc) throws Exception {
+        StringBuilder chain = new StringBuilder("new StringBuilder()");
+        for (int i = 0; i < 25000; i++) {
+            chain.append(".append(1)");
+        }
+        String src = "package com.example.deep;\n\nclass Lengthy {\n"
+                + "    String build() {\n        return " + chain + ".toString();\n    }\n}\n";
+        Path dir = Files.createTempDirectory("javaindex-deep");
+        try {
+            Files.writeString(dir.resolve("Lengthy.java"), src);
+            Files.writeString(dir.resolve("Fetcher.java"), normalSrc);
+            String[] outErr = runCapture("--retrieve", "--root", dir.toString(), "--name", "deep");
+            check(List.of("Lengthy.java").equals(unreadOf(outErr[0])),
+                    "a chain past the nesting limit is named unread, got " + unreadOf(outErr[0]));
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
     // unreadOf is the files_failed_paths of the retrieval_stats record in a
     // captured stream, or null when the stream has no such record.
     static Object unreadOf(String stream) {
@@ -750,11 +775,13 @@ class JavaIndexTest {
     // --- assertions and lookups ---
 
     static void checkOrder(List<Map<String, Object>> records, String run) {
-        check(!records.isEmpty()
-                && "repo_config".equals(records.get(records.size() - 1).get("kind")),
-                run + ": the repo_config record comes last");
+        int n = records.size();
+        check(n >= 2 && "repo_config".equals(records.get(n - 2).get("kind")),
+                run + ": the repo_config record follows the site records");
+        check(n >= 1 && "retrieval_stats".equals(records.get(n - 1).get("kind")),
+                run + ": the retrieval_stats record comes last");
         String prev = "";
-        for (int i = 0; i + 1 < records.size(); i++) {
+        for (int i = 0; i + 2 < n; i++) {
             String path = (String) records.get(i).get("file_path");
             check(path != null && path.compareTo(prev) >= 0,
                     run + ": records follow the file paths, got " + path + " after " + prev);

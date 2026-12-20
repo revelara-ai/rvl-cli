@@ -4,7 +4,14 @@ With no `--retrieved`, `rvl` detects the languages under `PATH`, runs the
 matching retriever helper itself, and feeds the packets into the pipeline.
 Multiple detected languages run each helper and concatenate their packets.
 
-`brew install --cask revelara-ai/tap/rvl` (the tap ships `rvl` as a cask)
+Installing with Homebrew (the tap ships `rvl` as a cask)
+
+```sh
+brew tap revelara-ai/tap
+brew trust revelara-ai/tap
+brew install --cask rvl
+```
+
 gives you a working scan for six of the seven supported languages with no
 further setup:
 
