@@ -116,6 +116,7 @@ fn scan(bin: &Path, repo: &Path, home: &Path, cache: &Path, out: &Path) -> std::
         "RVL_JAVAINDEX",
         "RVL_CINDEX",
         "RVL_HELPER_DIR",
+        "RVL_ALLOW_MISSING_HELPERS",
     ] {
         cmd.env_remove(var);
     }
@@ -269,6 +270,10 @@ fn csindex_is_discovered_at_the_canonical_helper_dir_with_no_env_var() {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
 
     assert!(
+        !stderr.contains("cannot be scanned honestly"),
+        "an installed csindex must satisfy the preflight probe:\n{stderr}"
+    );
+    assert!(
         stdout.contains(&format!("C# {} (installed)", dll.display())),
         "the roll-call must name the canonical path and credit the user's install:\n{stdout}"
     );
@@ -400,6 +405,10 @@ fn a_missing_csindex_leaves_the_go_in_a_mixed_repo_scanned_and_names_csharp() {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let all = format!("{stdout}\n{stderr}");
 
+    assert!(
+        !stderr.contains("cannot be scanned honestly"),
+        "a language that can be read must not be refused for one that cannot:\n{stderr}"
+    );
     assert!(
         matches!(out.status.code(), Some(0) | Some(EXIT_BLOCKED)),
         "the scan must reach a verdict, got {:?}\n{all}",

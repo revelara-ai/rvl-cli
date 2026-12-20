@@ -22,7 +22,7 @@ fn combined(out: &std::process::Output) -> String {
 }
 
 /// A Go repo with one call site, read by a stub goindex, plus a TypeScript
-/// file at `ts_path` whose helper is installed and fails.
+/// file at `ts_path` whose helper exits "prerequisite missing".
 struct Repo {
     dir: tempfile::TempDir,
     root: PathBuf,
@@ -62,7 +62,7 @@ impl Repo {
         let tsindex = dir.path().join("tsindex");
         rvl_testgate::write_executable(
             &tsindex,
-            "#!/bin/sh\necho 'tsindex: unexpected end of input' >&2\nexit 1\n",
+            "#!/bin/sh\necho 'the TypeScript compiler is not installed' >&2\nexit 4\n",
         );
         std::fs::write(dir.path().join("specs.json"), r#"{"apis":[],"configs":[]}"#).unwrap();
         Repo { dir, root }
@@ -131,6 +131,7 @@ impl Repo {
             "RVL_BASE_REF",
             "GITHUB_BASE_REF",
             "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
+            "RVL_ALLOW_MISSING_HELPERS",
         ] {
             c.env_remove(k);
         }
@@ -173,7 +174,7 @@ fn an_unread_language_with_no_production_sources_keeps_the_scan_clean() {
     let all = combined(&out);
     assert_eq!(out.status.code(), Some(0), "{all}");
     assert!(
-        all.contains("TypeScript: retriever failed"),
+        all.contains("TypeScript: not installed"),
         "the TypeScript lane must have degraded for this to mean anything:\n{all}"
     );
     // The Go call has no spec, so the footer names it rather than saying
@@ -307,10 +308,13 @@ fn a_repeated_commit_scan_whose_only_language_is_unread_exits_4_each_time() {
 
 // --- A HELPER THAT IS NOT INSTALLED ------------------------------------------
 //
-// A language whose helper is not installed does not block a commit, does not
-// fail a scan, and is never called clean or NOT CLEAN: the verdict line names
-// it and COVERAGE carries the install command. A helper that is installed and
-// fails keeps NOT CLEAN, and exit 4 on a hook scan that read nothing.
+// A C# helper that is not installed does not block a commit, does not fail a
+// scan, and is never called clean or NOT CLEAN: the verdict line names C# and
+// COVERAGE carries the install command. Every other language keeps its
+// verdict: a missing helper is NOT CLEAN, exit 4 on a hook scan that read
+// nothing, and a full scan that can read nothing is refused unless
+// RVL_ALLOW_MISSING_HELPERS is set. A helper that is installed and fails keeps
+// NOT CLEAN too.
 
 /// The command COVERAGE names for a missing C# helper.
 const CSINDEX_INSTALL: &str =
@@ -423,6 +427,26 @@ done
         extra: &[&str],
         tsindex: Option<&Path>,
     ) -> (std::process::Output, Option<serde_json::Value>) {
+        self.scan_env(extra, tsindex, true, &[])
+    }
+
+    /// The scan with neither a Python helper nor `python3`, so Python goes
+    /// unread for want of an install, as C# does.
+    fn scan_without_python(
+        &self,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> (std::process::Output, Option<serde_json::Value>) {
+        self.scan_env(extra, None, false, env)
+    }
+
+    fn scan_env(
+        &self,
+        extra: &[&str],
+        tsindex: Option<&Path>,
+        python: bool,
+        env: &[(&str, &str)],
+    ) -> (std::process::Output, Option<serde_json::Value>) {
         let d = self.dir.path();
         let doc = d.join("out.json");
         let _ = std::fs::remove_file(&doc);
@@ -448,12 +472,17 @@ done
             "RVL_CSINDEX",
             "RVL_TSINDEX",
             "RVL_API_KEY",
+            "RVL_ALLOW_MISSING_HELPERS",
         ] {
             c.env_remove(k);
         }
         if let Some(ts) = tsindex {
             c.env("RVL_TSINDEX", ts);
         }
+        if !python {
+            c.env_remove("RVL_PYINDEX");
+        }
+        c.envs(env.iter().copied());
         let out = c.output().expect("run rvl scan");
         let doc = std::fs::read_to_string(&doc)
             .ok()
@@ -698,4 +727,126 @@ fn a_failure_beside_a_missing_helper_decides_and_both_are_named() {
     assert!(all.contains("C#: not installed"), "{all}");
     let langs = doc.as_ref().unwrap()["coverage"].to_string();
     assert!(langs.contains("not_installed"), "{langs}");
+}
+
+/// Python and C# staged, neither helper installed: the gap in Python keeps
+/// its verdict, NOT CLEAN and exit 4 because nothing was read, and C# is
+/// still named as not installed.
+#[cfg(unix)]
+#[test]
+fn a_missing_python_helper_beside_a_missing_csharp_helper_is_not_clean() {
+    let repo = NoHelper::new();
+    repo.write("a.py", PY_BOUNDED_PUT);
+    repo.write("L.csproj", CSPROJ);
+    repo.commit_then_stage(&[("b.py", PY_BOUNDED_PUT), ("Main.cs", CS_MAIN)]);
+    let (out, doc) = repo.scan_without_python(PRE_COMMIT, &[]);
+    let all = combined(&out);
+    assert_eq!(exit_of(&out, &doc, &all), 4, "{all}");
+    let foot = verdict(&all);
+    assert!(foot.contains("NOT CLEAN"), "{foot}\n{all}");
+    assert!(!foot.contains("commit clean"), "{foot}\n{all}");
+    assert!(all.contains("python3"), "names what Python needs:\n{all}");
+    assert!(
+        all.contains("C#: not installed") && all.contains(CSINDEX_INSTALL),
+        "{all}"
+    );
+}
+
+/// A Python-only change with no Python helper keeps its verdict: NOT CLEAN,
+/// exit 4, never named as merely not checked.
+#[cfg(unix)]
+#[test]
+fn a_missing_python_helper_alone_still_blocks_a_change_nothing_read() {
+    let repo = NoHelper::new();
+    repo.write("a.py", PY_BOUNDED_PUT);
+    repo.commit_then_stage(&[("b.py", PY_BOUNDED_PUT)]);
+    let (out, doc) = repo.scan_without_python(PRE_COMMIT, &[]);
+    let all = combined(&out);
+    assert_eq!(exit_of(&out, &doc, &all), 4, "{all}");
+    let foot = verdict(&all);
+    assert!(foot.contains("NOT CLEAN"), "{foot}\n{all}");
+    assert!(!all.contains("not checked: helper"), "{all}");
+}
+
+const GO_MOD: &str = "module example.invalid/tally\n\ngo 1.22\n";
+const GO_MAIN: &str = "package main\n\nfunc main() {}\n";
+
+/// A full scan that can read none of a Go repository is refused, and
+/// RVL_ALLOW_MISSING_HELPERS still lets it run deliberately.
+#[cfg(unix)]
+#[test]
+fn the_switch_still_lets_a_repository_no_helper_can_read_be_scanned() {
+    let repo = NoHelper::new();
+    repo.write("go.mod", GO_MOD);
+    repo.write("main.go", GO_MAIN);
+    repo.commit_then_stage(&[]);
+
+    let (out, _) = repo.scan(&[]);
+    let all = combined(&out);
+    assert_eq!(out.status.code(), Some(1), "{all}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("no retriever for") && stderr.contains("RVL_ALLOW_MISSING_HELPERS"),
+        "{all}"
+    );
+
+    let (out, doc) = repo.scan_env(&[], None, true, &[("RVL_ALLOW_MISSING_HELPERS", "1")]);
+    let all = combined(&out);
+    assert_eq!(exit_of(&out, &doc, &all), 0, "{all}");
+    assert!(verdict(&all).contains("NOT CLEAN"), "{all}");
+    assert!(!all.contains("not checked: helper"), "{all}");
+}
+
+/// Every string in a JSON document, keys and values.
+fn strings(v: &serde_json::Value, into: &mut Vec<String>) {
+    match v {
+        serde_json::Value::String(s) => into.push(s.clone()),
+        serde_json::Value::Array(a) => a.iter().for_each(|x| strings(x, into)),
+        serde_json::Value::Object(o) => {
+            for (k, x) in o {
+                into.push(k.clone());
+                strings(x, into);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The `--out` document of a C#-only repository with no C# helper names C#
+/// as not installed, exits 0, and calls nothing clean.
+#[cfg(unix)]
+#[test]
+fn the_out_document_names_a_missing_csharp_helper_and_never_says_clean() {
+    let repo = NoHelper::new();
+    repo.write("L.csproj", CSPROJ);
+    repo.write("Main.cs", CS_MAIN);
+    repo.commit_then_stage(&[]);
+    let (out, doc) = repo.scan(&[]);
+    let all = combined(&out);
+    assert_eq!(exit_of(&out, &doc, &all), 0, "{all}");
+    let doc = doc.unwrap();
+    let cov = &doc["coverage"];
+    let csharp = cov["lang_status"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|l| l["lang"] == "C#")
+        .unwrap_or_else(|| panic!("C# is in lang_status: {cov}"));
+    assert_eq!(csharp["state"], "not_installed", "{cov}");
+    assert!(
+        cov["degraded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|d| d["lang"] == "C#" && d["not_installed"] == true),
+        "{cov}"
+    );
+    let mut all_strings = Vec::new();
+    strings(&doc, &mut all_strings);
+    assert!(
+        !all_strings
+            .iter()
+            .any(|s| s.to_lowercase().contains("clean")),
+        "no field says clean: {all_strings:?}"
+    );
 }

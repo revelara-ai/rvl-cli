@@ -250,6 +250,7 @@ impl Repo {
             "RVL_BASE_REF",
             "GITHUB_BASE_REF",
             "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
+            "RVL_ALLOW_MISSING_HELPERS",
         ] {
             c.env_remove(k);
         }

@@ -15,9 +15,7 @@
 //! 0 so a broken retriever would not block a commit. That half is since
 //! reversed for a pass that read NO code site: a commit nobody read has no
 //! verdict, so the gate refuses it (exit 4) and names `rvl scan .` as the
-//! step that shows why. A helper or toolchain that is simply not installed is
-//! the exception: the commit goes through, and the verdict line names the
-//! language that went unread rather than calling the commit clean.
+//! step that shows why.
 //!
 //! These tests drive a real `git commit` through the hook the product installs,
 //! with a PATH that genuinely lacks `python3`, because the defect is not "a
@@ -208,12 +206,10 @@ fn assert_no_python(f: &PyRepo) {
     );
 }
 
-/// THE CASE. Python is the repo's only language and `python3` is not
-/// installed, so nothing was read. That is a machine not set up yet, not a
-/// broken scanner: the commit goes through, and the verdict line names the
-/// unread language instead of calling the commit clean.
+/// THE CASE. Python is the repo's only language, its retriever cannot run, so
+/// NOTHING was scanned -- and the verdict line said "commit clean".
 #[test]
-fn a_commit_whose_only_toolchain_is_not_installed_is_named_and_never_called_clean() {
+fn a_commit_whose_only_retriever_cannot_run_is_never_called_clean() {
     let f = PyRepo::new();
     assert_no_python(&f);
     f.install_hook("--pre-commit");
@@ -227,22 +223,30 @@ fn a_commit_whose_only_toolchain_is_not_installed_is_named_and_never_called_clea
         .unwrap();
     let all = combined(&out);
 
+    // The commit read no code at all, so the gate has no verdict to give it.
     assert!(
-        out.status.success(),
-        "a toolchain that is not installed must not block a commit:\n{all}"
+        !out.status.success(),
+        "a commit nobody read must not pass the gate:\n{all}"
     );
-    assert_ne!(f.head(), before, "the commit is created");
+    assert_eq!(f.head(), before, "no commit may be created");
     assert!(
-        !all.contains("commit clean") && !all.contains("NOT CLEAN"),
-        "the verdict is neither clean nor a failure:\n{all}"
-    );
-    assert!(
-        all.contains("Python not checked: helper not installed"),
-        "the verdict line names the unread language:\n{all}"
+        !all.contains("commit clean"),
+        "THE CASE: a scan that read nothing reported a clean commit:\n{all}"
     );
     assert!(
-        all.contains("Python: not installed") && all.contains("python3"),
-        "COVERAGE names what to install:\n{all}"
+        all.contains("NOT CLEAN") && all.contains("0 code sites scanned"),
+        "the verdict line must state that nothing was scanned:\n{all}"
+    );
+    assert!(all.contains("rvl scan ."), "and name the next step:\n{all}");
+    // The incremental path must be at least as loud as the full path, which
+    // has rendered this since an earlier change.
+    assert!(
+        all.contains("INCOMPLETE"),
+        "the coverage block must say the call-site lane never ran:\n{all}"
+    );
+    assert!(
+        all.contains("python3"),
+        "and must name the missing prerequisite:\n{all}"
     );
 }
 

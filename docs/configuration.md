@@ -107,6 +107,7 @@ headless and CI use work with no config file at all.
 | `RVL_ALLOW_UNSIGNED_PLUGIN=1` | Accept plugin content from a server with no signing key |
 | `RVL_TRUST_PLUGIN_SIGNING_KEY=<fingerprint>` | Trust a changed plugin signing key. The value must be the `sha256:…` fingerprint of the key the server serves; see [agent-skills](agent-skills.md#the-signing-key-is-trusted-on-first-use) |
 | `RVL_ALLOW_MISSING_CHECKSUM=1` | Accept a skills/plugin download whose server sent no transport-checksum header (self-hosted servers) |
+| `RVL_ALLOW_MISSING_HELPERS=1` | Run the scan even when no language with production sources has its helper installed. Without it such a scan is refused; a repository where some languages have their helper is scanned either way, with each missing helper listed under COVERAGE. A missing C# helper is never refused |
 | `RVL_NO_AGENT=1` | Hard kill switch for hook-mode agent adjudication; overrides every opt-in |
 | `RVL_AGENT_CMD` | Explicit command for the hook-adjudication agent adapter (otherwise `agent:` in `~/.revelara/config.yaml`, else claude/copilot on `PATH`) |
 | `RVL_SRC` | Point `doctor` at an rvl source clone so `--fix` can find `helpers/csindex` to build |

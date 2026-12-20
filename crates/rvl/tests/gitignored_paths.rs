@@ -105,6 +105,7 @@ fn a_scan_reports_no_file_from_a_gitignored_directory() {
         .env("RVL_CACHE_DIR", dir.path().join("cache"))
         .env("HOME", dir.path().join("home"))
         .env("RVL_OFFLINE", "1")
+        .env("RVL_ALLOW_MISSING_HELPERS", "1")
         .output()
         .expect("failed to run rvl");
     let text = std::fs::read_to_string(&out_path).unwrap_or_else(|_| {

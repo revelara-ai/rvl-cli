@@ -77,7 +77,7 @@ out=$work/findings.json
 set +e
 env -u RVL_GOINDEX -u RVL_PYINDEX -u RVL_RUSTINDEX -u RVL_TSINDEX \
   -u RVL_CSINDEX -u RVL_JAVAINDEX -u RVL_CINDEX -u RVL_HELPER_DIR \
-  -u LIBCLANG_PATH \
+  -u RVL_ALLOW_MISSING_HELPERS -u LIBCLANG_PATH \
   HOME="$work/home" RVL_CACHE_DIR="$work/cache" \
   "$rvl" scan "$work/repo" --strict --specs-file "$specs" --out "$out" \
   </dev/null >"$work/stdout" 2>"$work/stderr"
