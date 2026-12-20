@@ -574,6 +574,7 @@ class JavaIndexTest {
         deepBesideNormal("Chain.java", chainSrc, fetcherSrc);
         deepBesideNormal("Concat.java", concatSrc, fetcherSrc);
         tooDeepBesideNormal(fetcherSrc);
+        pastTheLimitIsNamed();
 
         // The fixture's own packets do not change when a deep file sits
         // beside it.
@@ -673,6 +674,27 @@ class JavaIndexTest {
             check(List.of().equals(unreadOf(fetcherOnly[0])),
                     "a --files run that leaves the deep file out names no unread file, got "
                             + unreadOf(fetcherOnly[0]));
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
+    // A 25000-link chain fits the worker's stack, but it nests past the
+    // helper's limit: it is named and skipped on every run, not read on a
+    // run that happens to have the stack for it.
+    static void pastTheLimitIsNamed() throws Exception {
+        StringBuilder chain = new StringBuilder("new StringBuilder()");
+        for (int i = 0; i < 25000; i++) {
+            chain.append(".append(1)");
+        }
+        String src = "package com.example.deep;\n\nclass Lengthy {\n"
+                + "    String build() {\n        return " + chain + ".toString();\n    }\n}\n";
+        Path dir = Files.createTempDirectory("javaindex-deep");
+        try {
+            Files.writeString(dir.resolve("Lengthy.java"), src);
+            String[] outErr = runCapture("--retrieve", "--root", dir.toString(), "--name", "deep");
+            check(List.of("Lengthy.java").equals(unreadOf(outErr[0])),
+                    "a chain past the nesting limit is named unread, got " + unreadOf(outErr[0]));
         } finally {
             deleteTree(dir);
         }
