@@ -9,3 +9,4 @@ serde_json = { workspace = true }
 anyhow = { workspace = true }
 rvl-core = { path = "../rvl-core" }
 rvl-spec = { path = "../rvl-spec" }
+rvl-config = { path = "../rvl-config" }

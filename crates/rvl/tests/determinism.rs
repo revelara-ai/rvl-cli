@@ -266,14 +266,15 @@ fn g1_client_calls_scan_the_same_twice() {
 fn g2_server_entries_scan_the_same_twice() {
     let seed = include_str!("testdata/server_specs_seed.json");
     let mut fx = Fixture::new(seed);
-    let routes = fx.write(
+    fx.write(
         "routes.go",
         "package main\n\nfunc routes() {\n\tmux.HandleFunc(\"/users\", users)\n\tmux.HandleFunc(\"/orders\", orders)\n}\n",
     );
     let entry = |line: u32, snippet: &str| {
         serde_json::json!({
             "snapshot_id": "fixture",
-            "file_path": routes.to_str().unwrap(),
+            // Repo-relative, as the helpers emit it.
+            "file_path": "routes.go",
             "line_number": line,
             "func": "HandleFunc",
             "client_type": "net/http.ServeMux",

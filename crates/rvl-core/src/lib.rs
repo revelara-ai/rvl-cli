@@ -214,7 +214,7 @@ pub struct ConstArg {
 }
 
 /// A piece of retrieved source with enough provenance to cite it.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Snippet {
     #[serde(default)]
     pub file: String,
@@ -784,6 +784,17 @@ pub struct ConfigFact {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub zero_fields: Vec<String>,
+    /// A config property whose value is a function in the repository that
+    /// puts a timeout on every request the client makes (a custom `fetch`):
+    /// `symbol` is the property, `file` and `line` the function. The
+    /// construction bounds its calls as a set timeout field does, under a
+    /// name no spec lists. Additive: left off the wire when empty.
+    #[serde(
+        default,
+        deserialize_with = "null_as_default",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub timeout_via: Vec<Snippet>,
     #[serde(default)]
     pub file: String,
     #[serde(default)]

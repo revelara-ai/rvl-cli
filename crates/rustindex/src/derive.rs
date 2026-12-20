@@ -848,6 +848,7 @@ pub fn derive(
                 type_name: c.type_name.clone(),
                 fields: vec![field.clone()],
                 zero_fields: Vec::new(),
+                timeout_via: Vec::new(),
                 file: c.file.clone(),
                 line: c.line,
                 source: c.source.clone(),
