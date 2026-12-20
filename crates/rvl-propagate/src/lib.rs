@@ -1107,18 +1107,26 @@ fn judge(
                         .call_family_for(spec, site)
                         .and_then(|f| client.get(&f))
                     {
-                        match bound {
+                        // Where the bound is set, when a construction sets it
+                        // in a function its config names.
+                        let (agreed, from) = match bound {
+                            ServedBound::Agreed(b) => (Some(*b), String::new()),
+                            ServedBound::AgreedVia(b, at) => (Some(*b), format!(", set in {at}")),
+                            ServedBound::Conflict(_) => {
+                                client_unresolved = true;
+                                (None, String::new())
+                            }
+                            ServedBound::None => (None, String::new()),
+                        };
+                        match agreed {
                             // Untraced: the family bound is another client's.
-                            ServedBound::Agreed(Bounds::WholeCall) if untraced => {
-                                untraced_family = true
+                            Some(Bounds::WholeCall) if untraced => untraced_family = true,
+                            Some(Bounds::WholeCall) => whole.push(format!(
+                                "repo constructs this client's family with a single, unconflicted whole-call timeout{from}"
+                            )),
+                            Some(Bounds::PhaseOnly) => {
+                                phase.push(format!("repo client config bounds only a phase{from}"))
                             }
-                            ServedBound::Agreed(Bounds::WholeCall) => whole.push(
-                                "repo constructs this client's family with a single, unconflicted whole-call timeout".into(),
-                            ),
-                            ServedBound::Agreed(Bounds::PhaseOnly) => {
-                                phase.push("repo client config bounds only a phase".into())
-                            }
-                            ServedBound::Conflict(_) => client_unresolved = true,
                             _ => {}
                         }
                     }
