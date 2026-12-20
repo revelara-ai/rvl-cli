@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // G2: server-entry registrations are inventoried as sites
 // stamped site_kind "server_entry", with the framework identity as
@@ -88,5 +91,81 @@ func TestServerEntryFrameworkTableMatchesTypedRouters(t *testing.T) {
 		if got != c.want {
 			t.Errorf("%s.%s: got %v, want %v", c.typeStr, c.method, got, c.want)
 		}
+	}
+}
+
+// A service's own router type that embeds *http.ServeMux registers its routes
+// through its own Handle: each such call is a ServeMux registration carrying
+// the handler, limiter included. A router held in a named field is not.
+func TestServerEntrySeesRoutesOnARepositoryRouterThatEmbedsAMux(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"go.mod": "module example.invalid/lantern\n\ngo 1.22\n",
+		"api/routes.go": `package api
+
+import "net/http"
+
+type limiter struct{}
+
+func (limiter) LimitFunc(h http.HandlerFunc) http.Handler { return h }
+
+type Server struct{ itemLimiter limiter }
+
+func (s *Server) listItems(w http.ResponseWriter, r *http.Request) {}
+func (s *Server) addItem(w http.ResponseWriter, r *http.Request)   {}
+
+type routes struct {
+	*http.ServeMux
+	seen []string
+}
+
+func newRoutes() *routes { return &routes{ServeMux: http.NewServeMux()} }
+
+func (r *routes) Handle(pattern string, h http.Handler) {
+	r.seen = append(r.seen, pattern)
+	r.ServeMux.Handle(pattern, h)
+}
+
+func (s *Server) mount() *routes {
+	mux := newRoutes()
+	mux.Handle("GET /api/items", s.itemLimiter.LimitFunc(s.listItems))
+	mux.Handle("POST /api/items", s.itemLimiter.LimitFunc(s.addItem))
+	return mux
+}
+`,
+		"held/held.go": `package held
+
+import "net/http"
+
+type wrapper struct {
+	mux *http.ServeMux
+}
+
+func (w *wrapper) Handle(pattern string, h http.Handler) {}
+
+func mount(h http.Handler) *wrapper {
+	w := &wrapper{mux: http.NewServeMux()}
+	w.Handle("GET /api/lamps", h)
+	return w
+}
+`,
+	})
+	var limited int
+	for _, s := range runRetrieve(root, "lantern") {
+		if s.SiteKind != siteKindServerEntry || s.ClientType != "net/http.ServeMux" {
+			continue
+		}
+		if strings.Contains(s.File, "held") {
+			t.Fatalf("a router in a named field is not a registration: %+v", s)
+		}
+		if s.Symbol == "mount" {
+			if !strings.Contains(s.CallSite, "itemLimiter") {
+				t.Fatalf("the registration carries its handler: %q", s.CallSite)
+			}
+			limited++
+		}
+	}
+	if limited != 2 {
+		t.Fatalf("want 2 registrations through the embedding router, got %d", limited)
 	}
 }

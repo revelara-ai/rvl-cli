@@ -368,7 +368,14 @@ func isAllDigits(s string) bool {
 // registration the table recognizes, and the framework identity to stamp as
 // client_type. Resolution is fully typed: a receiver whose type does not
 // resolve to a known router type abstains, never guesses.
-func serverEntryClientType(info *types.Info, sel *ast.SelectorExpr, callee *types.Func) (string, bool) {
+//
+// A service's own router type that embeds a known router (an unnamed field,
+// pointer or value) and wraps its registration methods is that router: its
+// mux.Handle(...) is the registration, with the handler in the call text,
+// while the forwarding call inside the wrapper names no handler. One level
+// of embedding only, and only for a type the repository declares; a router
+// held in a named field abstains.
+func serverEntryClientType(info *types.Info, sel *ast.SelectorExpr, callee *types.Func, repoMods []string) (string, bool) {
 	if callee == nil {
 		return "", false
 	}
@@ -381,11 +388,40 @@ func serverEntryClientType(info *types.Info, sel *ast.SelectorExpr, callee *type
 	}
 	typeStr := strings.TrimPrefix(t.String(), "*")
 	methods, known := serverEntryFrameworks[normalizeVersionedType(typeStr)]
-	if !known || !methods[callee.Name()] {
+	if known {
+		if !methods[callee.Name()] {
+			return "", false
+		}
+		return typeStr, true
+	}
+	return embeddedRouterType(t, callee.Name(), repoMods)
+}
+
+// embeddedRouterType returns the known router type that t, a repository
+// type, embeds directly and whose registration methods include method.
+func embeddedRouterType(t types.Type, method string, repoMods []string) (string, bool) {
+	if p, ok := t.(*types.Pointer); ok {
+		t = p.Elem()
+	}
+	named, ok := t.(*types.Named)
+	if !ok || named.Obj().Pkg() == nil || !inRepo(repoMods, named.Obj().Pkg().Path()) {
 		return "", false
 	}
-	return typeStr, true
-
+	st, ok := named.Underlying().(*types.Struct)
+	if !ok {
+		return "", false
+	}
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Embedded() {
+			continue
+		}
+		typeStr := strings.TrimPrefix(f.Type().String(), "*")
+		if methods, known := serverEntryFrameworks[normalizeVersionedType(typeStr)]; known && methods[method] {
+			return typeStr, true
+		}
+	}
+	return "", false
 }
 
 type srcIndex struct {
@@ -889,7 +925,7 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string, given []
 		return ordered, depth, roots, len(frontier) > 0
 	}
 
-	pools := newPoolIndex(pkgs, reach, funcs, rel)
+	pools := newPoolIndex(pkgs, reach, funcs, rel, repoMods)
 
 	lastRepoConfig = RepoConfig{Kind: "repo_config", Snapshot: name, Constructions: append(lastRepoConfig.Constructions, configFacts...)}
 
@@ -947,7 +983,7 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string, given []
 					// gate and emit a route registration as a client call. A
 					// matched registration emits one server_entry record and
 					// never a G1 site.
-					if ct, isServer := serverEntryClientType(info, sel, callee); isServer {
+					if ct, isServer := serverEntryClientType(info, sel, callee, repoMods); isServer {
 						file, line := rel(p, c)
 						out = append(out, RetrievedSite{
 							Snapshot: name, File: file, Line: line,
