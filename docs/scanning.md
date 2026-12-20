@@ -16,7 +16,9 @@ for the map.
 ## Install
 
 ```sh
-brew install --cask revelara-ai/tap/rvl
+brew tap revelara-ai/tap
+brew trust revelara-ai/tap
+brew install --cask rvl
 ```
 
 `rvl` ships as a Homebrew cask, not a formula, so the `--cask` flag is

@@ -15,9 +15,15 @@ See [Privacy](docs/privacy.md).
 
 ## Install
 
+On macOS or Linux, install with Homebrew:
+
 ```sh
-brew install --cask revelara-ai/tap/rvl
+brew tap revelara-ai/tap
+brew trust revelara-ai/tap
+brew install --cask rvl
 ```
+
+Homebrew asks you to trust a third-party tap once; the second line does that.
 
 The cask installs `rvl` plus the `goindex`, `cindex` and `rustindex`
 retriever helpers beside the binary; the remaining helpers are embedded in
