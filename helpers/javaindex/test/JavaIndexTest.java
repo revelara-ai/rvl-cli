@@ -600,8 +600,16 @@ class JavaIndexTest {
             Files.writeString(dir.resolve("src/com/example/deep/Chain.java"), chainSrc);
             List<Map<String, Object>> beside = tryRetrieve("--retrieve", "--root", dir.toString(),
                     "--name", "fx");
-            check(fixture.equals(beside), "the fixture's packets are the same with a deep file"
-                    + " beside it");
+            check(withoutStats(fixture).equals(withoutStats(beside)),
+                    "the fixture's packets are the same with a deep file beside it");
+            // The run's counts take in the one more file, and it is read.
+            Map<String, Object> was = statsOf(fixture);
+            Map<String, Object> now = statsOf(beside);
+            check(was != null && now != null
+                            && now.get("files_total").equals((Long) was.get("files_total") + 1)
+                            && now.get("files_parsed").equals((Long) was.get("files_parsed") + 1)
+                            && new ArrayList<>().equals(now.get("files_failed_paths")),
+                    "with a deep file beside the fixture, the run counts it read, got " + now);
         } finally {
             deleteTree(dir);
         }
@@ -744,6 +752,28 @@ class JavaIndexTest {
             Map<String, Object> rec = (Map<String, Object>) new Json(line).parse();
             if ("retrieval_stats".equals(rec.get("kind"))) {
                 return rec.get("files_failed_paths");
+            }
+        }
+        return null;
+    }
+
+    // withoutStats is a run's records less its retrieval_stats record, whose
+    // counts follow the files the run was given.
+    static List<Map<String, Object>> withoutStats(List<Map<String, Object>> records) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> rec : records) {
+            if (!"retrieval_stats".equals(rec.get("kind"))) {
+                out.add(rec);
+            }
+        }
+        return out;
+    }
+
+    // statsOf is a run's retrieval_stats record, or null when it has none.
+    static Map<String, Object> statsOf(List<Map<String, Object>> records) {
+        for (Map<String, Object> rec : records) {
+            if ("retrieval_stats".equals(rec.get("kind"))) {
+                return rec;
             }
         }
         return null;
