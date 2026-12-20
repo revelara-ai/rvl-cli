@@ -1580,3 +1580,110 @@ test('TLS and database settings carry the value as const_args', () => {
     { index: 0, name: 'NODE_TLS_REJECT_UNAUTHORIZED', value: 'reject', how: 'name' },
   ]);
 });
+
+// ---- A request timeout set in a client's custom fetch ----------------------
+
+// One repository with a stub client package and one client module, whose
+// source is `client`. Returns the repo_config constructions of a run over it.
+function customFetchConstructions(client) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsx-fetch-'));
+  try {
+    const pkg = path.join(dir, 'node_modules', 'apiwire');
+    fs.mkdirSync(pkg, { recursive: true });
+    fs.writeFileSync(
+      path.join(pkg, 'package.json'),
+      JSON.stringify({ name: 'apiwire', version: '2.4.0', types: 'index.d.ts' }),
+    );
+    fs.writeFileSync(
+      path.join(pkg, 'index.d.ts'),
+      [
+        'export type Fetcher = (input: Request, init?: RequestInit) => Promise<Response>;',
+        'export interface ClientOptions { baseUrl?: string; fetch?: Fetcher; }',
+        'export interface Client<P> { GET(path: string): Promise<unknown>; }',
+        'export declare function vendorFetch(input: Request, init?: RequestInit): Promise<Response>;',
+        'export default function createClient<P>(options?: ClientOptions): Client<P>;',
+        '',
+      ].join('\n'),
+    );
+    fs.writeFileSync(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'shelf-app', dependencies: { apiwire: '2.4.0' } }),
+    );
+    fs.mkdirSync(path.join(dir, 'src', 'routes'), { recursive: true });
+    fs.writeFileSync(path.join(dir, 'src', 'client.ts'), client);
+    fs.writeFileSync(
+      path.join(dir, 'src', 'routes', 'items.ts'),
+      'import { api } from "../client";\nexport async function listItems() {\n  return api.GET("/items");\n}\n',
+    );
+    const recs = run('--retrieve', '--root', dir)
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .filter((r) => r.kind === 'repo_config');
+    assert.strictEqual(recs.length, 1);
+    return recs[0].constructions;
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+const CLIENT_HEAD = 'import createClient from "apiwire";\nconst SHELF_MS = 12_000;\n';
+const CLIENT_TAIL = 'export const api = createClient<{}>({ baseUrl: "/api", fetch: shelfFetch });\n';
+
+test('a client whose fetch function times out each request records a timeout', () => {
+  for (const [form, fn, line] of [
+    [
+      'function declaration',
+      'function shelfFetch(input: Request): Promise<Response> {\n  return fetch(input, { signal: AbortSignal.timeout(SHELF_MS) });\n}\n',
+      3,
+    ],
+    [
+      'const arrow function',
+      'const shelfFetch = (input: Request) =>\n  fetch(input, { signal: AbortSignal.timeout(SHELF_MS) });\n',
+      3,
+    ],
+    [
+      'AbortSignal.any',
+      'const shelfFetch = async (input: Request, init?: RequestInit) => {\n  const signal = AbortSignal.any([init?.signal, AbortSignal.timeout(SHELF_MS)]);\n  return fetch(input, { ...init, signal });\n};\n',
+      3,
+    ],
+    [
+      'AbortSignal.any written inline',
+      'const shelfFetch = function (input: Request, init: RequestInit) {\n  return fetch(input, { ...init, signal: AbortSignal.any([init.signal!, AbortSignal.timeout(SHELF_MS)]) });\n};\n',
+      3,
+    ],
+  ]) {
+    const got = customFetchConstructions(CLIENT_HEAD + fn + CLIENT_TAIL);
+    assert.deepStrictEqual(
+      got,
+      [
+        {
+          type: 'apiwire.Client',
+          fields: [],
+          timeout_via: [{ file: 'src/client.ts', line, symbol: 'fetch' }],
+        },
+      ],
+      form,
+    );
+  }
+});
+
+test('a fetch function that passes no timeout signal records no timeout', () => {
+  for (const [form, fn] of [
+    [
+      'a controller with no timer',
+      'function shelfFetch(input: Request): Promise<Response> {\n  return fetch(input, { signal: new AbortController().signal });\n}\n',
+    ],
+    [
+      'a timeout signal never passed',
+      'function shelfFetch(input: Request): Promise<Response> {\n  const unused = AbortSignal.timeout(SHELF_MS);\n  void unused;\n  return fetch(input);\n}\n',
+    ],
+    [
+      'a function from a package',
+      'import { vendorFetch as shelfFetch } from "apiwire";\n',
+    ],
+  ]) {
+    const got = customFetchConstructions(CLIENT_HEAD + fn + CLIENT_TAIL);
+    assert.deepStrictEqual(got, [], form);
+  }
+});

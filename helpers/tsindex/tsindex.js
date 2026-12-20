@@ -460,6 +460,139 @@ function firstObjectArg(node) {
   return ts.isObjectLiteralExpression(args[0]) ? args[0] : null;
 }
 
+// A config property can bound every request without naming a timeout: a
+// client's `fetch: boundedFetch`, where the function wraps each request in
+// `AbortSignal.timeout(ms)`. requestTimeoutVia reads the function a property
+// names, ONE hop: a function declaration or a `const` bound to an arrow
+// function or function expression, declared in a scanned file (a dependency's
+// function is never read), or a function written inline. It returns, for each
+// property whose function passes a timeout signal to a request, `{file, line,
+// symbol: <property name>}` locating that function.
+function requestTimeoutVia(objLiteral, checker, isScanned, relPathOf) {
+  const out = [];
+  if (!objLiteral || !ts.isObjectLiteralExpression(objLiteral)) return out;
+  for (const p of objLiteral.properties) {
+    let fn = null;
+    if (ts.isPropertyAssignment(p)) {
+      fn = functionOf(p.initializer, checker, false);
+    } else if (ts.isShorthandPropertyAssignment(p)) {
+      fn = functionOf(p.name, checker, true);
+    }
+    if (!fn || !isScanned(fn.getSourceFile()) || !passesTimeoutSignal(fn, checker)) continue;
+    const sf = fn.getSourceFile();
+    const { line } = sf.getLineAndCharacterOfPosition(fn.getStart());
+    out.push({ file: relPathOf(sf.fileName), line: line + 1, symbol: propertyName(p) });
+  }
+  return out;
+}
+
+// functionOf resolves a property value to the function it names: an inline
+// arrow/function expression, or an identifier declared as a function or as a
+// `const` holding one (through an import alias). `shorthand` reads the value
+// symbol of `{ fetch }`. Null for anything else.
+function functionOf(expr, checker, shorthand) {
+  if (!expr) return null;
+  if (ts.isArrowFunction(expr) || ts.isFunctionExpression(expr)) return expr;
+  if (!ts.isIdentifier(expr)) return null;
+  let sym;
+  try {
+    sym = shorthand
+      ? checker.getShorthandAssignmentValueSymbol(expr.parent)
+      : checker.getSymbolAtLocation(expr);
+    if (sym && sym.flags & ts.SymbolFlags.Alias) sym = checker.getAliasedSymbol(sym);
+  } catch (_e) {
+    return null;
+  }
+  const decl = sym && (sym.valueDeclaration || (sym.declarations && sym.declarations[0]));
+  if (!decl) return null;
+  if (ts.isFunctionDeclaration(decl) && decl.body) return decl;
+  if (
+    ts.isVariableDeclaration(decl) &&
+    decl.initializer &&
+    (ts.isArrowFunction(decl.initializer) || ts.isFunctionExpression(decl.initializer)) &&
+    ts.isVariableDeclarationList(decl.parent) &&
+    decl.parent.flags & ts.NodeFlags.Const
+  ) {
+    return decl.initializer;
+  }
+  return null;
+}
+
+// passesTimeoutSignal reports whether a function's body gives a request a
+// signal that times out: an object literal argument of a call or `new` whose
+// `signal` is `AbortSignal.timeout(...)`, `AbortSignal.any([...])` holding
+// one, or a `const` declared in the body holding either. A timeout signal
+// that is built and never passed as a request's `signal` does not count.
+function passesTimeoutSignal(fn, checker) {
+  let found = false;
+  const visit = (node) => {
+    if (found) return;
+    if ((ts.isCallExpression(node) || ts.isNewExpression(node)) && node.arguments) {
+      for (const arg of node.arguments) {
+        if (!ts.isObjectLiteralExpression(arg)) continue;
+        for (const p of arg.properties) {
+          if (propertyName(p) !== 'signal') continue;
+          const value = ts.isPropertyAssignment(p)
+            ? p.initializer
+            : ts.isShorthandPropertyAssignment(p)
+              ? localConstValue(p.name, fn, checker, true)
+              : null;
+          if (isTimeoutSignal(value) || isTimeoutSignal(localConstValue(value, fn, checker, false))) {
+            found = true;
+            return;
+          }
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  if (fn.body) visit(fn.body);
+  return found;
+}
+
+// localConstValue returns the initializer of the `const` an identifier names
+// when that const is declared inside `fn`, else null.
+function localConstValue(id, fn, checker, shorthand) {
+  if (!id || !ts.isIdentifier(id)) return null;
+  let sym;
+  try {
+    sym = shorthand ? checker.getShorthandAssignmentValueSymbol(id.parent) : checker.getSymbolAtLocation(id);
+  } catch (_e) {
+    return null;
+  }
+  const decl = sym && sym.valueDeclaration;
+  if (
+    !decl ||
+    !ts.isVariableDeclaration(decl) ||
+    !decl.initializer ||
+    !ts.isVariableDeclarationList(decl.parent) ||
+    !(decl.parent.flags & ts.NodeFlags.Const) ||
+    decl.pos < fn.pos ||
+    decl.end > fn.end
+  ) {
+    return null;
+  }
+  return decl.initializer;
+}
+
+// isTimeoutSignal: `AbortSignal.timeout(...)`, or `AbortSignal.any([...])`
+// with one among its elements.
+function isTimeoutSignal(expr) {
+  if (!expr || !ts.isCallExpression(expr)) return false;
+  const callee = expr.expression;
+  if (
+    !ts.isPropertyAccessExpression(callee) ||
+    !ts.isIdentifier(callee.expression) ||
+    callee.expression.text !== 'AbortSignal'
+  ) {
+    return false;
+  }
+  if (callee.name.text === 'timeout') return true;
+  if (callee.name.text !== 'any') return false;
+  const list = expr.arguments[0];
+  return !!list && ts.isArrayLiteralExpression(list) && list.elements.some(isTimeoutSignal);
+}
+
 // isFactoryCall reports whether a CallExpression is a known client factory
 // (`axios.create`, `got.extend`, `createPool`, ...), keyed on the callee's last
 // name so both `createPool(...)` and `mysql.createPool(...)` qualify.
@@ -1869,6 +2002,7 @@ function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
     checker,
     snapshot,
     (sf) => isScanned(sf) && isProduction(relPathOf(sf.fileName)),
+    relPathOf,
   );
   repoConfig.test_files_skipped = skippedTests.size;
   // NAMED, not just counted: rvl's packet index flags each skipped file so a
@@ -1902,12 +2036,14 @@ function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
 
 // collectRepoConfig walks EVERY scanned source file (repo-scoped, so never
 // restricted by the incremental --files filter) for client CONSTRUCTIONS whose
-// config literal sets a timeout-ish field, deduped to one `{type, fields}` entry
-// per distinct constructed type (fields unioned across constructions of that
-// type). Returns the repo_config packet the config lane consumes. A construction
-// with no timeout-ish field is dropped; a run with none yields an empty array.
-function collectRepoConfig(program, checker, snapshot, isScanned) {
-  const byType = new Map(); // type -> Set(field names)
+// config literal sets a timeout-ish field or names a function that puts a
+// timeout on every request, deduped to one `{type, fields, timeout_via}` entry
+// per distinct constructed type (both unioned across constructions of that
+// type; `timeout_via` is left off when empty). Returns the repo_config packet
+// the config lane consumes. A construction with neither is dropped; a run with
+// none yields an empty array.
+function collectRepoConfig(program, checker, snapshot, isScanned, relPathOf) {
+  const byType = new Map(); // type -> {fields: Set(names), via: Map(key -> location)}
   for (const sf of program.getSourceFiles()) {
     if (!isScanned(sf)) continue;
     const visit = (node) => {
@@ -1920,12 +2056,14 @@ function collectRepoConfig(program, checker, snapshot, isScanned) {
       if (objArg) {
         const fields = new Set();
         collectTimeoutFields(objArg, 0, fields);
-        if (fields.size > 0) {
+        const via = requestTimeoutVia(objArg, checker, isScanned, relPathOf);
+        if (fields.size > 0 || via.length > 0) {
           const type = constructedType(node, checker, program);
           if (type) {
-            const set = byType.get(type) || new Set();
-            for (const f of fields) set.add(f);
-            byType.set(type, set);
+            const entry = byType.get(type) || { fields: new Set(), via: new Map() };
+            for (const f of fields) entry.fields.add(f);
+            for (const v of via) entry.via.set(`${v.symbol} ${v.file}:${v.line}`, v);
+            byType.set(type, entry);
           }
         }
       }
@@ -1934,7 +2072,15 @@ function collectRepoConfig(program, checker, snapshot, isScanned) {
     visit(sf);
   }
   const constructions = [...byType.entries()]
-    .map(([type, fields]) => ({ type, fields: [...fields] }))
+    .map(([type, { fields, via }]) => {
+      const c = { type, fields: [...fields] };
+      if (via.size > 0) {
+        c.timeout_via = [...via.entries()]
+          .sort(([a], [b]) => a.localeCompare(b))
+          .map(([, v]) => v);
+      }
+      return c;
+    })
     .sort((a, b) => a.type.localeCompare(b.type));
   return {
     packet_schema: PACKET_SCHEMA,

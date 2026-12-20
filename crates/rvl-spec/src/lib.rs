@@ -1164,6 +1164,10 @@ pub struct MisuseSpec {
 pub enum ServedBound {
     /// Every applicable spec agrees.
     Agreed(Bounds),
+    /// Every applicable spec agrees, and a construction sets the bound in a
+    /// function its config names rather than in a field: the text says where
+    /// (`its fetch function at src/client.ts:5`), for the finding's reason.
+    AgreedVia(Bounds, String),
     /// Specs disagree. Not resolved by picking a winner: taking the strongest
     /// is optimistic, and for a safety property optimism is the one bias you
     /// cannot afford. The affected sites abstain and a human decides.
@@ -1542,8 +1546,14 @@ impl SpecCache {
     /// unbounded calls. Within a family: `Agreed` iff every construction agrees,
     /// else `Conflict` (abstain). Constructions whose type has no family are
     /// skipped — never a basis for broadening.
+    ///
+    /// A construction whose config names a function that times out every
+    /// request (`timeout_via`) corroborates its type's spec whatever fields
+    /// the spec names: the bound is set, under a name the spec cannot list.
+    /// The family's bound then says where ([`ServedBound::AgreedVia`]).
     pub fn client_bound_by_family(&self, cfg: &RepoConfig) -> HashMap<Family, ServedBound> {
         let mut by_family: HashMap<Family, Vec<(String, Bounds)>> = HashMap::new();
+        let mut via_by_family: HashMap<Family, Vec<String>> = HashMap::new();
         for c in &cfg.constructions {
             let Some(spec) = self.config(&c.type_name) else {
                 continue;
@@ -1560,13 +1570,15 @@ impl SpecCache {
             // by a construction that sets one of them. A literal
             // that set only `Transport` is not a whole-call timeout, and
             // neither is one that set `Timeout: 0`: a zero duration is the
-            // field's "no timeout", so it counts as unset.
-            if spec.names_no_bounding_field()
-                || (!spec.fields.is_empty()
-                    && !c
-                        .fields
-                        .iter()
-                        .any(|f| spec.fields.contains(f) && !c.zero_fields.contains(f)))
+            // field's "no timeout", so it counts as unset. A function that
+            // times out every request is a bound set, whatever the fields.
+            if c.timeout_via.is_empty()
+                && (spec.names_no_bounding_field()
+                    || (!spec.fields.is_empty()
+                        && !c
+                            .fields
+                            .iter()
+                            .any(|f| spec.fields.contains(f) && !c.zero_fields.contains(f))))
             {
                 continue;
             }
@@ -1577,15 +1589,25 @@ impl SpecCache {
             if !seen.iter().any(|(t, _)| t == &c.type_name) {
                 seen.push((c.type_name.clone(), spec.bounds));
             }
+            let via = via_by_family.entry(fam).or_default();
+            for v in &c.timeout_via {
+                let at = format!("its {} function at {}:{}", v.symbol, v.file, v.line);
+                if !via.contains(&at) {
+                    via.push(at);
+                }
+            }
         }
         by_family
             .into_iter()
             .map(|(fam, seen)| {
                 let first = seen[0].1;
-                let bound = if seen.iter().all(|(_, b)| *b == first) {
+                let via = via_by_family.remove(&fam).unwrap_or_default();
+                let bound = if seen.iter().any(|(_, b)| *b != first) {
+                    ServedBound::Conflict(seen.iter().map(|(t, b)| format!("{t}={b:?}")).collect())
+                } else if via.is_empty() {
                     ServedBound::Agreed(first)
                 } else {
-                    ServedBound::Conflict(seen.iter().map(|(t, b)| format!("{t}={b:?}")).collect())
+                    ServedBound::AgreedVia(first, via.join(", "))
                 };
                 (fam, bound)
             })
@@ -1642,7 +1664,7 @@ pub fn spec_gate(spec: Option<&ApiSpec>) -> Option<(Verdict, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rvl_core::{ConfigFact, Site};
+    use rvl_core::{ConfigFact, Site, Snippet};
 
     fn api(blocking: Blocking, confidence: f64) -> ApiSpec {
         ApiSpec {
@@ -2164,6 +2186,46 @@ mod tests {
             c.client_bound_by_family(&repo_with(&[("net/http.Client", &["Timeout"])]))
                 .get(&Family::Http),
             Some(&ServedBound::Agreed(Bounds::WholeCall))
+        );
+    }
+
+    #[test]
+    fn a_function_that_times_out_every_request_carries_the_family_and_says_where() {
+        let via = |fields: &[&str]| {
+            let mut r = repo_with(&[("net/http.Client", fields)]);
+            r.constructions[0].timeout_via = vec![Snippet {
+                file: "src/client.ts".into(),
+                line: 5,
+                symbol: "fetch".into(),
+                source: String::new(),
+            }];
+            r
+        };
+        let want = Some(ServedBound::AgreedVia(
+            Bounds::WholeCall,
+            "its fetch function at src/client.ts:5".into(),
+        ));
+        // No field the spec names is set, and the bound is there all the same.
+        let named = cache_of(vec![cfg(
+            Bounds::WholeCall,
+            Scope::ThisClient,
+            &["Timeout"],
+            false,
+        )]);
+        assert_eq!(
+            named
+                .client_bound_by_family(&via(&[]))
+                .get(&Family::Http)
+                .cloned(),
+            want
+        );
+        // A spec that names no field has nothing else to corroborate it.
+        let bare = cache_of(vec![cfg(Bounds::WholeCall, Scope::ThisClient, &[], false)]);
+        assert_eq!(
+            bare.client_bound_by_family(&via(&[]))
+                .get(&Family::Http)
+                .cloned(),
+            want
         );
     }
 
