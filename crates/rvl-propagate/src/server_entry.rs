@@ -67,6 +67,28 @@ pub(crate) fn is_middleware_attachment(site: &Site) -> bool {
     MIDDLEWARE_METHODS.contains(&site.method.to_ascii_lowercase().as_str())
 }
 
+/// Package-name affixes Go gives a test double (`payfake`, `mockstore`).
+const GO_TEST_DOUBLE_AFFIXES: &[&str] = &["fake", "mock", "stub"];
+
+/// Whether `rel_path` is test-support code: a path the shared non-production
+/// classifier marks, or a Go file whose package directory is named as a test
+/// double.
+fn is_test_support(rel_path: &str) -> bool {
+    if rvl_config::non_production::path_token(rel_path).is_some() {
+        return true;
+    }
+    let Some((dir, _)) = rel_path.rsplit_once('/') else {
+        return false;
+    };
+    if !rel_path.ends_with(".go") {
+        return false;
+    }
+    let pkg = dir.rsplit('/').next().unwrap_or(dir).to_ascii_lowercase();
+    GO_TEST_DOUBLE_AFFIXES
+        .iter()
+        .any(|a| pkg.starts_with(a) || pkg.ends_with(a))
+}
+
 /// A string literal that reads as a route path: leading-slash paths
 /// (flask/fastapi/express/Go) or django's trailing-slash convention
 /// (`path("users/", ...)`). A bare word is NOT a path — accepting one would
@@ -155,10 +177,14 @@ fn patterns_for(specs: &SpecCache, control: &str, kind: &str) -> Vec<String> {
 /// RC-020, RC-069, RC-018. Sites whose `site_kind` is not `server_entry` are
 /// ignored — the applicability filter in the other direction, so a G1 call
 /// site can never satisfy a server-entry control.
+///
+/// A registration in test-support code (a fake server a test starts) is not
+/// the service's ingress and is dropped too: with nothing else inventoried,
+/// each control is not applicable.
 pub fn evaluate(sites: &[Site], specs: &SpecCache) -> Vec<ServerEntryFinding> {
     let entries: Vec<&Site> = sites
         .iter()
-        .filter(|s| s.site_kind == SITE_KIND_SERVER_ENTRY)
+        .filter(|s| s.site_kind == SITE_KIND_SERVER_ENTRY && !is_test_support(&s.file_path))
         .collect();
     vec![
         eval_health(&entries, specs),
@@ -664,6 +690,83 @@ mod tests {
         let f = by_control(&evaluate(&unlimited, &seed_specs()), "RC-069").clone();
         assert_eq!(f.verdict, Verdict::Violates);
         assert!(f.reason.contains("gateway"), "{}", f.reason);
+    }
+
+    #[test]
+    fn a_test_fake_server_is_not_the_services_ingress() {
+        let fake = || {
+            vec![
+                entry(
+                    "internal/payfake/server.go",
+                    10,
+                    "HandleFunc",
+                    r#"mux.HandleFunc("/v1/charges", charge)"#,
+                    Some("/v1/charges"),
+                ),
+                entry(
+                    "internal/payfake/server.go",
+                    11,
+                    "HandleFunc",
+                    r#"mux.HandleFunc("/v1/refunds", refund)"#,
+                    Some("/v1/refunds"),
+                ),
+                entry(
+                    "internal/payfake/server.go",
+                    12,
+                    "HandleFunc",
+                    r#"mux.HandleFunc("/v1/payouts", payout)"#,
+                    Some("/v1/payouts"),
+                ),
+            ]
+        };
+        let mut service = fake();
+        service.extend([
+            entry(
+                "api/routes.go",
+                30,
+                "Handle",
+                r#"mux.Handle("GET /api/items", s.itemLimiter.LimitFunc(s.listItems))"#,
+                Some("GET /api/items"),
+            ),
+            entry(
+                "api/routes.go",
+                31,
+                "Handle",
+                r#"mux.Handle("POST /api/items", s.itemLimiter.LimitFunc(s.addItem))"#,
+                Some("POST /api/items"),
+            ),
+        ]);
+        let f = by_control(&evaluate(&service, &seed_specs()), "RC-069").clone();
+        assert_eq!(f.verdict, Verdict::Satisfies, "{}", f.reason);
+        assert_eq!(f.evidence, vec!["api/routes.go:30", "api/routes.go:31"]);
+
+        let only_fake = evaluate(&fake(), &seed_specs());
+        for c in ["RC-020", "RC-069", "RC-018"] {
+            assert_eq!(by_control(&only_fake, c).verdict, Verdict::NotApplicable);
+        }
+
+        let unlimited = vec![entry(
+            "internal/payments/server.go",
+            7,
+            "HandleFunc",
+            r#"mux.HandleFunc("/v1/charges", charge)"#,
+            Some("/v1/charges"),
+        )];
+        let f = by_control(&evaluate(&unlimited, &seed_specs()), "RC-069").clone();
+        assert_eq!(f.verdict, Verdict::Violates);
+        assert_eq!(f.evidence, vec!["internal/payments/server.go:7"]);
+    }
+
+    #[test]
+    fn test_support_paths_are_recognized() {
+        assert!(is_test_support("internal/payfake/server.go"));
+        assert!(is_test_support("pkg/mockbank/bank.go"));
+        assert!(is_test_support("stubs/srv.go"));
+        assert!(is_test_support("internal/testdata/srv.go"));
+        assert!(!is_test_support("internal/payments/server.go"));
+        assert!(!is_test_support("main.go"));
+        // The package-name convention is Go's; other languages keep their paths.
+        assert!(!is_test_support("app/mockingbird/views.py"));
     }
 
     #[test]

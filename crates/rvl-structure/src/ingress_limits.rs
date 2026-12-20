@@ -607,8 +607,11 @@ const LIMITER_WORDS: &[&str] = &[
 
 /// Calls, lowercased, that install what the same line names on a router,
 /// a server or an app: middleware, a layer, an interceptor, a filter, a
-/// guard, or the handler a server serves.
+/// guard, the handler a server serves, or the handler a Go mux registers on
+/// a route.
 const REGISTRATIONS: &[&str] = &[
+    ".handle(",
+    ".handlefunc(",
     ".use(",
     ".layer(",
     ".wrap(",
@@ -1450,6 +1453,38 @@ mod tests {
             let f = verdict(&[GO_MOD, SERVER, WORKLOAD, installed]);
             assert_eq!(f.verdict, Verdict::Satisfies, "{installed:?}: {f:?}");
         }
+    }
+
+    /// A Go mux route whose handler is wrapped in a limiter on the same line
+    /// installs that limiter; a limiter only declared installs nothing.
+    #[test]
+    fn a_go_mux_route_wrapped_in_a_limiter() {
+        let routed = (
+            "internal/api/routes.go",
+            "package api
+
+func mount(mux *http.ServeMux) {
+	             mux.Handle(\"GET /x\", apiLimiter.LimitFunc(h))
+}
+",
+        );
+        let f = verdict(&[GO_MOD, SERVER, WORKLOAD, routed]);
+        assert_eq!(f.verdict, Verdict::Satisfies, "{f:?}");
+        assert!(
+            f.reason
+                .starts_with("rate-limit middleware installed on the router"),
+            "{f:?}"
+        );
+
+        let declared = (
+            "internal/api/limit.go",
+            "package api
+
+var apiLimiter = rate.NewLimiter(1, 1)
+",
+        );
+        let f = verdict(&[GO_MOD, SERVER, WORKLOAD, declared]);
+        assert_eq!(f.verdict, Verdict::Violates, "{f:?}");
     }
 
     /// A limiter whose value is templated abstains, and names the file and
