@@ -267,9 +267,20 @@ fn check_cold_and_warm(case: &Case) {
 /// A pre-commit hook scan whose only staged file is the bad one.
 fn check_hook(case: &Case) {
     let repo = Repo::new(case, true, true);
+    // The bad file is built to be too deep to read, and a JDK takes seconds
+    // to find that out: under the pre-commit default budget a busy machine
+    // cuts the read off first and the test sees a budget cut, not the file.
+    // The budget is not what this checks, so it is lifted out of the way.
     let (out, all, _) = repo.scan(
         case,
-        &["--incremental", "--changed-only", "--hook", "pre-commit"],
+        &[
+            "--incremental",
+            "--changed-only",
+            "--hook",
+            "pre-commit",
+            "--scan-budget",
+            "10m",
+        ],
     );
     // The helper read none of the files it was given, which the gate
     // reports as code it never read.
