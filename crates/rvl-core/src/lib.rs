@@ -283,6 +283,12 @@ pub struct Provenance {
     /// packet train.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub api_in_repo: bool,
+    /// Go only: the repository's own method this call goes through, which
+    /// hands it on to the library call the site names (`pkg.Type.Method`).
+    /// Absent when the call is made directly. Additive within the v2 packet
+    /// train.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wrapper: Option<String>,
     /// Python only: how many definitions the callee name matched. Ambiguity is
     /// the normal case without static types, so it is reported rather than
     /// silently inherited.
@@ -1204,6 +1210,20 @@ mod tests {
             !p.complete(),
             "a truncated search must not license reasoning from absence"
         );
+    }
+
+    #[test]
+    fn a_wrapper_in_provenance_survives_the_round_trip_and_is_absent_when_none() {
+        let p: Provenance =
+            serde_json::from_str(r#"{"wrapper":"example.com/app/vault.Conns.Exec"}"#).unwrap();
+        assert_eq!(
+            p.wrapper.as_deref(),
+            Some("example.com/app/vault.Conns.Exec")
+        );
+        let back = serde_json::to_string(&p).unwrap();
+        assert!(back.contains(r#""wrapper":"example.com/app/vault.Conns.Exec""#));
+        let none = serde_json::to_string(&Provenance::default()).unwrap();
+        assert!(!none.contains("wrapper"), "{none}");
     }
 
     #[test]

@@ -98,6 +98,10 @@ type Provenance struct {
 	// repository type that embeds *sql.DB has database/sql's ExecContext, and
 	// that call is not in the repository. Absent on the wire when false.
 	APIInRepo bool `json:"api_in_repo,omitempty"`
+	// The call goes through this repository method (pkgpath.Type.Method),
+	// which hands it to the library call the site names. Absent when the
+	// call is made directly.
+	Wrapper string `json:"wrapper,omitempty"`
 	CalleesTotal    int        `json:"callees_total"`
 	CalleesIncluded int        `json:"callees_included"`
 
@@ -562,6 +566,105 @@ func passesBoundedCtx(info *types.Info, caller *ast.FuncDecl, calleeID string,
 	return sawCall && allBounded
 }
 
+// libWrapper is a repository method that hands its call on to one library
+// method of the same name. A call to it is emitted as that library call.
+type libWrapper struct {
+	inner      *types.Func
+	clientType string // the inner call's receiver type
+	name       string // the wrapper, as pkgpath.Type.Method
+}
+
+// localWrappers returns the methods declared in the scanned repository whose
+// body makes exactly one call to a method of a type from outside it, that
+// call has the method's own name, and its first argument is the method's own
+// context.Context parameter. Keyed like localEmitters. One hop only: a method
+// that reaches the library through another repository method makes no
+// library call itself, so it is not listed.
+func localWrappers(pkgs []*packages.Package, repoMods []string) map[string]libWrapper {
+	out := map[string]libWrapper{}
+	for _, p := range pkgs {
+		if p.TypesInfo == nil {
+			continue
+		}
+		info := p.TypesInfo
+		for _, f := range p.Syntax {
+			for _, d := range f.Decls {
+				fd, ok := d.(*ast.FuncDecl)
+				if !ok || fd.Body == nil || fd.Recv == nil {
+					continue
+				}
+				fn, ok := info.Defs[fd.Name].(*types.Func)
+				if !ok {
+					continue
+				}
+				recv := fn.Type().(*types.Signature).Recv().Type()
+				if ptr, isPtr := recv.(*types.Pointer); isPtr {
+					recv = ptr.Elem()
+				}
+				named, ok := recv.(*types.Named)
+				if !ok || named.Obj().Pkg() == nil || !inRepo(repoMods, named.Obj().Pkg().Path()) {
+					continue
+				}
+				ctx := ctxParam(info, fd)
+				if ctx == nil {
+					continue
+				}
+				var only *ast.CallExpr
+				var inner *types.Func
+				calls := 0
+				ast.Inspect(fd.Body, func(x ast.Node) bool {
+					c, isCall := x.(*ast.CallExpr)
+					if !isCall {
+						return true
+					}
+					sel, isSel := c.Fun.(*ast.SelectorExpr)
+					if !isSel {
+						return true
+					}
+					m, _ := info.Uses[sel.Sel].(*types.Func)
+					if m == nil || m.Pkg() == nil || inRepo(repoMods, m.Pkg().Path()) ||
+						m.Type().(*types.Signature).Recv() == nil {
+						return true
+					}
+					calls++
+					only, inner = c, m
+					return true
+				})
+				if calls != 1 || inner.Name() != fn.Name() || len(only.Args) == 0 {
+					continue
+				}
+				if arg, isID := only.Args[0].(*ast.Ident); !isID || info.Uses[arg] != ctx {
+					continue
+				}
+				t := info.TypeOf(only.Fun.(*ast.SelectorExpr).X)
+				if t == nil {
+					continue
+				}
+				out[emitterKey(fn)] = libWrapper{
+					inner:      inner,
+					clientType: strings.TrimPrefix(t.String(), "*"),
+					name: named.Obj().Pkg().Path() + "." + named.Obj().Name() +
+						"." + fn.Name(),
+				}
+			}
+		}
+	}
+	return out
+}
+
+// ctxParam returns the first context.Context parameter of fd, or nil.
+func ctxParam(info *types.Info, fd *ast.FuncDecl) *types.Var {
+	for _, fld := range fd.Type.Params.List {
+		for _, n := range fld.Names {
+			v, _ := info.Defs[n].(*types.Var)
+			if v != nil && v.Type().String() == "context.Context" {
+				return v
+			}
+		}
+	}
+	return nil
+}
+
 // constArgs reports the arguments of `call` whose values the type checker
 // folds to constants, for free (schema v2). A literal token reports as
 // "literal"; a resolved constant reference or folded constant expression
@@ -932,6 +1035,7 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string, given []
 	}
 
 	pools := newPoolIndex(pkgs, reach, funcs, rel, repoMods)
+	wrappers := localWrappers(pkgs, repoMods)
 
 	lastRepoConfig = RepoConfig{Kind: "repo_config", Snapshot: name, Constructions: append(lastRepoConfig.Constructions, configFacts...)}
 
@@ -1008,6 +1112,12 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string, given []
 					if callee == nil {
 						return true
 					}
+					// A call through the repository's own thin wrapper is
+					// the library call the wrapper makes.
+					wrap, wrapped := wrappers[emitterKey(callee)]
+					if wrapped {
+						callee = wrap.inner
+					}
 					// A background-job registration surface (G3), a classic
 					// I/O call (G1) or a construction whose arguments are the
 					// security setting; anything else is not a site.
@@ -1051,6 +1161,9 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string, given []
 						rs.ClientType = strings.TrimPrefix(t.String(), "*")
 						rs.Prov.ClientTypeKnown = true
 					}
+					if wrapped {
+						rs.ClientType = wrap.clientType
+					}
 					// A reader call has no receiver value. The reader it is
 					// given stands in: its text, where it comes from, and
 					// (below) the values that reach it.
@@ -1077,6 +1190,9 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string, given []
 						ClientTypeKnown: rs.Prov.ClientTypeKnown,
 						APIInRepo: jobType == "" && callee.Pkg() != nil &&
 							inRepo(repoMods, callee.Pkg().Path()),
+					}
+					if wrapped {
+						rs.Prov.Wrapper = wrap.name
 					}
 					// Count the WHOLE traced ancestry, not just the emitted
 					// slice: how many callers were shown is a budget artefact,
