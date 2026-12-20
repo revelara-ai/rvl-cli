@@ -157,7 +157,9 @@ impl GoRepo {
         // A marker and a source file, so the repo's ONLY language is
         // unambiguous and the helper has something to load.
         for (name, body) in files {
-            std::fs::write(root.join(name), body).unwrap();
+            let p = root.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
         }
         git(&root, &["init", "-q", "-b", "main"]);
         git(&root, &["config", "user.email", "t@example.com"]);
@@ -304,7 +306,9 @@ impl GoRepo {
     }
 
     fn stage(&self, name: &str, body: &str) {
-        std::fs::write(self.root.join(name), body).unwrap();
+        let p = self.root.join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
         git(&self.root, &["add", name]);
     }
 }
@@ -549,7 +553,9 @@ fn a_repo_record_with_no_sites_is_a_real_scan() {
     let f = GoRepo::new();
     let stub = f.with_goindex_stub(
         "#!/bin/sh\necho '{\"packet_schema\":2,\"kind\":\"repo_config\",\
-         \"snapshot_id\":\"t\",\"constructions\":[]}'\nexit 0\n",
+         \"snapshot_id\":\"t\",\"constructions\":[]}'\n\
+         echo '{\"packet_schema\":2,\"kind\":\"retrieval_stats\",\"snapshot_id\":\"t\",\
+         \"lang\":\"go\",\"files_total\":1,\"files_parsed\":1}'\nexit 0\n",
     );
     f.stage("app.go", UNBOUNDED_GET);
 
@@ -666,4 +672,207 @@ fn a_python_repo_with_no_call_sites_still_passes() {
         "a language with no call sites is scanned, not degraded:\n{all}"
     );
     assert!(!all.contains("INCOMPLETE"), "{all}");
+}
+
+/// One language of the read-none cases: a marker, one production file, the
+/// helper override, and the repo-level record its helper writes besides the
+/// one that counts what it read.
+struct Stand {
+    lang: &'static str,
+    env: &'static str,
+    marker: (&'static str, &'static str),
+    source: (&'static str, &'static str),
+    /// A repo-level record that says nothing about the files read.
+    bare: &'static str,
+}
+
+const STANDS: &[Stand] = &[
+    Stand {
+        lang: "Go",
+        env: "RVL_GOINDEX",
+        marker: ("go.mod", "module example.invalid/lantern\n\ngo 1.22\n"),
+        source: (
+            "wick/flame.go",
+            "package wick\n\nfunc Burn() int { return 1 }\n",
+        ),
+        bare: r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"t","constructions":[]}"#,
+    },
+    Stand {
+        lang: "Python",
+        env: "RVL_PYINDEX",
+        marker: ("pyproject.toml", "[project]\nname = \"lantern\"\n"),
+        source: ("wick/flame.py", "def burn():\n    return 1\n"),
+        bare: r#"{"packet_schema":2,"kind":"retrieval_stats","snapshot_id":"t","lang":"python"}"#,
+    },
+    Stand {
+        lang: "TypeScript",
+        env: "RVL_TSINDEX",
+        marker: ("package.json", "{\"name\":\"lantern\"}\n"),
+        source: (
+            "src/flame.ts",
+            "export function burn(): number {\n  return 1;\n}\n",
+        ),
+        bare: r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"t","constructions":[]}"#,
+    },
+    Stand {
+        lang: "Java",
+        env: "RVL_JAVAINDEX",
+        marker: (
+            "pom.xml",
+            "<project><artifactId>lantern</artifactId></project>\n",
+        ),
+        source: (
+            "src/main/java/com/example/lantern/Flame.java",
+            "package com.example.lantern;\n\nclass Flame {\n    int burn() { return 1; }\n}\n",
+        ),
+        bare: r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"t","constructions":[]}"#,
+    },
+    Stand {
+        lang: "Rust",
+        env: "RVL_RUSTINDEX",
+        marker: (
+            "Cargo.toml",
+            "[package]\nname = \"lantern\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        ),
+        source: ("src/main.rs", "fn main() {\n    println!(\"lit\");\n}\n"),
+        bare: r#"{"packet_schema":2,"kind":"rust_workspace_provenance","snapshot_id":"t","workspaces":[]}"#,
+    },
+    Stand {
+        lang: "C/C++",
+        env: "RVL_CINDEX",
+        marker: ("Makefile", "all:\n\tcc -c src/flame.c\n"),
+        source: ("src/flame.c", "int burn(void) { return 1; }\n"),
+        bare: r#"{"packet_schema":2,"kind":"retrieval_stats","snapshot_id":"t","lang":"c_cpp","mode":"allowlist"}"#,
+    },
+    Stand {
+        lang: "C#",
+        env: "RVL_CSINDEX",
+        marker: (
+            "Lantern.csproj",
+            "<Project Sdk=\"Microsoft.NET.Sdk\"></Project>\n",
+        ),
+        source: (
+            "src/Flame.cs",
+            "namespace Lantern;\n\npublic class Flame\n{\n    public int Burn() => 1;\n}\n",
+        ),
+        bare: r#"{"packet_schema":2,"kind":"retrieval_stats","snapshot_id":"t","lang":"csharp"}"#,
+    },
+];
+
+/// A stand-in helper that exits 0 and prints `records`, and nothing else.
+fn stand_in(f: &GoRepo, name: &str, records: &[String]) -> PathBuf {
+    let mut body = String::from("#!/bin/sh\n");
+    for r in records {
+        body.push_str(&format!("echo '{r}'\n"));
+    }
+    body.push_str("exit 0\n");
+    f.with_helper_stub(name, &body)
+}
+
+fn counted(total: u32, parsed: u32) -> String {
+    format!(
+        r#"{{"packet_schema":2,"kind":"retrieval_stats","snapshot_id":"t","files_total":{total},"files_parsed":{parsed}}}"#
+    )
+}
+
+/// The two ways a helper says it read none of its files: a record counting
+/// none read, and no record of what it read at all.
+fn read_none(s: &Stand) -> [(&'static str, Vec<String>); 2] {
+    [
+        ("files_parsed 0", vec![s.bare.to_string(), counted(1, 0)]),
+        ("no retrieval record", vec![s.bare.to_string()]),
+    ]
+}
+
+fn scan(f: &GoRepo, s: &Stand, stub: &Path, extra: &[&str]) -> (Option<i32>, String) {
+    let out = f
+        .rvl()
+        .env(s.env, stub)
+        .args(["scan", "."])
+        .args(extra)
+        .arg("--specs-file")
+        .arg(f.specs())
+        .output()
+        .unwrap();
+    (out.status.code(), combined(&out))
+}
+
+/// A HELPER THAT RAN AND READ NONE OF ITS FILES HAS SCANNED NOTHING. It
+/// exits 0 and writes its repo-level record, so the stream is not empty, but
+/// it read none of the files it was given: the verdict names the language
+/// NOT CLEAN, COVERAGE says the helper read none of them, and nothing is
+/// checked green.
+#[test]
+fn a_helper_that_read_none_of_its_files_is_never_called_clean() {
+    for s in STANDS {
+        for (how, records) in read_none(s) {
+            let f = GoRepo::with_seed(&[s.marker, s.source]);
+            let stub = stand_in(&f, "helper-stub", &records);
+            let (code, all) = scan(&f, s, &stub, &[]);
+            let what = format!("{} ({how})", s.lang);
+            assert_eq!(code, Some(0), "{what}: a full scan fails open:\n{all}");
+            let verdict = all
+                .lines()
+                .find(|l| l.contains("NOT CLEAN"))
+                .unwrap_or_else(|| panic!("{what}: no NOT CLEAN verdict:\n{all}"));
+            assert!(
+                verdict.contains(s.lang),
+                "{what}: the verdict names the language:\n{all}"
+            );
+            assert!(
+                all.contains("read none of the"),
+                "{what}: COVERAGE says the helper read none of its files:\n{all}"
+            );
+            assert!(!all.contains('\u{2713}'), "{what}: no green check:\n{all}");
+        }
+    }
+}
+
+/// The same through the pre-commit hook scan, with only that language
+/// changed: nothing else was read, so the commit is refused with exit 4.
+#[test]
+fn a_hook_scan_whose_helper_read_none_of_its_files_exits_4() {
+    for s in STANDS {
+        for (how, records) in read_none(s) {
+            let f = GoRepo::with_seed(&[s.marker]);
+            f.stage(s.source.0, s.source.1);
+            let stub = stand_in(&f, "helper-stub", &records);
+            let (code, all) = scan(
+                &f,
+                s,
+                &stub,
+                &["--incremental", "--changed-only", "--hook", "pre-commit"],
+            );
+            let what = format!("{} ({how})", s.lang);
+            assert_eq!(code, Some(4), "{what}: nothing was read:\n{all}");
+            assert!(all.contains("NOT CLEAN"), "{what}:\n{all}");
+            assert!(all.contains(s.lang), "{what}: names the language:\n{all}");
+            assert!(all.contains("read none of the"), "{what}:\n{all}");
+            assert!(!all.contains("commit clean"), "{what}:\n{all}");
+        }
+    }
+}
+
+/// THE FALSE POSITIVE THE RULE MUST NOT HAVE: a helper that read its files
+/// and found no call site has scanned them, for every language.
+#[test]
+fn a_helper_that_read_its_files_and_found_no_site_still_passes() {
+    for s in STANDS {
+        let f = GoRepo::with_seed(&[s.marker]);
+        f.stage(s.source.0, s.source.1);
+        let stub = stand_in(&f, "helper-stub", &[s.bare.to_string(), counted(1, 1)]);
+        let (code, all) = scan(
+            &f,
+            s,
+            &stub,
+            &["--incremental", "--changed-only", "--hook", "pre-commit"],
+        );
+        assert_eq!(code, Some(0), "{}:\n{all}", s.lang);
+        assert!(
+            all.contains("0 code sites scanned (none in scope)") && !all.contains("NOT CLEAN"),
+            "{}: a language with no call sites is scanned, not degraded:\n{all}",
+            s.lang
+        );
+        assert!(!all.contains("read none of the"), "{}:\n{all}", s.lang);
+    }
 }

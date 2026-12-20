@@ -643,6 +643,11 @@ func loadConfig(dir string) *packages.Config {
 // runRetrieve builds the index and emits retrieved source per I/O call site.
 var lastRepoConfig RepoConfig
 
+// filesRead is every repo-relative Go file, tests and vendor aside, that a
+// loaded package of this run held: the files the run read. Reset by
+// runRetrieveFrom.
+var filesRead = map[string]bool{}
+
 // runRetrieveModule loads ONE module. `moduleDir` is where packages are loaded
 // from; `root` stays the REPO root so every emitted file_path is repo-relative
 // regardless of which module produced it -- downstream (--changed-only, the
@@ -729,6 +734,7 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string, given []
 			if strings.HasSuffix(fp, "_test.go") || strings.HasPrefix(fp, "vendor/") {
 				continue
 			}
+			filesRead[fp] = true
 			for _, d := range f.Decls {
 				fd, ok := d.(*ast.FuncDecl)
 				if !ok || fd.Body == nil {
@@ -1314,6 +1320,50 @@ func emitRepoConfig(rc RepoConfig) {
 	_ = json.NewEncoder(os.Stdout).Encode(rc)
 }
 
+// RetrievalStats is the record every helper writes on every run: how many
+// files it was given and how many of them it read. rvl fails the lane when
+// it read none, so a run that loaded nothing is never a clean zero.
+type RetrievalStats struct {
+	Schema      int    `json:"packet_schema"`
+	Kind        string `json:"kind"`
+	Snapshot    string `json:"snapshot_id"`
+	Lang        string `json:"lang"`
+	FilesTotal  int    `json:"files_total"`
+	FilesParsed int    `json:"files_parsed"`
+}
+
+// retrievalStatsFor counts the files whose packets this run emits: `wanted`
+// (repo-relative; nil for every file the run read) that exist and are not
+// tests, and how many of them a loaded package held.
+func retrievalStatsFor(root, name string, wanted []string) RetrievalStats {
+	st := RetrievalStats{Schema: PacketSchema, Kind: "retrieval_stats", Snapshot: name, Lang: Lang}
+	if wanted == nil {
+		st.FilesTotal, st.FilesParsed = len(filesRead), len(filesRead)
+		return st
+	}
+	seen := map[string]bool{}
+	for _, w := range wanted {
+		f := filepath.ToSlash(filepath.Clean(w))
+		if seen[f] || !strings.HasSuffix(f, ".go") || strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+		seen[f] = true
+		// #nosec G304 G703 -- a repo-relative path the caller named, only stat'ed.
+		if info, err := os.Stat(filepath.Join(root, filepath.FromSlash(f))); err != nil || info.IsDir() {
+			continue
+		}
+		st.FilesTotal++
+		if filesRead[f] {
+			st.FilesParsed++
+		}
+	}
+	return st
+}
+
+func emitRetrievalStats(st RetrievalStats) {
+	_ = json.NewEncoder(os.Stdout).Encode(st)
+}
+
 // discoverModules returns the module roots to load under `root`.
 //
 // goindex used to assume a module lived AT the scan root and load "./..." from
@@ -1450,6 +1500,7 @@ func runRetrieveAll(root, name string) ([]RetrievedSite, moduleScan) {
 // --file-list) when it is not nil: only the given files' packages load, and
 // only the given files' records are kept.
 func runRetrieveFrom(root, name string, given *givenFiles) ([]RetrievedSite, moduleScan) {
+	filesRead = map[string]bool{}
 	scan := moduleScan{Census: newRetrievalCensus()}
 	if given == nil {
 		scan.Discovered = discoverModules(root)

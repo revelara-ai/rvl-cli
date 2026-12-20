@@ -26,9 +26,12 @@ function retrieveAll(...extra) {
     .map((l) => JSON.parse(l)); // throws if a line is not valid JSON
 }
 
-// Site packets only (the repo_config record is filtered out).
+// Site packets only (the repo_config and retrieval_stats records are
+// filtered out).
 function retrieveRecords(...extra) {
-  return retrieveAll(...extra).filter((r) => r.kind !== 'repo_config');
+  return retrieveAll(...extra).filter(
+    (r) => r.kind !== 'repo_config' && r.kind !== 'retrieval_stats',
+  );
 }
 
 function repoConfig(...extra) {
@@ -588,6 +591,42 @@ test('emission calls are routed OUT of the G1 site list; anchors stay in', () =>
   );
 });
 
+test('retrieval_stats counts the files given and the files read', () => {
+  const stats = (...extra) => {
+    const recs = retrieveAll(...extra).filter((r) => r.kind === 'retrieval_stats');
+    assert.strictEqual(recs.length, 1, 'exactly one retrieval_stats record per run');
+    return recs[0];
+  };
+  const all = stats();
+  assert.ok(all.files_total > 0, JSON.stringify(all));
+  assert.strictEqual(all.files_parsed, all.files_total);
+  const listed = retrieveRecords();
+  const one = listed[0].file_path;
+  const only = stats('--files', one);
+  assert.strictEqual(only.files_total, 1);
+  assert.strictEqual(only.files_parsed, 1);
+});
+
+test('a --files entry the program never reads is given and not read', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'tsx-unread-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'src'));
+    fs.writeFileSync(path.join(tmp, 'src', 'lantern.ts'), 'export const wick = 1;\n');
+    fs.writeFileSync(path.join(tmp, 'notes.txt'), 'not a source file\n');
+    const out = run('--retrieve', '--root', tmp, '--files', 'notes.txt');
+    const stats = out
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l))
+      .filter((r) => r.kind === 'retrieval_stats');
+    assert.strictEqual(stats.length, 1);
+    assert.strictEqual(stats[0].files_total, 1);
+    assert.strictEqual(stats[0].files_parsed, 0);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('repo_config packet is emitted, well-formed, and repo-scoped', () => {
   const cfg = repoConfig();
   assert.strictEqual(cfg.kind, 'repo_config', 'kind must be the literal repo_config');
@@ -798,7 +837,7 @@ function retrieveFrom(root, ...extra) {
     .map((l) => JSON.parse(l));
   const cfgs = all.filter((r) => r.kind === 'repo_config');
   assert.strictEqual(cfgs.length, 1, 'exactly one repo_config record per run');
-  return { sites: all.filter((r) => r.kind !== 'repo_config'), cfg: cfgs[0] };
+  return { sites: all.filter((r) => !r.kind), cfg: cfgs[0] };
 }
 
 // retrieveFrom, without the unsized-construction inventory: for a test that

@@ -255,7 +255,9 @@ can mean that C# went unread because its helper is not installed; a CI job
 that must fail on that should pass `--strict`.
 
 One case does not fail open: when the retrievers read no code at all, for a
-reason other than the missing C# helper above. A full scan prints `NOT CLEAN — nothing was scanned (see COVERAGE)` and exits `0`.
+reason other than the missing C# helper above. A full scan prints
+`NOT CLEAN — nothing was scanned (Go not read; see COVERAGE)`, naming each
+language that went unread, and exits `0`.
 An `--incremental` scan, which is what the hooks run, prints
 `NOT CLEAN — 0 code sites scanned` with the next step and exits `4`, so the
 commit or push is refused rather than passed over code nobody read. The

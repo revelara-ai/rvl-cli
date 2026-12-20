@@ -71,6 +71,10 @@ class JavaIndexTest {
         check(repoConfig != null, "exactly one repo_config record rides the stream");
         check(stats != null && new ArrayList<>().equals(stats.get("files_failed_paths")),
                 "the retrieval_stats record names no unread file on the fixture, got " + stats);
+        check(stats != null && stats.get("files_total") instanceof Long
+                        && ((Long) stats.get("files_total")) > 0
+                        && stats.get("files_total").equals(stats.get("files_parsed")),
+                "the retrieval_stats record counts every fixture file as read, got " + stats);
         Set<String> keys = new HashSet<>();
         for (Map<String, Object> s : sites) {
             check(((Long) s.get("packet_schema")) == 2L,
@@ -574,7 +578,8 @@ class JavaIndexTest {
         deepBesideNormal("Chain.java", chainSrc, fetcherSrc);
         deepBesideNormal("Concat.java", concatSrc, fetcherSrc);
         tooDeepBesideNormal(fetcherSrc);
-        pastTheLimitIsNamed();
+        tooDeepAlone();
+        pastTheLimitIsNamed(fetcherSrc);
 
         // The fixture's own packets do not change when a deep file sits
         // beside it.
@@ -595,8 +600,16 @@ class JavaIndexTest {
             Files.writeString(dir.resolve("src/com/example/deep/Chain.java"), chainSrc);
             List<Map<String, Object>> beside = tryRetrieve("--retrieve", "--root", dir.toString(),
                     "--name", "fx");
-            check(fixture.equals(beside), "the fixture's packets are the same with a deep file"
-                    + " beside it");
+            check(withoutStats(fixture).equals(withoutStats(beside)),
+                    "the fixture's packets are the same with a deep file beside it");
+            // The run's counts take in the one more file, and it is read.
+            Map<String, Object> was = statsOf(fixture);
+            Map<String, Object> now = statsOf(beside);
+            check(was != null && now != null
+                            && now.get("files_total").equals((Long) was.get("files_total") + 1)
+                            && now.get("files_parsed").equals((Long) was.get("files_parsed") + 1)
+                            && new ArrayList<>().equals(now.get("files_failed_paths")),
+                    "with a deep file beside the fixture, the run counts it read, got " + now);
         } finally {
             deleteTree(dir);
         }
@@ -679,10 +692,37 @@ class JavaIndexTest {
         }
     }
 
+    // Given one file and able to read none of it, the run read nothing: it
+    // exits non-zero and says so.
+    static void tooDeepAlone() throws Exception {
+        StringBuilder chain = new StringBuilder("new StringBuilder()");
+        for (int i = 0; i < 200000; i++) {
+            chain.append(".append(1)");
+        }
+        String deepSrc = "package com.example.deep;\n\nclass Endless {\n"
+                + "    String build() {\n        return " + chain + ".toString();\n    }\n}\n";
+        Path dir = Files.createTempDirectory("javaindex-alone");
+        try {
+            Files.writeString(dir.resolve("Endless.java"), deepSrc);
+            try {
+                runCapture("--retrieve", "--root", dir.toString(), "--name", "alone");
+                check(false, "given only a file it cannot read, the helper exits non-zero");
+            } catch (AssertionError e) {
+                String msg = e.getMessage();
+                check(msg.contains("read none of the 1 file(s) it was given"),
+                        "the helper says it read none of its files, got "
+                                + (msg.length() > 400 ? msg.substring(msg.length() - 400) : msg));
+            }
+        } finally {
+            deleteTree(dir);
+        }
+    }
+
     // A 25000-link chain fits the worker's stack, but it nests past the
     // helper's limit: it is named and skipped on every run, not read on a
-    // run that happens to have the stack for it.
-    static void pastTheLimitIsNamed() throws Exception {
+    // run that happens to have the stack for it. A file it can read sits
+    // beside it, so the run itself succeeds.
+    static void pastTheLimitIsNamed(String normalSrc) throws Exception {
         StringBuilder chain = new StringBuilder("new StringBuilder()");
         for (int i = 0; i < 25000; i++) {
             chain.append(".append(1)");
@@ -692,6 +732,7 @@ class JavaIndexTest {
         Path dir = Files.createTempDirectory("javaindex-deep");
         try {
             Files.writeString(dir.resolve("Lengthy.java"), src);
+            Files.writeString(dir.resolve("Fetcher.java"), normalSrc);
             String[] outErr = runCapture("--retrieve", "--root", dir.toString(), "--name", "deep");
             check(List.of("Lengthy.java").equals(unreadOf(outErr[0])),
                     "a chain past the nesting limit is named unread, got " + unreadOf(outErr[0]));
@@ -711,6 +752,28 @@ class JavaIndexTest {
             Map<String, Object> rec = (Map<String, Object>) new Json(line).parse();
             if ("retrieval_stats".equals(rec.get("kind"))) {
                 return rec.get("files_failed_paths");
+            }
+        }
+        return null;
+    }
+
+    // withoutStats is a run's records less its retrieval_stats record, whose
+    // counts follow the files the run was given.
+    static List<Map<String, Object>> withoutStats(List<Map<String, Object>> records) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> rec : records) {
+            if (!"retrieval_stats".equals(rec.get("kind"))) {
+                out.add(rec);
+            }
+        }
+        return out;
+    }
+
+    // statsOf is a run's retrieval_stats record, or null when it has none.
+    static Map<String, Object> statsOf(List<Map<String, Object>> records) {
+        for (Map<String, Object> rec : records) {
+            if ("retrieval_stats".equals(rec.get("kind"))) {
+                return rec;
             }
         }
         return null;

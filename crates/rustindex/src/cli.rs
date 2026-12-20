@@ -161,6 +161,8 @@ fn execute() -> anyhow::Result<()> {
         snapshot_id: snapshot.clone(),
         ..Default::default()
     };
+    // The Rust files of the indexed workspaces, and how many the indexes read.
+    let (mut files_total, mut files_parsed) = (0u64, 0u64);
     for ws in &load.loaded {
         // An incremental run names repo-relative files; a workspace holding
         // none of them would cost a cold rust-analyzer load for nothing.
@@ -192,6 +194,9 @@ fn execute() -> anyhow::Result<()> {
         }
         let mut index = crate::ra::run_scip(&ra, &ws.dir)?;
         crate::workspace::rebase_index(&mut index, &ws.rel);
+        let (given, read) = crate::workspace::files_read(&ws.dir, &ws.rel, &index, only);
+        files_total += given;
+        files_parsed += read;
         let derived = crate::derive::derive(&root, &snapshot, &index, only);
         sites.extend(derived.sites);
         repo_config.absorb(derived.repo_config);
@@ -278,6 +283,17 @@ fn execute() -> anyhow::Result<()> {
         "workspaces_too_large": too_large.len(),
     });
     writeln!(out, "{}", serde_json::to_string(&prov)?)?;
+    // What this run was given and read, on the record every helper writes:
+    // rvl fails the lane when it read none of them.
+    let stats = serde_json::json!({
+        "kind": "retrieval_stats",
+        "packet_schema": rvl_core::PACKET_SCHEMA,
+        "snapshot_id": snapshot,
+        "lang": "rust",
+        "files_total": files_total,
+        "files_parsed": files_parsed,
+    });
+    writeln!(out, "{}", serde_json::to_string(&stats)?)?;
     Ok(())
 }
 

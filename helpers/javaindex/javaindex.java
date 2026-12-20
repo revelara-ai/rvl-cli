@@ -516,6 +516,15 @@ class JavaIndex {
         w.flush();
         System.err.println(snapshot + ": " + sites + " retrieved sites, "
                 + ix.repoConfig.size() + " config constructions");
+        // Given files and read none of them: the run read nothing, and says
+        // so by its exit code too.
+        if (ix.filesTotal > 0 && ix.filesParsed == 0) {
+            System.err.println("javaindex: read none of the " + ix.filesTotal
+                    + " file(s) it was given"
+                    + (ix.unread.isEmpty() ? "" : " (" + String.join(", ", ix.unread) + ")")
+                    + "; no Java source was retrieved");
+            System.exit(2);
+        }
     }
 
     // Receives the records of one file, in output order.
@@ -567,6 +576,9 @@ class JavaIndex {
     // The files left out for nesting too deep, among those whose packets this
     // run emits: a --files run names only the files it was asked for.
     final TreeSet<String> unread = new TreeSet<>();
+    // The files whose packets this run emits, and how many of them it read.
+    int filesTotal = 0;
+    int filesParsed = 0;
 
     Trees trees;
     SourcePositions positions;
@@ -704,6 +716,22 @@ class JavaIndex {
                 unread.add(rel);
             }
         }
+        // Counted from the files the run was given, so a file javac handed
+        // back no tree for is counted as not read.
+        Set<String> read = new HashSet<>();
+        for (CompilationUnitTree cu : parsed) {
+            read.add(relPath(cu));
+        }
+        for (Path f : files) {
+            String rel = root.relativize(f.toAbsolutePath().normalize()).toString()
+                    .replace('\\', '/');
+            if (only.isEmpty() || only.contains(rel)) {
+                filesTotal++;
+                if (read.contains(rel) && !tooDeep.contains(rel)) {
+                    filesParsed++;
+                }
+            }
+        }
         return count;
     }
 
@@ -782,6 +810,8 @@ class JavaIndex {
         rec.put("kind", "retrieval_stats");
         rec.put("snapshot_id", snapshot);
         rec.put("lang", "java");
+        rec.put("files_total", filesTotal);
+        rec.put("files_parsed", filesParsed);
         rec.put("files_failed", unread.size());
         rec.put("files_failed_paths", new ArrayList<>(unread));
         return rec;

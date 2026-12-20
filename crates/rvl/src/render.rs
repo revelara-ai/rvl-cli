@@ -1338,12 +1338,21 @@ pub fn render_ladder(
             // not block someone's commit (ruled an earlier change, and what
             // `--strict`'s help has always promised). So the verdict line is
             // the whole signal, and it has to carry the fact and the reason.
+            // The languages that went unread are named, as they are when
+            // some other language was read.
+            let unread = if cov.unread_langs.is_empty() {
+                String::new()
+            } else {
+                format!("{} not read; ", cov.unread_langs.join(", "))
+            };
             let _ = writeln!(
                 o,
                 "{foot} \u{00b7} {}",
                 paint(
-                    "NOT CLEAN \u{2014} nothing was scanned (see COVERAGE); \
-                     commit allowed, rvl fails open",
+                    &format!(
+                        "NOT CLEAN \u{2014} nothing was scanned ({unread}see COVERAGE); \
+                         commit allowed, rvl fails open"
+                    ),
                     "33",
                     color
                 )

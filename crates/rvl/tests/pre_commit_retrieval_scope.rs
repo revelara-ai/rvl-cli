@@ -89,7 +89,8 @@ impl Checkout {
                  echo \"$files\" | tr , '\\n' >> {log}\n\
                  n=$(echo \"$files\" | tr , '\\n' | grep -c .)\n\
                  if [ \"$n\" -gt {staged} ]; then sleep 30; fi\n\
-                 echo '{{\"packet_schema\":2,\"kind\":\"repo_config\",\"snapshot_id\":\"stub\",\"constructions\":[]}}'\n",
+                 echo '{{\"packet_schema\":2,\"kind\":\"repo_config\",\"snapshot_id\":\"stub\",\"constructions\":[]}}'\n\
+                 echo '{{\"packet_schema\":2,\"kind\":\"retrieval_stats\",\"snapshot_id\":\"stub\",\"files_total\":'$n',\"files_parsed\":'$n'}}'\n",
                 log = helper_log.display(),
                 staged = STAGED.len(),
             ),

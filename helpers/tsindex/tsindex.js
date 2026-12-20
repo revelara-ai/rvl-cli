@@ -1874,6 +1874,9 @@ function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
   const isProduction = (relPath) => includeTests || !isTestPath(relPath);
 
   const records = [];
+  // The files this run read: rvl fails the lane when it read none of the
+  // files it was given.
+  const read = new Set();
   for (const sf of program.getSourceFiles()) {
     if (!isScanned(sf)) continue;
     const relPath = relPathOf(sf.fileName);
@@ -1882,6 +1885,7 @@ function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
       skippedTests.add(relPath);
       continue;
     }
+    read.add(relPath);
 
     // Per-file G4 emission state: aggregates keyed (function, framework,
     // category), plus the catch clauses seen and which of them emit.
@@ -2022,9 +2026,26 @@ function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
   // aliases with no in-repo source behind them, and wildcard re-exports of a
   // package (`export * from 'ioredis'`), whose names only its contents list.
   repoConfig.unmappable_specifiers = [..._unmappableSpecifiers].sort();
+  // What the run was given: the --files set, else the --file-list, else
+  // every file it found. Test material and files not on disk are not given.
+  let given = [...read];
+  if (wanted || listed) {
+    given = [...(wanted || listed)].filter(
+      (rel) => isProduction(rel) && fs.existsSync(path.join(root, rel)),
+    );
+  }
+  const retrievalStats = {
+    packet_schema: PACKET_SCHEMA,
+    kind: 'retrieval_stats',
+    snapshot_id: snapshot,
+    lang: 'typescript',
+    files_total: given.length,
+    files_parsed: given.filter((rel) => read.has(rel)).length,
+  };
   return {
     records,
     repoConfig,
+    retrievalStats,
     // Not emitted: what main() needs to tell "resolved less than it would
     // have" from "could not resolve anything at all".
     attribution: {
@@ -2810,7 +2831,7 @@ function main(argv) {
     // needs and less likely to work: it exits 1 on a repo whose native
     // dependency cannot build on the user's toolchain, and it runs code from
     // every package in the tree for someone who only asked for a scan.
-    const { records, repoConfig, attribution } = runRetrieve(
+    const { records, repoConfig, retrievalStats, attribution } = runRetrieve(
       root,
       snapshot,
       args.files,
@@ -2847,6 +2868,7 @@ function main(argv) {
     // One repo-scoped record per run, after the site packets. rvl_core's
     // parse_stream keys on kind:"repo_config" to route it away from sites.
     writeStdoutSync(JSON.stringify(repoConfig) + '\n');
+    writeStdoutSync(JSON.stringify(retrievalStats) + '\n');
     process.stderr.write(
       `${snapshot}: ${records.length} retrieved sites, ` +
         `${repoConfig.constructions.length} config constructions, ` +

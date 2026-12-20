@@ -629,6 +629,13 @@ they could not read at all (`files_failed_paths`). They take the same path:
 the packet index flags each one, COVERAGE prints `Python: 1 file NOT READ
 ...` with the file names, and the verdict line says `NOT CLEAN`.
 
+Every helper counts, on its `retrieval_stats` record, the files it was given
+(`files_total`) and the files it read (`files_parsed`). A helper that exits 0
+but read none of the files it was given, or writes no such record and no site
+for them, did not scan that language: `rvl` reports the language as failed,
+COVERAGE says the helper read none of its files, and the verdict line says
+`NOT CLEAN`.
+
 `tsindex` also reports, on the same `repo_config` record, the workspaces
 that declare dependencies with no installed tree
 (`dependency_trees_uninstalled`, with the directories beside it as

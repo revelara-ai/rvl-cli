@@ -168,10 +168,11 @@ around as a variable is not traced.
 ## The `retrieval_stats` record (one per run)
 
 After `repo_config`, one line
-`{"packet_schema":2,"kind":"retrieval_stats","lang":"java","files_failed":…,"files_failed_paths":[…]}`:
-the files this run could not read, repo-relative and sorted. A `--files` run
-names only the listed files. rvl names each in COVERAGE and does not call the
-scan clean.
+`{"packet_schema":2,"kind":"retrieval_stats","lang":"java","files_total":…,"files_parsed":…,"files_failed":…,"files_failed_paths":[…]}`:
+how many files this run was given and how many it read, and the files it
+could not read, repo-relative and sorted. A `--files` run counts and names
+only the listed files. rvl names each unread file in COVERAGE and does not
+call the scan clean. A run given files that read none of them exits 2.
 
 ## Tests
 

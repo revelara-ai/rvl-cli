@@ -93,6 +93,33 @@ func TestRetrieveFromAListReadsNoUnlistedPackage(t *testing.T) {
 	}
 }
 
+// The stats record counts the files a run was given and the ones it read:
+// a given file no loaded package holds is counted as given and not read.
+func TestRetrievalStatsCountGivenAndReadFiles(t *testing.T) {
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"go.mod":              "module example.invalid/harbor\n\ngo 1.22\n",
+		"dock/crane.go":       "package dock\n\nfunc Lift() int { return 1 }\n",
+		"dock/inner/go.mod":   "module example.invalid/inner\n\ngo 1.22\n",
+		"dock/inner/winch.go": "package inner\n\nfunc Wind() int { return 2 }\n",
+	})
+	given := []string{"dock/crane.go", "dock/inner/winch.go"}
+	_, scan := runRetrieveFrom(root, "harbor", groupByModule(root, given))
+	if scan.Err != nil {
+		t.Fatal(scan.Err)
+	}
+	st := retrievalStatsFor(root, "harbor", given)
+	if st.Kind != "retrieval_stats" || st.FilesTotal != 2 || st.FilesParsed != 1 {
+		t.Fatalf("got %+v, want 2 given and 1 read", st)
+	}
+	if st := retrievalStatsFor(root, "harbor", []string{"dock/inner/winch.go"}); st.FilesTotal != 1 || st.FilesParsed != 0 {
+		t.Fatalf("got %+v, want 1 given and none read", st)
+	}
+	if st := retrievalStatsFor(root, "harbor", nil); st.FilesTotal != 1 || st.FilesParsed != 1 {
+		t.Fatalf("got %+v, want the one file the run read", st)
+	}
+}
+
 func writeList(t *testing.T, entries ...string) string {
 	t.Helper()
 	p := filepath.Join(t.TempDir(), "files.lst")
