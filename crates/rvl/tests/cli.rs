@@ -4069,6 +4069,90 @@ fn scan_violates_a_sentinel_timeout_argument_end_to_end() {
     );
 }
 
+/// Python, live end to end: a client built and called in one expression,
+/// `Client().get(url)` or `slowpkg.Client().get(url)`, gets the same finding
+/// as one assigned first, and the arguments it was built with bound the call
+/// the same way. The package, its API and its config are invented.
+#[test]
+fn scan_judges_a_python_client_built_in_the_calling_expression_end_to_end() {
+    if std::process::Command::new("python3")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        rvl_testgate::skip(
+            "scan_judges_a_python_client_built_in_the_calling_expression_end_to_end",
+            "no python3",
+        );
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let src = dir.path().join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("svc.py"),
+        "import slowpkg\nfrom slowpkg import Client\n\n\n\
+         def assigned(url):\n    client = Client()\n    return client.get(url)\n\n\n\
+         def chained(url):\n    return Client().get(url)\n\n\n\
+         def chained_module(url):\n    return slowpkg.Client().get(url)\n\n\n\
+         def assigned_bounded(url):\n    client = Client(timeout=5)\n    return client.get(url)\n\n\n\
+         def chained_bounded(url):\n    return Client(timeout=5).get(url)\n",
+    )
+    .unwrap();
+    let specs = dir.path().join("specs.json");
+    std::fs::write(
+        &specs,
+        r#"{"apis":[{"type":"slowpkg.Client","method":"get","site_count":1,"blocking":"yes","bounded_by":["client_config"],"confidence":1,"rationale":"invented: get waits on the network"}],"configs":[{"type":"slowpkg.Client","bounds":"whole_call","scope":"this_client","confidence":1,"fields":["timeout"],"rationale":"invented: a client timeout bounds each call"}]}"#,
+    )
+    .unwrap();
+    let out_path = dir.path().join("findings.json");
+    let out = bin()
+        .arg("scan")
+        .arg(&src)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .env(
+            "RVL_PYINDEX",
+            helpers_dir().join("pyindex").join("pyindex.py"),
+        )
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    assert!(
+        out.status.success() || out.status.code() == Some(1),
+        "scan errored: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let by_line = |line: u32| {
+        let rows = verdicts_for(doc["sites"].as_array().unwrap(), &format!("svc.py:{line}"));
+        assert_eq!(rows.len(), 1, "one finding at svc.py:{line}: {rows:?}");
+        rows.into_iter().next().unwrap()
+    };
+
+    let assigned = by_line(7);
+    assert_eq!(assigned.0, "violates", "{}", assigned.1);
+    assert_eq!(by_line(11), assigned, "Client().get(url)");
+    assert_eq!(by_line(15), assigned, "slowpkg.Client().get(url)");
+
+    let (verdict, reason) = by_line(20);
+    assert_eq!(verdict, "satisfies", "{reason}");
+    assert_eq!(
+        reason,
+        "client config slowpkg.Client sets timeout at svc.py:19"
+    );
+    let (verdict, reason) = by_line(24);
+    assert_eq!(verdict, "satisfies", "{reason}");
+    assert_eq!(
+        reason,
+        "client config slowpkg.Client sets timeout at svc.py:24"
+    );
+}
+
 /// The SEED corpus declaring a CAPACITY PRECONDITION: the
 /// constructor argument without which a queue's `put` cannot block.
 fn queue_capacity_specs() -> std::path::PathBuf {

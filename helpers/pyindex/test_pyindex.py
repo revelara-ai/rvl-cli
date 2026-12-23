@@ -239,6 +239,45 @@ class TestRetrievedPackets(unittest.TestCase):
         self.assertEqual(ctors["bounded"], ["q = queue.Queue(maxsize=10)"])
         self.assertEqual(ctors["module_level"], ["shared = queue.Queue(maxsize=3)"])
 
+    def test_a_client_built_in_the_calling_expression_is_a_site(self):
+        # `Client().get(url)` is the same call as `client = Client()` then
+        # `client.get(url)`, and its construction travels with it. A call on
+        # what a local function returns is not a client the imports prove.
+        with tempfile.TemporaryDirectory() as root:
+            with open(os.path.join(root, "svc.py"), "w") as f:
+                f.write(
+                    "import slowpkg\n"
+                    "from slowpkg import Client\n\n\n"
+                    "def assigned(url):\n"
+                    "    client = Client()\n"
+                    "    return client.get(url)\n\n\n"
+                    "def chained(url):\n"
+                    "    return Client(timeout=5).get(url)\n\n\n"
+                    "def chained_module(url):\n"
+                    "    return slowpkg.Client().get(url)\n\n\n"
+                    "def factory():\n"
+                    "    return {}\n\n\n"
+                    "def unknown(url):\n"
+                    "    return factory().get(url)\n\n\n"
+                    "def two_levels(url):\n"
+                    "    return Client()().get(url)\n")
+            code, out, err = _run("--retrieve", "--root", root)
+            self.assertEqual(code, 0, err)
+            sites, _ = _parse_stream(out)
+        got = sorted(
+            (r["symbol"], r["line_number"], r["client_type"], r["func"],
+             r["provenance"]["client_type_resolved"],
+             [(c["line"], c["source"]) for c in r["client_construction"]])
+            for r in sites)
+        self.assertEqual(got, [
+            ("assigned", 7, "slowpkg.Client", "get", True,
+             [(6, "client = Client()")]),
+            ("chained", 11, "slowpkg.Client", "get", True,
+             [(11, "Client(timeout=5)")]),
+            ("chained_module", 15, "slowpkg.Client", "get", True,
+             [(15, "slowpkg.Client()")]),
+        ])
+
     def test_noise_calls_are_not_emitted(self):
         # items.append(...) and os.path.join(...) must never be sites
         records = _retrieve_records()
