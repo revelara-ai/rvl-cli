@@ -447,3 +447,62 @@ fn factor_lookup_error_is_a_runtime_failure_with_the_client_message() {
         "Error: server error (400): bad_request: the description is too long"
     );
 }
+
+/// A `factor show` body with one quote, its date fields given as raw JSON.
+fn quote_body(dates: &str) -> String {
+    format!(
+        r#"{{"factor":{{"code":"CF-0021","name":"Unbounded retry","definition":"A caller retries with no limit.","category":3,"category_name":"Load and capacity","tags":[],"note":"","status":"active","code_addressable":true,"public_incidents":3,"public_organizations":2}},"edition":"2026.2","tell":"","card_status":"none","guards":[],"quotes":[{{"organization":"Example Org",{dates},"source_url":"","text":"The queue filled up."}}],"controls":[],"related_risks":[]}}"#
+    )
+}
+
+/// The quote line `factor show` prints for a quote with these date fields.
+fn quote_line(dates: &str) -> String {
+    let body: &'static str = Box::leak(quote_body(dates).into_boxed_str());
+    let server = MockServer::start(vec![("GET /api/v1/causal-factors/CF-0021", 200, body)]);
+    let out = show_output(&server.client(), "CF-0021", None).unwrap();
+    out.lines()
+        .find(|l| l.starts_with("  Example Org"))
+        .unwrap_or_else(|| panic!("no quote line in:\n{out}"))
+        .to_string()
+}
+
+#[test]
+fn factor_show_quote_prefers_the_day_the_incident_occurred() {
+    assert_eq!(
+        quote_line(r#""occurred_on":"2024-11-02","reported_on":"2024-11-09""#),
+        "  Example Org, 2024-11-02"
+    );
+}
+
+#[test]
+fn factor_show_quote_falls_back_to_the_report_date() {
+    assert_eq!(
+        quote_line(r#""reported_on":"2024-11-09""#),
+        "  Example Org, 2024-11-09"
+    );
+    assert_eq!(
+        quote_line(r#""occurred_on":"","reported_on":"2024-11-09""#),
+        "  Example Org, 2024-11-09"
+    );
+}
+
+#[test]
+fn factor_show_quote_with_no_date_has_no_comma() {
+    assert_eq!(
+        quote_line(r#""occurred_on":"","reported_on":"""#),
+        "  Example Org"
+    );
+}
+
+#[test]
+fn factor_show_quote_tolerates_a_null_date() {
+    // show_output returns Ok, so the command exits 0.
+    assert_eq!(
+        quote_line(r#""occurred_on":null,"reported_on":"""#),
+        "  Example Org"
+    );
+    assert_eq!(
+        quote_line(r#""occurred_on":null,"reported_on":null"#),
+        "  Example Org"
+    );
+}

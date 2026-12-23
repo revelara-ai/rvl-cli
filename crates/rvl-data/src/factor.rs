@@ -105,7 +105,12 @@ pub struct FactorGuard {
 pub struct FactorQuote {
     #[serde(default)]
     pub organization: String,
-    #[serde(default)]
+    /// The day the incident started; empty when the source gives none.
+    #[serde(default, deserialize_with = "null_as_default")]
+    pub occurred_on: String,
+    /// The day the report was published. A server that predates
+    /// `occurred_on` sends only this.
+    #[serde(default, deserialize_with = "null_as_default")]
     pub reported_on: String,
     #[serde(default)]
     pub source_url: String,
@@ -504,7 +509,16 @@ pub fn render_detail(d: &FactorDetail) -> String {
     if !d.quotes.is_empty() {
         let _ = writeln!(out, "\nQuotes:");
         for q in &d.quotes {
-            let _ = writeln!(out, "  {}, {}", q.organization, q.reported_on);
+            let date = if q.occurred_on.is_empty() {
+                &q.reported_on
+            } else {
+                &q.occurred_on
+            };
+            if date.is_empty() {
+                let _ = writeln!(out, "  {}", q.organization);
+            } else {
+                let _ = writeln!(out, "  {}, {date}", q.organization);
+            }
             let _ = writeln!(out, "    {}", display::wrap_text(&q.text, 76, "    "));
             if !q.source_url.is_empty() {
                 let _ = writeln!(out, "    {}", q.source_url);
