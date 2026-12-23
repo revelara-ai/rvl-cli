@@ -3826,6 +3826,8 @@ type ResolvedScan = (
     // The protective sites, partitioned out of the G1 list and never judged:
     // `--out` reports them as `protective_sites`.
     Vec<rvl_core::Site>,
+    // The rules versions the header printed, for `--out`'s `rules`.
+    out_doc::OutRules,
 );
 
 /// Did the commercial spec cache load with ZERO API specs while there were
@@ -4086,7 +4088,7 @@ fn findings_from_sites(
     // decide whether a call is bounded, and the judgments that decide what an
     // unbounded one means. They are loaded together because they
     // arrive together, inside one signature.
-    let (specs_text, overlay_text, cache_judgments, commercial_loaded) = match specs_file {
+    let (specs_text, overlay_text, cache_judgments, commercial_loaded, rules) = match specs_file {
         Some(p) => {
             // Dev override. Announced on stderr every time: an unverified
             // spec cache must never load quietly.
@@ -4101,7 +4103,13 @@ fn findings_from_sites(
             // A dev spec file plus `--judgments` is the full offline pairing.
             // No tier loaded either, so an empty dev file is the author's
             // choice, not an empty publish.
-            (load_specs_override(p)?, None, None, false)
+            (
+                load_specs_override(p)?,
+                None,
+                None,
+                false,
+                out_doc::OutRules::specs_override(),
+            )
         }
         None => {
             // Tiered load: the OSS vocabulary baseline plus the
@@ -4168,8 +4176,9 @@ fn findings_from_sites(
             progress.suspend(|| autosync::cache_header(&tiers, store.root(), repo_root))?;
             let judgments = tiers.judgments();
             let commercial_loaded = tiers.commercial.is_some();
+            let rules = out_doc::OutRules::of(&tiers);
             match tiers.spec_texts()? {
-                Some((base, overlay)) => (base, overlay, judgments, commercial_loaded),
+                Some((base, overlay)) => (base, overlay, judgments, commercial_loaded, rules),
                 None if tier_filter == TierFilter::OssOnly => anyhow::bail!(
                     "--oss-only needs the OSS tier, and it is not installed or did not \
                      verify: run '{BIN} sync' (the OSS vocabulary tier needs no API key)"
@@ -4396,6 +4405,7 @@ fn findings_from_sites(
         empty_api_corpus,
         judgments,
         protective_sites,
+        rules,
     ))
 }
 
@@ -5164,7 +5174,7 @@ fn run_scan(
         // lane that did not run. An explicit `--specs-file` that fails to
         // load stays an error; the user asked for those specs.
         progress::step(&progress, "Resolving findings");
-        let specs = match resolve_findings(
+        let loaded = match resolve_findings(
             store,
             keyset,
             "",
@@ -5175,7 +5185,7 @@ fn run_scan(
             true,
             &progress,
         ) {
-            Ok((_, _, _, specs, ..)) => Some(specs),
+            Ok((_, _, _, specs, .., rules)) => Some((specs, rules)),
             Err(e) if specs_file.is_none() => {
                 progress.suspend(|| {
                     eprintln!(
@@ -5188,9 +5198,8 @@ fn run_scan(
             Err(e) => return Err(e),
         };
         progress::step(&progress, "Running structure and config lanes");
-        let lane = specs
-            .as_ref()
-            .map(|s| config_lane::run(path, s, &snapshot_name(path)));
+        let specs = loaded.as_ref().map(|(s, _)| s);
+        let lane = specs.map(|s| config_lane::run(path, s, &snapshot_name(path)));
         progress.finish_and_clear();
         return render_scan_output(
             state_path,
@@ -5199,7 +5208,8 @@ fn run_scan(
             &citems,
             &[],
             &[],
-            specs.as_ref(),
+            specs,
+            loaded.as_ref().map(|(_, r)| r),
             &structure.ladder,
             &structure.rows,
             lane.as_ref(),
@@ -5246,7 +5256,7 @@ fn run_scan(
         progress.suspend(|| seed_packet_index(index_dir, path, tree, &stream));
     }
     progress::step(&progress, "Resolving findings");
-    let (findings, mut items, sites, specs, server, empty_api_corpus, judgments, protective) =
+    let (findings, mut items, sites, specs, server, empty_api_corpus, judgments, protective, rules) =
         resolve_findings(
             store,
             keyset,
@@ -5301,6 +5311,7 @@ fn run_scan(
         &sites,
         &protective,
         Some(&specs),
+        Some(&rules),
         &structure,
         &structure_rows,
         Some(&lane),
@@ -5483,6 +5494,8 @@ fn render_scan_output(
     // with no explicit bound, and only the spec knows that.
     // `None` only on the content-only path when no spec cache is loadable.
     specs: Option<&rvl_spec::SpecCache>,
+    // The rules versions for `--out`; `None` exactly when `specs` is.
+    rules: Option<&out_doc::OutRules>,
     structure: &[render::Finding],
     // The structure lane's eval rows for `--out`, every control's verdict.
     // Empty when the lane did not run. `structure` above
@@ -5695,6 +5708,7 @@ fn render_scan_output(
         )
         .with_decision_model(model.map(|m| m.summary.clone()))
         .with_protective_sites(protective)
+        .with_rules(rules)
     });
 
     let elapsed = format!("scan complete in {:.2}s", start.elapsed().as_secs_f64());
@@ -7238,7 +7252,7 @@ fn run_scan_incremental(
         _ => None,
     };
     progress::step(&progress, "Resolving findings");
-    let (findings, mut items, sites, specs, server, empty_api_corpus, judgments, protective) =
+    let (findings, mut items, sites, specs, server, empty_api_corpus, judgments, protective, rules) =
         findings_from_sites(
             store,
             keyset,
@@ -7393,6 +7407,7 @@ fn run_scan_incremental(
         &sites,
         &protective,
         Some(&specs),
+        Some(&rules),
         &structure,
         &structure_rows,
         Some(&lane),

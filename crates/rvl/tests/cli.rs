@@ -10987,6 +10987,113 @@ fn a_keyless_scan_loads_only_the_oss_tier_and_no_cached_model() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The version a header line `<label> <version> (...)` prints, when the
+/// header has that line.
+fn header_version<'a>(stdout: &'a str, label: &str) -> Option<&'a str> {
+    stdout
+        .lines()
+        .find_map(|l| l.strip_prefix(label)?.strip_prefix(' '))
+        .and_then(|rest| rest.split_whitespace().next())
+}
+
+/// `--out` names the rules the scan used, with the values the header prints:
+/// the open tier alone without a key, both tiers with one.
+#[cfg(debug_assertions)]
+#[test]
+fn the_out_document_names_the_rules_versions_the_header_prints() {
+    let (root, packets, _) = write_runtime_python_fixture("out-rules-versions");
+    let cache = root.join("cache");
+    let signing = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+    let key_hex = hex::encode(signing.verifying_key().to_bytes());
+    let today = rvl_cache::today_utc();
+    install_signed_specs(
+        &cache,
+        &signing,
+        &format!("{today}.keyed-rules-7"),
+        &format!(r#"{{"apis":{REQUESTS_GET_API},"configs":[]}}"#),
+    );
+    install_signed_specs(
+        &cache.join("oss"),
+        &signing,
+        &format!("{today}.open-rules-3"),
+        r#"{"apis":[],"configs":[]}"#,
+    );
+    let home = root.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let scan = |key: Option<&str>| {
+        let out_path = root.join("scan.json");
+        let mut c = bin();
+        c.args(["scan", "--retrieved"])
+            .arg(&packets)
+            .arg("--out")
+            .arg(&out_path)
+            .current_dir(&root)
+            .env("RVL_CACHE_DIR", &cache)
+            .env("HOME", &home)
+            .env(TEST_KEYSET_ENV, &key_hex)
+            .env_remove("RVL_API_KEY")
+            .env_remove("RVL_CONTEXT");
+        if let Some(k) = key {
+            c.env("RVL_API_KEY", k);
+        }
+        let out = c.output().expect("failed to run rvl");
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            matches!(out.status.code(), Some(0) | Some(EXIT_BLOCKED)),
+            "{stdout}\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        (stdout, doc)
+    };
+
+    let (stdout, doc) = scan(None);
+    let oss = header_version(&stdout, "oss tier").expect("the header names the oss tier");
+    assert_eq!(oss, format!("{today}.open-rules-3"));
+    assert_eq!(doc["rules"]["oss_tier"], oss, "{}", doc["rules"]);
+    assert!(header_version(&stdout, "spec cache").is_none(), "{stdout}");
+    assert!(doc["rules"].get("spec_cache").is_none(), "{}", doc["rules"]);
+    assert_eq!(doc["rules"]["override"], false);
+
+    let (stdout, doc) = scan(Some("pk_cli_test"));
+    let oss = header_version(&stdout, "oss tier").expect("the header names the oss tier");
+    let keyed = header_version(&stdout, "spec cache").expect("the header names the spec cache");
+    assert_eq!(keyed, format!("{today}.keyed-rules-7"));
+    assert_eq!(doc["rules"]["oss_tier"], oss, "{}", doc["rules"]);
+    assert_eq!(doc["rules"]["spec_cache"], keyed, "{}", doc["rules"]);
+    assert_eq!(doc["rules"]["override"], false);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A scan on `--specs-file` says so in `--out`, and names no tier: it loaded
+/// none.
+#[test]
+fn a_specs_file_scan_marks_its_out_document_as_an_override() {
+    let (root, packets, specs) = write_runtime_python_fixture("out-rules-override");
+    let out_path = root.join("scan.json");
+    let out = bin()
+        .args(["scan", "--retrieved"])
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", root.join("cache"))
+        .env("HOME", root.join("home"))
+        .output()
+        .expect("failed to run rvl");
+    assert!(
+        matches!(out.status.code(), Some(0) | Some(EXIT_BLOCKED)),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    assert_eq!(doc["rules"], serde_json::json!({ "override": true }));
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// THE RELEASE BINARY HAS NO KEYSET OVERRIDE. Runs under `cargo test
 /// --release` only: the variable is not read, so a tier signed by a key
 /// outside the pinned keyset does not load whatever the environment says.
