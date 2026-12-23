@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -247,5 +248,33 @@ func TestReadFileListGroupsRelativeEntries(t *testing.T) {
 	want := []string{filepath.Join(root, "press", "cider.go"), filepath.Join(root, "barn", "stall.go")}
 	if !reflect.DeepEqual(g.modules, []string{root}) || !reflect.DeepEqual(g.byModule[root], want) {
 		t.Fatalf("got modules %v, files %v", g.modules, g.byModule[root])
+	}
+}
+
+// A //line directive can name any path; the text of a file outside the
+// package must not come back as a snippet.
+func TestRetrieveDoesNotReadAFileALineDirectiveNamesOutsideThePackage(t *testing.T) {
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte(strings.Repeat("OUTSIDE-TEXT ", 20)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"go.mod": "module example.test/linesite\n\ngo 1.22\n",
+		"main.go": "package main\n\nimport (\n\t\"net/http\"\n\t\"time\"\n)\n\n" +
+			"//line " + outside + ":1:1\n" +
+			"func main() { c := &http.Client{Timeout: 3 * time.Second}; _, _ = c.Get(\"https://orders.example.test/ping\") }\n",
+	})
+	sites, scan := runRetrieveFrom(root, "linesite", nil)
+	if scan.Err != nil {
+		t.Fatal(scan.Err)
+	}
+	if len(sites) == 0 {
+		t.Fatal("got no sites, want the call in main.go")
+	}
+	for _, s := range sites {
+		if b, _ := json.Marshal(s); strings.Contains(string(b), "OUTSIDE-TEXT") {
+			t.Fatalf("a snippet holds the text of a file outside the package: %s", b)
+		}
 	}
 }

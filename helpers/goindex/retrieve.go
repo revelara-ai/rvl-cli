@@ -33,6 +33,7 @@ import (
 	"go/types"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -435,8 +436,8 @@ type srcIndex struct {
 }
 
 func (s *srcIndex) text(pkg *packages.Package, from, to ast.Node) string {
-	f1, o1 := s.offset(pkg.Fset, from.Pos())
-	f2, o2 := s.offset(pkg.Fset, to.End())
+	f1, o1 := s.offset(pkg, from.Pos())
+	f2, o2 := s.offset(pkg, to.End())
 	b := s.read(f1)
 	if f1 != f2 || b == nil || o1 < 0 || o2 > len(b) || o1 >= o2 {
 		return ""
@@ -450,8 +451,8 @@ func (s *srcIndex) text(pkg *packages.Package, from, to ast.Node) string {
 
 // span is the byte length of n's source, before any truncation.
 func (s *srcIndex) span(pkg *packages.Package, n ast.Node) int {
-	_, o1 := s.offset(pkg.Fset, n.Pos())
-	_, o2 := s.offset(pkg.Fset, n.End())
+	_, o1 := s.offset(pkg, n.Pos())
+	_, o2 := s.offset(pkg, n.End())
 	if o1 < 0 || o2 < o1 {
 		return 0
 	}
@@ -461,6 +462,9 @@ func (s *srcIndex) span(pkg *packages.Package, n ast.Node) int {
 func (s *srcIndex) read(filename string) []byte {
 	b, ok := s.files[filename]
 	if !ok {
+		// #nosec G304 -- filename is a file the package loader parsed, or one
+		// of the package's own source files that a //line directive names
+		// (offset refuses any other), and reading those is what this helper is for.
 		raw, err := os.ReadFile(filename)
 		if err != nil {
 			raw = nil
@@ -474,16 +478,18 @@ func (s *srcIndex) read(filename string) []byte {
 // offset is pos as a byte offset into the file a reader sees. A //line
 // directive (cgo's copy of a file that imports "C") moves the position to
 // the original file, where the copy's offset means nothing, so the offset is
-// found there from the line and column. -1 when that file does not hold them.
-func (s *srcIndex) offset(fset *token.FileSet, pos token.Pos) (string, int) {
-	p := fset.Position(pos)
-	if fset.PositionFor(pos, false).Filename == p.Filename {
+// found there from the line and column. -1 when that file does not hold them,
+// or is not one of the package's own source files: a //line directive in a
+// scanned file can name any path, and its text must not reach a snippet.
+func (s *srcIndex) offset(pkg *packages.Package, pos token.Pos) (string, int) {
+	p := pkg.Fset.Position(pos)
+	if pkg.Fset.PositionFor(pos, false).Filename == p.Filename {
 		return p.Filename, p.Offset
 	}
-	b := s.read(p.Filename)
-	if p.Line < 1 || p.Column < 1 {
+	if p.Line < 1 || p.Column < 1 || !slices.Contains(pkg.GoFiles, p.Filename) {
 		return p.Filename, -1
 	}
+	b := s.read(p.Filename)
 	start := 0
 	for line := 1; line < p.Line; line++ {
 		i := bytes.IndexByte(b[start:], '\n')
