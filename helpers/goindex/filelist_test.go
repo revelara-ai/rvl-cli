@@ -2,8 +2,10 @@ package main
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -117,6 +119,87 @@ func TestRetrievalStatsCountGivenAndReadFiles(t *testing.T) {
 	}
 	if st := retrievalStatsFor(root, "harbor", nil); st.FilesTotal != 1 || st.FilesParsed != 1 {
 		t.Fatalf("got %+v, want the one file the run read", st)
+	}
+}
+
+// A module whose second file imports "C": each file makes one call.
+func writeCgoTree(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	writeTree(t, root, map[string]string{
+		"go.mod": "module example.test/cgosite\n\ngo 1.22\n",
+		"plain.go": "package main\n\nimport (\n\t\"net/http\"\n\t\"time\"\n)\n\n" +
+			"func main() {\n\tc := &http.Client{Timeout: 3 * time.Second}\n" +
+			"\t_, _ = c.Get(\"https://orders.example.test/ping\")\n\tviaC()\n}\n",
+		"cgosite.go": "package main\n\n/*\nstatic int twice(int x) { return 2 * x; }\n*/\nimport \"C\"\n\n" +
+			"import (\n\t\"net/http\"\n\t\"time\"\n)\n\n" +
+			"func viaC() {\n\tc := &http.Client{Timeout: time.Duration(C.twice(2)) * time.Second}\n" +
+			"\t_, _ = c.Get(\"https://ledger.example.test/ping\")\n}\n",
+	})
+	return root
+}
+
+// siteLines is the file:line of each site, once each.
+func siteLines(sites []RetrievedSite) map[string]bool {
+	got := map[string]bool{}
+	for _, s := range sites {
+		got[s.File+":"+strconv.Itoa(s.Line)] = true
+	}
+	return got
+}
+
+// With cgo on, a file that imports "C" is read from cgo's copy of it, and its
+// sites name the original file and line, with the original source.
+func TestRetrieveReadsAFileThatImportsC(t *testing.T) {
+	cc := os.Getenv("CC")
+	if cc == "" {
+		cc = "gcc"
+	}
+	if _, err := exec.LookPath(cc); err != nil {
+		t.Skipf("no C compiler (%s) on the PATH, so cgo cannot build the file: %v", cc, err)
+	}
+	t.Setenv("CGO_ENABLED", "1")
+	root := writeCgoTree(t)
+	sites, scan := runRetrieveFrom(root, "cgosite", nil)
+	if scan.Err != nil {
+		t.Fatal(scan.Err)
+	}
+	if want := map[string]bool{"plain.go:10": true, "cgosite.go:15": true}; !reflect.DeepEqual(siteLines(sites), want) {
+		t.Fatalf("got sites at %v, want %v", siteLines(sites), want)
+	}
+	for _, s := range sites {
+		if s.File != "cgosite.go" || len(s.Construction) == 0 {
+			continue
+		}
+		if c := s.Construction[0]; c.File != "cgosite.go" || c.Line != 14 ||
+			c.Source != "&http.Client{Timeout: time.Duration(C.twice(2)) * time.Second}" {
+			t.Fatalf("the construction is not the original file's source: %+v", c)
+		}
+	}
+	if st := retrievalStatsFor(root, "cgosite", nil); st.FilesTotal != 2 || st.FilesParsed != 2 || len(st.FilesUnread) != 0 {
+		t.Fatalf("got %+v, want both files read", st)
+	}
+}
+
+// With cgo off the build leaves the file out, and the stats record says it
+// was not read rather than leaving it out too.
+func TestRetrieveCountsAFileThatImportsCAsNotReadWithCgoOff(t *testing.T) {
+	t.Setenv("CGO_ENABLED", "0")
+	root := writeCgoTree(t)
+	sites, scan := runRetrieveFrom(root, "cgosite", nil)
+	if scan.Err != nil {
+		t.Fatal(scan.Err)
+	}
+	if want := map[string]bool{"plain.go:10": true}; !reflect.DeepEqual(siteLines(sites), want) {
+		t.Fatalf("got sites at %v, want %v", siteLines(sites), want)
+	}
+	st := retrievalStatsFor(root, "cgosite", nil)
+	if st.FilesTotal != 2 || st.FilesParsed != 1 || !reflect.DeepEqual(st.FilesUnread, []string{"cgosite.go"}) {
+		t.Fatalf("got %+v, want cgosite.go counted and not read", st)
+	}
+	st = retrievalStatsFor(root, "cgosite", []string{"plain.go", "cgosite.go"})
+	if st.FilesTotal != 2 || st.FilesParsed != 1 || !reflect.DeepEqual(st.FilesUnread, []string{"cgosite.go"}) {
+		t.Fatalf("given both files, got %+v, want cgosite.go counted and not read", st)
 	}
 }
 
