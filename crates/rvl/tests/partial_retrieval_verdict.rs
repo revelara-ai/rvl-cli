@@ -621,6 +621,12 @@ fn a_helper_that_is_not_installed_never_blocks_and_is_named() {
         }
         if case.has == NOT_INSTALLED {
             assert!(foot.starts_with('\u{26a0}'), "{}: {foot}", case.name);
+            assert_eq!(
+                all.matches(NOT_INSTALLED).count(),
+                1,
+                "{}: the not-installed line is printed once:\n{all}",
+                case.name
+            );
             assert!(
                 all.contains("C#: not installed") && all.contains(CSINDEX_INSTALL),
                 "{}: COVERAGE carries the install command:\n{all}",
