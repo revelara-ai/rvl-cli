@@ -5805,6 +5805,9 @@ struct HelperRetriever {
     /// path does: the merged `RepoConfig` no longer knows whose count it is.
     dependencies_uninstalled:
         std::sync::Arc<std::sync::Mutex<Vec<render::DependenciesUninstalled>>>,
+    /// Distinct machine-generated files whose packets this pass dropped.
+    /// Shared for the same reason `degraded` is.
+    generated_skipped: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// The scan's limits, so a helper still running when they run out is
     /// killed rather than left behind by the abandoned worker thread.
     limits: budget::Limits,
@@ -5893,8 +5896,11 @@ impl HelperRetriever {
                     continue;
                 }
             };
-            // An incremental pass drops the same builder sites as the full
-            // one, or a changed file would bring them back.
+            // An incremental pass drops the same generated files and builder
+            // sites as the full one, or a changed file would bring them back.
+            let (stream, gen) = strip_generated_packets(&stream, &self.root);
+            self.generated_skipped
+                .fetch_add(gen, std::sync::atomic::Ordering::Relaxed);
             let (stream, _) = proto_builders::strip_proto_builder_packets(&stream, &self.root);
             let (mut got, cfg, _skipped) = rvl_core::parse_stream(&stream);
             sites.append(&mut got);
@@ -6121,6 +6127,9 @@ struct IncrementalScan {
     /// whole request when retrieval was cut, or the files of a language whose
     /// helper degraded. Not indexed, so the next pass asks for them again.
     unread_files: Vec<String>,
+    /// Distinct machine-generated files this pass re-parsed and dropped. A
+    /// reused entry was filtered when it was first retrieved.
+    generated_skipped: usize,
     /// Languages with a candidate this pass served from a current index
     /// entry: read by an earlier pass, so read for this one.
     indexed_langs: std::collections::BTreeSet<Lang>,
@@ -6143,6 +6152,7 @@ impl IncrementalScan {
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: true,
             unread_files: Vec::new(),
+            generated_skipped: 0,
             indexed_langs: Default::default(),
         }
     }
@@ -6319,6 +6329,8 @@ where
         // no-source case short-circuits in `incremental_scan_pass`.
         no_supported_sources: false,
         unread_files,
+        // Filled in by the caller that owns the retriever handle.
+        generated_skipped: 0,
         indexed_langs,
     })
 }
@@ -6396,6 +6408,8 @@ fn incremental_scan_pass(
     // outlives it.
     let dependencies: std::sync::Arc<std::sync::Mutex<Vec<render::DependenciesUninstalled>>> =
         Default::default();
+    let generated: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();
+    let generated_w = std::sync::Arc::clone(&generated);
     let bar = progress.clone();
     let mut scan = incremental_sites(&index, path, &candidates, move |changed| {
         if let Ok(mut g) = asked_w.lock() {
@@ -6411,6 +6425,7 @@ fn incremental_scan_pass(
         let retriever = HelperRetriever {
             degraded: std::sync::Arc::clone(&collector),
             dependencies_uninstalled: std::sync::Arc::clone(&dependencies),
+            generated_skipped: std::sync::Arc::clone(&generated_w),
             root: root.clone(),
             name: name.clone(),
             limits,
@@ -6444,6 +6459,7 @@ fn incremental_scan_pass(
     if let Ok(mut g) = lang_degraded.lock() {
         scan.lang_degraded = std::mem::take(&mut g);
     }
+    scan.generated_skipped = generated.load(std::sync::atomic::Ordering::Relaxed);
     // The other half: a language whose candidates came out of the index at
     // their current hash was read, by an earlier pass. Counting only the
     // re-parsed files made a repeat of the same scan see just the language
@@ -6921,6 +6937,7 @@ fn run_index_build(
     let retriever = HelperRetriever {
         degraded: std::sync::Arc::clone(&degraded),
         dependencies_uninstalled: std::sync::Arc::clone(&dependencies),
+        generated_skipped: Default::default(),
         root: root.clone(),
         name,
         // A hung helper must not outlive the warm: the default limits apply.
@@ -7429,9 +7446,9 @@ fn run_scan_incremental(
         lang_status,
         Vec::new(),
         scan.degraded_note.clone(),
-        // The incremental path reuses indexed packets, which were already
-        // filtered when they were first retrieved.
-        0,
+        // Reused packets were filtered when they were first retrieved, so
+        // the count covers the files this pass re-parsed.
+        scan.generated_skipped,
         0,
         empty_api_corpus,
         scan.test_files_skipped.clone(),
@@ -12995,6 +13012,7 @@ mod tests {
             dependencies_uninstalled: Vec::new(),
             no_supported_sources: false,
             unread_files: Vec::new(),
+            generated_skipped: 0,
             indexed_langs: Default::default(),
         }
     }
