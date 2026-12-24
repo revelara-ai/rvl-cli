@@ -114,7 +114,9 @@ The orchestrator uses it to:
       "class": "golang.org/x/time/rate.Limiter", "method": "Allow",
       "mechanism": "rate_limit", "scope": "runtime",
       "enclosing_function": "func (s *Server) limit(w http.ResponseWriter, ...) {...}" }
-  ]
+  ],
+  "rules": { "oss_tier": "2026-12-01.1", "spec_cache": "2026-12-01.2",
+             "override": false }
 }
 ```
 
@@ -462,6 +464,12 @@ The orchestrator uses it to:
   where the branch that refuses the work is). These are retrieval output:
   the scan decides nothing about them, so they are never a finding, a
   `sites` row or part of `coverage`. Empty when there is none. Additive.
+- `rules` names the rules the scan used: `oss_tier` and `spec_cache` are
+  the versions the scan header prints on its `oss tier` and `spec cache`
+  lines, each absent when that tier did not load. `override` is `true` when
+  `--specs-file` replaced the signed cache; such a scan loads no tier, so
+  neither version is present. Two documents with different `rules` may
+  differ because the rules changed, not the code. Additive.
 - `decision_model` is present when the repository turns the decision-model
   lane on (`scanner.decision_model: on`), null otherwise. `model_id` and
   `weights_digest` (`sha256:<hex>` of the model file) name the model;

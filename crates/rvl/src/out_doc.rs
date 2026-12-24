@@ -91,9 +91,49 @@ pub struct OutDoc {
     /// output, never judged: no finding, no verdict, and no effect on
     /// `coverage` or `sites`. Empty when the retrievers found none. Additive.
     pub protective_sites: Vec<OutProtectiveSite>,
+    /// The rules the scan ran on, so two documents tell a rules change from
+    /// a code change. Additive.
+    pub rules: OutRules,
+}
+
+/// The rules versions a scan used: each tier's `content_version`, the value
+/// the header's `oss tier` and `spec cache` lines print, absent when the
+/// tier did not load. `override` is true when `--specs-file` replaced the
+/// signed cache, which then loads no tier.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct OutRules {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oss_tier: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_cache: Option<String>,
+    #[serde(rename = "override")]
+    pub specs_override: bool,
+}
+
+impl OutRules {
+    pub fn of(tiers: &rvl_cache::TieredLoaded) -> OutRules {
+        let version = |l: &rvl_cache::Loaded| l.envelope.content_version.clone();
+        OutRules {
+            oss_tier: tiers.oss.as_ref().map(version),
+            spec_cache: tiers.commercial.as_ref().map(version),
+            specs_override: false,
+        }
+    }
+
+    pub fn specs_override() -> OutRules {
+        OutRules {
+            specs_override: true,
+            ..OutRules::default()
+        }
+    }
 }
 
 impl OutDoc {
+    pub fn with_rules(mut self, rules: Option<&OutRules>) -> OutDoc {
+        self.rules = rules.cloned().unwrap_or_default();
+        self
+    }
+
     pub fn with_decision_model(mut self, summary: Option<crate::decision::Summary>) -> OutDoc {
         self.decision_model = summary;
         self
@@ -460,6 +500,7 @@ pub fn build(
     OutDoc {
         schema: "rvl-scan/v1",
         exit,
+        rules: OutRules::default(),
         findings,
         coverage: OutCoverage {
             resolved: coverage.resolved,
