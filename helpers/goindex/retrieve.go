@@ -20,17 +20,20 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"go/constant"
 	"io"
 	"io/fs"
 	"go/ast"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"go/types"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -433,21 +436,13 @@ type srcIndex struct {
 }
 
 func (s *srcIndex) text(pkg *packages.Package, from, to ast.Node) string {
-	p1 := pkg.Fset.Position(from.Pos())
-	p2 := pkg.Fset.Position(to.End())
-	b, ok := s.files[p1.Filename]
-	if !ok {
-		raw, err := os.ReadFile(p1.Filename)
-		if err != nil {
-			return ""
-		}
-		s.files[p1.Filename] = raw
-		b = raw
-	}
-	if p1.Offset < 0 || p2.Offset > len(b) || p1.Offset >= p2.Offset {
+	f1, o1 := s.offset(pkg, from.Pos())
+	f2, o2 := s.offset(pkg, to.End())
+	b := s.read(f1)
+	if f1 != f2 || b == nil || o1 < 0 || o2 > len(b) || o1 >= o2 {
 		return ""
 	}
-	out := string(b[p1.Offset:p2.Offset])
+	out := string(b[o1:o2])
 	if len(out) > maxSnippetBytes {
 		out = out[:maxSnippetBytes] + "\n// ... truncated"
 	}
@@ -456,7 +451,61 @@ func (s *srcIndex) text(pkg *packages.Package, from, to ast.Node) string {
 
 // span is the byte length of n's source, before any truncation.
 func (s *srcIndex) span(pkg *packages.Package, n ast.Node) int {
-	return pkg.Fset.Position(n.End()).Offset - pkg.Fset.Position(n.Pos()).Offset
+	_, o1 := s.offset(pkg, n.Pos())
+	_, o2 := s.offset(pkg, n.End())
+	if o1 < 0 || o2 < o1 {
+		return 0
+	}
+	return o2 - o1
+}
+
+func (s *srcIndex) read(filename string) []byte {
+	b, ok := s.files[filename]
+	if !ok {
+		// #nosec G304 -- filename is a file the package loader parsed, or one
+		// of the package's own source files that a //line directive names
+		// (offset refuses any other), and reading those is what this helper is for.
+		raw, err := os.ReadFile(filename)
+		if err != nil {
+			raw = nil
+		}
+		s.files[filename] = raw
+		b = raw
+	}
+	return b
+}
+
+// offset is pos as a byte offset into the file a reader sees. A //line
+// directive (cgo's copy of a file that imports "C") moves the position to
+// the original file, where the copy's offset means nothing, so the offset is
+// found there from the line and column. -1 when that file does not hold them,
+// or is not one of the package's own source files: a //line directive in a
+// scanned file can name any path, and its text must not reach a snippet.
+func (s *srcIndex) offset(pkg *packages.Package, pos token.Pos) (string, int) {
+	p := pkg.Fset.Position(pos)
+	if pkg.Fset.PositionFor(pos, false).Filename == p.Filename {
+		return p.Filename, p.Offset
+	}
+	if p.Line < 1 || p.Column < 1 || !slices.Contains(pkg.GoFiles, p.Filename) {
+		return p.Filename, -1
+	}
+	b := s.read(p.Filename)
+	start := 0
+	for line := 1; line < p.Line; line++ {
+		i := bytes.IndexByte(b[start:], '\n')
+		if i < 0 {
+			return p.Filename, -1
+		}
+		start += i + 1
+	}
+	end := len(b)
+	if i := bytes.IndexByte(b[start:], '\n'); i >= 0 {
+		end = start + i
+	}
+	if off := start + p.Column - 1; off <= end {
+		return p.Filename, off
+	}
+	return p.Filename, -1
 }
 
 type retFunc struct {
@@ -731,6 +780,12 @@ func loadConfig(dir string) *packages.Config {
 				return parser.ParseFile(fset, filename, src, parser.AllErrors|parser.ParseComments)
 			}
 			f, err := parser.ParseFile(fset, filename, src, parser.SkipObjectResolution)
+			// A module file that imports "C" reaches us as cgo's copy in the
+			// build cache, whose //line directives name the original file. It
+			// is the module's code, not a dependency's, so it keeps its bodies.
+			if f != nil && inModule(fset.Position(f.Package).Filename) {
+				return parser.ParseFile(fset, filename, src, parser.AllErrors|parser.ParseComments)
+			}
 			if f != nil {
 				for _, d := range f.Decls {
 					if fd, ok := d.(*ast.FuncDecl); ok {
@@ -750,6 +805,39 @@ var lastRepoConfig RepoConfig
 // loaded package of this run held: the files the run read. Reset by
 // runRetrieveFrom.
 var filesRead = map[string]bool{}
+
+// filesUnbuilt is every repo-relative Go file, tests and vendor aside, that
+// imports "C" and that the build left out only because cgo is off: files the
+// run did not read. Reset with filesRead.
+var filesUnbuilt = map[string]bool{}
+
+// noteUnbuilt records the files of p that the build left out only because cgo
+// is off. A file left out for another reason (another GOOS, a build tag) is
+// not part of this build either way and is not counted.
+func noteUnbuilt(root string, p *packages.Package) {
+	ctxt := build.Default
+	ctxt.CgoEnabled = true
+	for _, name := range p.IgnoredFiles {
+		r, err := filepath.Rel(root, name)
+		r = filepath.ToSlash(r)
+		if err != nil || !strings.HasSuffix(r, ".go") || strings.HasSuffix(r, "_test.go") ||
+			strings.HasPrefix(r, "vendor/") || strings.HasPrefix(r, "../") {
+			continue
+		}
+		if ok, err := ctxt.MatchFile(filepath.Dir(name), filepath.Base(name)); err != nil || !ok {
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), name, nil, parser.ImportsOnly)
+		if err != nil {
+			continue
+		}
+		for _, im := range f.Imports {
+			if im.Path.Value == `"C"` {
+				filesUnbuilt[r] = true
+			}
+		}
+	}
+}
 
 // runRetrieveModule loads ONE module. `moduleDir` is where packages are loaded
 // from; `root` stays the REPO root so every emitted file_path is repo-relative
@@ -829,12 +917,15 @@ func runRetrieveModule(moduleDir, root, name string, repoMods []string, given []
 
 	// pass 1: declarations, constructors, composite literals
 	for _, p := range pkgs {
+		noteUnbuilt(root, p)
 		if p.TypesInfo == nil {
 			continue
 		}
 		for _, f := range p.Syntax {
 			fp, _ := rel(p, f)
-			if strings.HasSuffix(fp, "_test.go") || strings.HasPrefix(fp, "vendor/") {
+			// "../": cgo's generated glue, which lives in the build cache.
+			if strings.HasSuffix(fp, "_test.go") || strings.HasPrefix(fp, "vendor/") ||
+				strings.HasPrefix(fp, "../") {
 				continue
 			}
 			filesRead[fp] = true
@@ -1446,6 +1537,9 @@ type RetrievalStats struct {
 	Lang        string `json:"lang"`
 	FilesTotal  int    `json:"files_total"`
 	FilesParsed int    `json:"files_parsed"`
+	// FilesUnread names the counted files the build left out because cgo
+	// is off.
+	FilesUnread []string `json:"files_failed_paths,omitempty"`
 }
 
 // retrievalStatsFor counts the files whose packets this run emits: `wanted`
@@ -1455,6 +1549,13 @@ func retrievalStatsFor(root, name string, wanted []string) RetrievalStats {
 	st := RetrievalStats{Schema: PacketSchema, Kind: "retrieval_stats", Snapshot: name, Lang: Lang}
 	if wanted == nil {
 		st.FilesTotal, st.FilesParsed = len(filesRead), len(filesRead)
+		for f := range filesUnbuilt {
+			if !filesRead[f] {
+				st.FilesTotal++
+				st.FilesUnread = append(st.FilesUnread, f)
+			}
+		}
+		sort.Strings(st.FilesUnread)
 		return st
 	}
 	seen := map[string]bool{}
@@ -1471,6 +1572,8 @@ func retrievalStatsFor(root, name string, wanted []string) RetrievalStats {
 		st.FilesTotal++
 		if filesRead[f] {
 			st.FilesParsed++
+		} else if filesUnbuilt[f] {
+			st.FilesUnread = append(st.FilesUnread, f)
 		}
 	}
 	return st
@@ -1617,6 +1720,7 @@ func runRetrieveAll(root, name string) ([]RetrievedSite, moduleScan) {
 // only the given files' records are kept.
 func runRetrieveFrom(root, name string, given *givenFiles) ([]RetrievedSite, moduleScan) {
 	filesRead = map[string]bool{}
+	filesUnbuilt = map[string]bool{}
 	scan := moduleScan{Census: newRetrievalCensus()}
 	if given == nil {
 		scan.Discovered = discoverModules(root)
