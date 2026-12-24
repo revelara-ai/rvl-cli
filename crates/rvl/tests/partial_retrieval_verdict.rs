@@ -604,7 +604,7 @@ const CASES: &[Case] = &[
         exit: 0,
     },
     Case {
-        name: "7: full scan, C# only",
+        name: "7: C# only, full scan, no helper: exit 1",
         base: &[("L.csproj", CSPROJ), ("Main.cs", CS_MAIN)],
         staged: &[],
         flags: &[],
