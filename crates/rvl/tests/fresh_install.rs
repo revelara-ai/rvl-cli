@@ -292,10 +292,9 @@ const CSINDEX_INSTALL: &str =
     "dotnet build helpers/csindex -c Release -o ~/.revelara/helpers/csindex";
 
 /// With no helper for the ONLY language the repo contains, no code can be
-/// read, but a machine not set up yet is not a failed scan: the lanes that need
-/// no helper still run, the exit code is 0, and the verdict line names C# and
-/// points at the one command that installs its helper, with no follow-up
-/// environment step.
+/// read: a setup failure, not a verdict. The scan exits 1, prints no verdict,
+/// and names C# with the one command that installs its helper, with no
+/// follow-up environment step.
 #[test]
 fn a_csharp_only_repo_without_csindex_names_it_and_points_at_the_install_command() {
     let dir = tempfile::tempdir().unwrap();
@@ -315,18 +314,18 @@ fn a_csharp_only_repo_without_csindex_names_it_and_points_at_the_install_command
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let all = format!("{stdout}\n{stderr}");
-    assert_eq!(out.status.code(), Some(0), "{all}");
+    assert_eq!(out.status.code(), Some(1), "{all}");
     assert!(
-        stdout.contains("C# not checked: helper not installed"),
-        "the verdict line names the unread language:\n{all}"
+        stderr.contains("setup problem, not a finding") && stderr.contains("C#:"),
+        "the error names the unread language:\n{all}"
     );
     assert!(
-        !stdout.contains("NOT CLEAN") && !stdout.contains("commit clean"),
+        !all.contains("NOT CLEAN") && !all.contains("commit clean"),
         "{all}"
     );
     assert!(
-        stdout.contains(CSINDEX_INSTALL),
-        "COVERAGE carries the one command that fixes it:\n{all}"
+        stderr.contains(CSINDEX_INSTALL),
+        "the error carries the one command that fixes it:\n{all}"
     );
     assert!(
         !all.contains("RVL_CSINDEX="),

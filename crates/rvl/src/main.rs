@@ -1844,6 +1844,24 @@ fn missing_helper_hint(lang: Lang) -> String {
     }
 }
 
+/// What to install when the program a helper runs under is absent: the
+/// interpreter for a scripted helper, the helper itself for a native one.
+fn runtime_install_hint(lang: Lang, kind: HelperKind) -> String {
+    match kind {
+        HelperKind::PyScript => {
+            "install Python 3 (`python3`) with your system package manager".to_string()
+        }
+        HelperKind::NodeScript => {
+            "install Node.js (`node`) with your system package manager".to_string()
+        }
+        HelperKind::JavaSource => {
+            "install a JDK 11+ (`java`) with your system package manager".to_string()
+        }
+        HelperKind::DotnetAssembly => "install a .NET 8 SDK (`dotnet`)".to_string(),
+        HelperKind::Executable => missing_helper_hint(lang),
+    }
+}
+
 /// The scripted-helper filename to also look for, for a language whose helper
 /// ships as a script rather than a native binary (pyindex.py, tsindex.js).
 fn helper_script_name(lang: Lang) -> Option<String> {
@@ -2224,12 +2242,45 @@ struct LangDegradation {
     reason: String,
 }
 
-/// A gap the verdict may name without calling the scan NOT CLEAN, refusing
-/// it or failing a hook: the helper is not installed, and only for C#. Every
-/// other language that goes unread is still a gap the verdict will not pass
-/// over. Every caller that decides how loud a gap is reads this.
-fn is_soft_gap(lang: Lang, kind: DegradeKind) -> bool {
-    kind == DegradeKind::NotInstalled && lang == Lang::CSharp
+/// A gap the verdict may name without calling the scan NOT CLEAN or failing a
+/// hook: the helper, or the toolchain it drives, is not installed, for any
+/// language. A helper that is installed and fails is still a gap the verdict
+/// will not pass over. Every caller that decides how loud a gap is reads this;
+/// a full scan that reads nothing at all is refused apart, by
+/// [`unreadable_repo_refusal`].
+fn is_soft_gap(kind: DegradeKind) -> bool {
+    kind == DegradeKind::NotInstalled
+}
+
+/// The refusal for a full scan that can read no code at all: every language
+/// with production sources went unread because its helper or toolchain is not
+/// installed. `None` when any of them was read, or when one went unread for
+/// another reason, which the verdict reports instead. Never asked on a hook
+/// scan, which names a missing tool and does not block on it.
+fn unreadable_repo_refusal(production: &[Lang], degraded: &[LangDegradation]) -> Option<String> {
+    let missing: Vec<&LangDegradation> = production
+        .iter()
+        .map(|&l| {
+            degraded
+                .iter()
+                .find(|d| d.lang == l && d.kind == DegradeKind::NotInstalled)
+        })
+        .collect::<Option<_>>()?;
+    if missing.is_empty() {
+        return None;
+    }
+    let list = missing
+        .iter()
+        .map(|d| format!("  {}: {}", d.lang, d.reason))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Some(format!(
+        "{BIN} cannot check this repository: this is a setup problem, not a finding. No \
+         language here with production sources could be read, because the tool each needs is \
+         not installed:\n{list}\n\n{BIN} cannot check this repository until one of them is \
+         installed. Install it with the command above, or set RVL_ALLOW_MISSING_HELPERS=1 to \
+         scan the lanes that need no helper deliberately."
+    ))
 }
 
 /// Classify a helper's non-success exit. Success is handled by the caller;
@@ -2269,11 +2320,11 @@ fn retrieval_verdict(
         .map(|d| format!("{} ({})", d.lang, d.reason))
         .collect::<Vec<_>>()
         .join("; ");
-    // A C# HELPER THAT IS NOT INSTALLED IS NOT A FAILURE. When every language
+    // A HELPER THAT IS NOT INSTALLED IS NOT A FAILURE. When every language
     // that went unread is unread for that reason alone, the scan read what it
     // could; the verdict line names it and COVERAGE carries its install
     // command. `--strict` still asks for the whole answer.
-    if !strict && degraded.iter().all(|d| is_soft_gap(d.lang, d.kind)) {
+    if !strict && degraded.iter().all(|d| is_soft_gap(d.kind)) {
         return Ok(None);
     }
     if detected > 0 && degraded.len() >= detected {
@@ -2596,8 +2647,9 @@ fn run_helper(
                 return Ok(Err((
                     DegradeKind::NotInstalled,
                     format!(
-                        "`{program}` is not installed, so {} cannot run",
-                        helper.path.display()
+                        "`{program}` is not installed, so {} cannot run; {}",
+                        helper.path.display(),
+                        runtime_install_hint(lang, helper.kind)
                     ),
                 )));
             }
@@ -3487,6 +3539,7 @@ fn resolve_packet_stream(
     path: &Path,
     strict: bool,
     include_tests: bool,
+    hook: bool,
     limits: &budget::Limits,
 ) -> anyhow::Result<RetrievedStream> {
     if let Some(p) = retrieved {
@@ -3576,70 +3629,15 @@ fn resolve_packet_stream(
             tests_not_listed: Vec::new(),
         });
     }
-    // DISCOVERY PROBE. Resolve every detected language's helper
-    // BEFORE running any of them, so a missing retriever is a preflight
-    // statement naming ALL of them at once rather than a mid-scan surprise that
-    // reports the first and hides the rest. A developer on a polyglot repo
-    // should get one list and one install step, not N runs.
-    //
-    // The probe ALSO extracts: `resolve_helper` materializes an embedded
-    // script the first time it is asked for one, so the preflight
-    // both answers "can this repo be scanned" and does the setup that makes
-    // the answer yes. Extraction is hash-checked and memoized, so running the
-    // probe and then the loop costs one write, not two.
-    let missing: Vec<(Lang, String)> = langs
-        .iter()
-        .filter_map(|&l| match resolve_helper(l) {
-            Ok(_) => None,
-            Err(e) => Some((l, format!("{e:#}"))),
-        })
-        .collect();
-    // A missing helper for a language present ONLY as non-production material
-    // (one testdata fixture) must not abort the whole scan. It still
-    // degrades to "not installed" in the loop below and is reported in
-    // COVERAGE.
+    // A language present ONLY as non-production material (one testdata
+    // fixture) never decides whether the scan read any code: its helper being
+    // absent still degrades to "not installed" in the loop below and is
+    // reported in COVERAGE.
     let production: Vec<Lang> = langs
         .iter()
         .copied()
         .filter(|&l| !language_is_incidental(path, l))
         .collect();
-    let blocking_missing: Vec<&(Lang, String)> = missing
-        .iter()
-        .filter(|(l, _)| production.contains(l))
-        .collect();
-    // ONE MISSING HELPER DOES NOT SINK THE OTHER LANGUAGES. When any
-    // production language can still be read, the missing ones degrade to
-    // "not installed" in the loop below, exactly as a missing TypeScript
-    // compiler does: COVERAGE names each with its install command and the
-    // verdict says NOT CLEAN, so the gap is never reported as clean.
-    let any_production_scannable = production.len() > blocking_missing.len();
-    // A C# helper that is not installed is the one gap that is not refused:
-    // the scan runs the lanes that need no helper and names C# as not
-    // installed. Any other missing language still refuses.
-    let all_soft = blocking_missing
-        .iter()
-        .all(|(l, _)| is_soft_gap(*l, DegradeKind::NotInstalled));
-    if !blocking_missing.is_empty()
-        && !any_production_scannable
-        && !all_soft
-        && !allow_missing_helpers()
-    {
-        // A GATE THAT CANNOT READ ANY LANGUAGE THE REPO CONTAINS MUST NOT PASS.
-        // Nothing would be scanned at all, so failing loudly with an install
-        // command is the only honest answer; it is recoverable in seconds.
-        let list = blocking_missing
-            .iter()
-            .map(|(l, why)| format!("  {l}: {why}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        anyhow::bail!(
-            "no retriever for {} of the {} language(s) in this repo with production sources, so it \
-             cannot be scanned honestly:\n{list}\n\nInstall the helper(s) above, or set \
-             RVL_ALLOW_MISSING_HELPERS=1 to scan the remaining lanes deliberately.",
-            blocking_missing.len(),
-            langs.len()
-        );
-    }
     let name = snapshot_name(path);
     let detected = langs.len();
     let mut combined = String::new();
@@ -3786,6 +3784,15 @@ fn resolve_packet_stream(
             state: render::LangState::Unsupported,
             detail: format!("{count} files"),
         });
+    }
+    // A SCAN THAT CAN READ NO CODE IS A SETUP FAILURE, NOT A VERDICT. Asked
+    // after the loop, not before it: a missing interpreter or toolchain is only
+    // known once its helper has been tried. A hook scan names a missing tool
+    // and never blocks on it.
+    if !hook && !allow_missing_helpers() {
+        if let Some(why) = unreadable_repo_refusal(&production, &degraded) {
+            anyhow::bail!(why);
+        }
     }
     let total_failure = retrieval_verdict(detected, &degraded, strict)?;
     refuse_unread_files(strict, &parse_incomplete)?;
@@ -5238,7 +5245,7 @@ fn run_scan(
     let tree = (retrieved.is_none() && !include_tests)
         .then(|| rvl_index::tree_fingerprint(path, &[index_dir, store.root()]));
     progress::step(&progress, "Retrieving call sites");
-    let stream = resolve_packet_stream(retrieved, path, strict, include_tests, &limits)?;
+    let stream = resolve_packet_stream(retrieved, path, strict, include_tests, hook, &limits)?;
     let budget_cut = retrieval_cut_by_budget(&limits, !stream.degraded.is_empty());
     let mut steps = budget::Steps::new(limits, hook);
     steps.ended("retrieving call sites");
@@ -5555,7 +5562,7 @@ fn render_scan_output(
                 .iter()
                 .filter(|d| d.lang.to_string() == *l)
                 .peekable();
-            gaps.peek().is_some() && gaps.all(|d| is_soft_gap(d.lang, d.kind))
+            gaps.peek().is_some() && gaps.all(|d| is_soft_gap(d.kind))
         });
     let mut coverage = render::Coverage {
         operation,
@@ -7476,6 +7483,7 @@ fn run_explain(
         path,
         false,
         false,
+        false,
         &budget::Limits::resolve(path, None, None, None),
     )?;
     let (_findings, mut items, _sites, specs, server, ..) = resolve_findings(
@@ -7550,6 +7558,7 @@ fn run_suppress(
                 let stream = resolve_packet_stream(
                     retrieved,
                     scan_path,
+                    false,
                     false,
                     false,
                     &budget::Limits::resolve(scan_path, None, None, None),
@@ -7680,6 +7689,7 @@ fn run_report(
         let stream = resolve_packet_stream(
             retrieved,
             path,
+            false,
             false,
             false,
             &budget::Limits::resolve(path, None, None, None),
@@ -10679,6 +10689,7 @@ mod tests {
             dir.path(),
             false,
             false,
+            false,
             &budget::Limits::none(),
         )
         .unwrap();
@@ -10866,11 +10877,23 @@ mod tests {
         std::env::set_var("RVL_GOINDEX", &go);
         std::env::set_var("RVL_RUSTINDEX", &rs);
         std::env::set_var("RVL_CSINDEX", &cs);
-        let default =
-            resolve_packet_stream(None, tmp.path(), false, false, &budget::Limits::none());
+        let default = resolve_packet_stream(
+            None,
+            tmp.path(),
+            false,
+            false,
+            false,
+            &budget::Limits::none(),
+        );
         let default_ran = (go_ran.exists(), rs_ran.exists(), cs_ran.exists());
-        let with_tests =
-            resolve_packet_stream(None, tmp.path(), false, true, &budget::Limits::none());
+        let with_tests = resolve_packet_stream(
+            None,
+            tmp.path(),
+            false,
+            true,
+            false,
+            &budget::Limits::none(),
+        );
         let with_tests_ran = (go_ran.exists(), rs_ran.exists(), cs_ran.exists());
         for v in ["RVL_GOINDEX", "RVL_RUSTINDEX", "RVL_CSINDEX"] {
             std::env::remove_var(v);
@@ -12879,8 +12902,15 @@ mod tests {
             detect_languages(dir.path()).is_empty(),
             "the fixture must genuinely have no source"
         );
-        let stream = resolve_packet_stream(None, dir.path(), false, false, &budget::Limits::none())
-            .expect("no language is not an error: nothing was needed");
+        let stream = resolve_packet_stream(
+            None,
+            dir.path(),
+            false,
+            false,
+            false,
+            &budget::Limits::none(),
+        )
+        .expect("no language is not an error: nothing was needed");
         assert!(stream.text.is_empty());
         assert!(
             stream.total_failure.is_none(),
@@ -12974,7 +13004,7 @@ mod tests {
     // read; the footer used to render "0 advisory - commit clean" over it.
     #[test]
     fn a_warm_pass_whose_every_language_degraded_is_marked_incomplete() {
-        let mut scan = warm_scan(vec![missing_python()]);
+        let mut scan = warm_scan(vec![failed_python()]);
         apply_retrieval_policy(&mut scan, 1, false).expect("fail-open: this must not error");
         let note = scan
             .degraded_note
@@ -12984,41 +13014,63 @@ mod tests {
             "the warm path must reach the SAME verdict the full path renders: {note}"
         );
         assert!(
-            note.contains("python3"),
-            "and must name what to install: {note}"
+            note.contains("pyindex.py"),
+            "and must name what failed: {note}"
         );
     }
 
-    // A C# helper that is not installed is not a failure: a pass whose only
-    // unread language is C# without its helper is not an incomplete scan.
-    // A failure beside it still decides, and so does a missing helper of any
-    // other language.
+    // A helper or toolchain that is not installed is not a failure, for any
+    // language: a pass whose only unread languages are missing a tool is not
+    // an incomplete scan. A failure beside one still decides.
     #[test]
-    fn a_pass_whose_only_gap_is_a_missing_csharp_helper_is_not_incomplete() {
+    fn a_pass_whose_only_gaps_are_missing_tools_is_not_incomplete() {
         let missing_csharp = LangDegradation {
             lang: Lang::CSharp,
             kind: DegradeKind::NotInstalled,
             reason: "csindex is not installed".into(),
         };
-        let mut scan = warm_scan(vec![missing_csharp.clone()]);
-        apply_retrieval_policy(&mut scan, 1, false).expect("fail-open");
-        assert!(scan.degraded_note.is_none(), "{:?}", scan.degraded_note);
-
-        for other in [failed_python(), missing_python()] {
-            let mut scan = warm_scan(vec![missing_csharp.clone(), other]);
-            apply_retrieval_policy(&mut scan, 2, false).expect("fail-open");
-            assert!(
-                scan.degraded_note
-                    .is_some_and(|n| n.contains("every detected language failed")),
-                "the other language decides the verdict"
-            );
+        for only in [
+            vec![missing_csharp.clone()],
+            vec![missing_python()],
+            vec![missing_csharp.clone(), missing_python()],
+        ] {
+            let n = only.len();
+            let mut scan = warm_scan(only);
+            apply_retrieval_policy(&mut scan, n, false).expect("fail-open");
+            assert!(scan.degraded_note.is_none(), "{:?}", scan.degraded_note);
         }
+
+        let mut scan = warm_scan(vec![missing_csharp.clone(), failed_python()]);
+        apply_retrieval_policy(&mut scan, 2, false).expect("fail-open");
+        assert!(
+            scan.degraded_note
+                .is_some_and(|n| n.contains("every detected language failed")),
+            "the failure decides the verdict"
+        );
 
         let mut scan = warm_scan(vec![missing_csharp]);
         assert!(
             apply_retrieval_policy(&mut scan, 1, true).is_err(),
             "--strict still fails"
         );
+    }
+
+    // A full scan is refused as a setup failure only when every production
+    // language went unread for want of an install.
+    #[test]
+    fn only_a_full_scan_that_reads_nothing_for_want_of_an_install_is_refused() {
+        let why = unreadable_repo_refusal(&[Lang::Python], &[missing_python()])
+            .expect("nothing could be read");
+        assert!(
+            why.contains("setup problem") && why.contains("python3"),
+            "{why}"
+        );
+        // Another language was read.
+        assert!(unreadable_repo_refusal(&[Lang::Python, Lang::Go], &[missing_python()]).is_none());
+        // Installed and broken: the verdict reports it.
+        assert!(unreadable_repo_refusal(&[Lang::Python], &[failed_python()]).is_none());
+        // No production language: nothing to refuse over.
+        assert!(unreadable_repo_refusal(&[], &[missing_python()]).is_none());
     }
 
     // Fail-OPEN PER LANGUAGE is the documented default: one language of three
@@ -13059,7 +13111,7 @@ mod tests {
     // pass, so neither may overwrite the other's sentence.
     #[test]
     fn a_budget_degradation_and_a_total_retrieval_failure_are_both_reported() {
-        let mut scan = warm_scan(vec![missing_python()]);
+        let mut scan = warm_scan(vec![failed_python()]);
         scan.degraded_note = Some("retrieval capped at 10s".into());
         apply_retrieval_policy(&mut scan, 1, false).unwrap();
         let note = scan.degraded_note.unwrap();
