@@ -368,6 +368,9 @@ class FileIndex:
         self.ctor_by_var = {}       # var name -> [Snippet]
         self.ctor_by_selfattr = {}  # "self.x" -> [Snippet]
         self.ctor_by_type = {}      # client type -> [Snippet]
+        # id of a constructor call used as a receiver in the same expression
+        # (`Client().get(url)`) -> (client type, [Snippet])
+        self.ctor_by_call = {}
         # name -> constant value, from `NAME = <literal>` assignments (schema
         # v2 named-constant resolution). Same module-scoped, last-write-wins
         # best effort as var_types; no deep constant propagation.
@@ -421,6 +424,8 @@ class FileIndex:
                 targets, value = node.targets, node.value
             elif isinstance(node, ast.AnnAssign) and node.value is not None:
                 targets, value = [node.target], node.value
+            if isinstance(node, ast.Call):
+                self._collect_inline_ctor(node)
             if targets is None:
                 continue
             # `NAME = <literal>` feeds named-constant argument resolution
@@ -456,10 +461,33 @@ class FileIndex:
                     self.ctor_by_selfattr.setdefault(key, []).append(snip)
             self.ctor_by_type.setdefault(ctype, []).append(snip)
 
+    def _collect_inline_ctor(self, call):
+        """Record `Client(...)` in `Client(...).get(url)`: a class built and
+        called in one expression is the same client as one assigned first.
+        One level only, and only a class (a capitalised last name), so
+        `json.loads(s).get(k)` stays a dict lookup."""
+        if not (isinstance(call.func, ast.Attribute)
+                and isinstance(call.func.value, ast.Call)):
+            return
+        inner = call.func.value
+        ctype = self.resolve_ctor(inner.func)
+        if not ctype or not ctype.rsplit(".", 1)[-1][:1].isupper():
+            return
+        self.ctor_by_call[id(inner)] = (ctype, [{
+            "file": None,  # filled by caller, as for an assignment
+            "line": inner.lineno,
+            "symbol": ctype,
+            "source": _segment(self.source, inner),
+        }])
+
     # -- receiver resolution at a call site ---------------------------------
 
     def resolve_receiver(self, recv):
         """(client_type, resolved) for a receiver expression, best-effort."""
+        if isinstance(recv, ast.Call):
+            if id(recv) in self.ctor_by_call:
+                return self.ctor_by_call[id(recv)][0], True
+            return "", False
         if isinstance(recv, ast.Name):
             if recv.id in self.var_types:
                 return self.var_types[recv.id], True
@@ -505,7 +533,11 @@ class FileIndex:
         construction of it.
         """
         out = []
-        if isinstance(recv, ast.Name) and recv.id in self.ctor_by_var:
+        if isinstance(recv, ast.Call):
+            # Built in the same expression: its own construction and no other.
+            if id(recv) in self.ctor_by_call:
+                out = self.ctor_by_call[id(recv)][1]
+        elif isinstance(recv, ast.Name) and recv.id in self.ctor_by_var:
             out = self.ctor_by_var[recv.id]
             if func_node is not None:
                 first = func_node.lineno
@@ -2390,6 +2422,9 @@ def _retrieve_file(abs_path, file_path, snapshot, graph):
         for snips in bucket.values():
             for s in snips:
                 s["file"] = file_path
+    for _ctype, snips in idx.ctor_by_call.values():
+        for s in snips:
+            s["file"] = file_path
 
     enclosing = _enclosing_functions(tree)
 
