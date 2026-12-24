@@ -622,9 +622,12 @@ class JavaIndex {
         }
 
         JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        // A JRE with no compiler is a toolchain that is not installed, not a
+        // broken helper: exit 4 is rvl's "prerequisite missing".
         if (compiler == null) {
-            System.err.println("javaindex requires a JDK (no system Java compiler available)");
-            System.exit(1);
+            System.err.println("javaindex requires a JDK 11+ (no system Java compiler available); "
+                + "install a JDK 11+ with your system package manager");
+            System.exit(4);
         }
         DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
         StandardJavaFileManager fm =

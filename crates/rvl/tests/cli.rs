@@ -700,7 +700,7 @@ fn scan_errors_with_guidance_when_a_needed_retriever_is_absent() {
     );
     let stderr = String::from_utf8(out.stderr).unwrap();
     assert!(
-        stderr.contains("no retriever for") && stderr.contains("Go"),
+        stderr.contains("cannot check this repository") && stderr.contains("Go:"),
         "the error must name the language: {stderr}"
     );
     assert!(

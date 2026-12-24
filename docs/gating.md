@@ -247,15 +247,25 @@ languages of the code it was asked about, so a change in one language is not
 marked by a helper of another that failed. That is the right
 default on a laptop and the wrong one on a build runner, where an image
 missing a language toolchain would otherwise produce a green gate forever.
-`--strict` turns that case into exit `1`. C# without its helper installed
-is the one gap that is not called `NOT CLEAN`: the verdict line says
-`C# not checked: helper not installed`, COVERAGE gives the install command,
-and the exit code does not change (`--strict` still exits `1`). So exit `0`
-can mean that C# went unread because its helper is not installed; a CI job
-that must fail on that should pass `--strict`.
+`--strict` turns that case into exit `1`. A language whose helper, or the
+tool its helper runs on (`node`, `java`, `python3`), is not installed is not
+called `NOT CLEAN`: the verdict line says, for example,
+`Java not checked: helper not installed`, and COVERAGE gives the install
+command. A commit or push hook never blocks on a missing tool, for any
+language, and a full scan that reads some code exits `0` over it too
+(`--strict` still exits `1`). So exit `0` can mean that a language went
+unread because its tool is not installed; a CI job that must fail on that
+should pass `--strict`.
 
-One case does not fail open: when the retrievers read no code at all, for a
-reason other than the missing C# helper above. A full scan prints
+A full scan that can read no code at all, because every language with
+production sources is missing its tool, is a setup failure rather than a
+verdict: it exits `1`, names each missing tool with its install command, and
+says rvl cannot check the repository until one of them is installed.
+`RVL_ALLOW_MISSING_HELPERS=1` runs it anyway over the lanes that need no
+helper.
+
+One case does not fail open: when the retrievers read no code at all
+because a helper that is installed failed. A full scan prints
 `NOT CLEAN — nothing was scanned (Go not read; see COVERAGE)`, naming each
 language that went unread, and exits `0`.
 An `--incremental` scan, which is what the hooks run, prints
