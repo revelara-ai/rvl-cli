@@ -162,6 +162,9 @@ fn tokenize(desc: &str) -> Option<Vec<Tok>> {
     Some(toks)
 }
 
+/// The namespace newer rust-analyzer releases give a library's root module.
+const ROOT_MODULE: &str = "lib";
+
 /// Parse a full rust-analyzer SCIP symbol. Returns `None` for local symbols,
 /// non-cargo schemes, and descriptor shapes this consumer does not recognize.
 pub fn parse(symbol: &str) -> Option<ParsedSymbol> {
@@ -189,6 +192,13 @@ pub fn parse(symbol: &str) -> Option<ParsedSymbol> {
             Tok::Namespace(n) => module_path.push(n.clone()),
             _ => break,
         }
+    }
+    // Newer rust-analyzer releases name a library's root module after its
+    // file (`lib/impl#[PgPool]…`); older ones leave it out. Drop it so both
+    // give the same crate-qualified path (`sqlx::PgPool`). A top-level module
+    // that is itself called `lib` loses its segment too.
+    if module_path.first().is_some_and(|m| m == ROOT_MODULE) {
+        module_path.remove(0);
     }
 
     match terminal {
@@ -305,6 +315,25 @@ mod tests {
         assert_eq!(p.name, "spawn_blocking");
         assert_eq!(p.module_path, vec!["task".to_string()]);
         assert_eq!(p.crate_module_path(), "tokio::task");
+    }
+
+    #[test]
+    fn root_module_segment_is_left_out_of_the_path() {
+        let p =
+            parse("rust-analyzer cargo sqlx 0.7.0 lib/impl#[PgPool][Executor]execute().").unwrap();
+        assert!(p.module_path.is_empty());
+        assert_eq!(p.self_type_path().as_deref(), Some("sqlx::PgPool"));
+        let p = parse("rust-analyzer cargo sqlx 0.7.0 lib/Executor#execute().").unwrap();
+        assert_eq!(p.owner_type_path().as_deref(), Some("sqlx::Executor"));
+        let p = parse("rust-analyzer cargo sqlx 0.7.0 lib/pool/impl#[PoolOptions]new().").unwrap();
+        assert_eq!(p.module_path, vec!["pool".to_string()]);
+        assert_eq!(
+            p.self_type_path().as_deref(),
+            Some("sqlx::pool::PoolOptions")
+        );
+        let p = parse("rust-analyzer cargo tokio 1.0.0 lib/spawn().").unwrap();
+        assert_eq!(p.kind, SymbolKind::Function);
+        assert_eq!(p.crate_module_path(), "tokio");
     }
 
     #[test]
