@@ -15,7 +15,7 @@ the packet contract is identical to every other helper.
 ## Engine (binding)
 
 The engine is the **rust-analyzer `scip` CLI**, pinned (`ra::PINNED_VERSION`,
-currently 1.96.0, the rustup component of the pinned toolchain). SCIP protobuf
+currently 1.101.0, the rustup component of the pinned toolchain). SCIP protobuf
 is parsed with the `scip` crate; snippets, receivers, constant arguments, and
 macro spans are re-read from source. Embedded `ra_ap_*` crates are the
 pre-registered escape valve via the migration protocol — not used.

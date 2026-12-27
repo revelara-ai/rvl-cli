@@ -18,7 +18,7 @@ use std::process::Command;
 
 /// The pinned rust-analyzer release this helper is validated against
 /// (rustup component of the pinned toolchain).
-pub const PINNED_VERSION: &str = "1.96.0";
+pub const PINNED_VERSION: &str = "1.101.0";
 
 /// Env var overriding rust-analyzer discovery.
 pub const ENV_RA_PATH: &str = "RVL_RUST_ANALYZER";

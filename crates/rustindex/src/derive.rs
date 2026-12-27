@@ -19,7 +19,7 @@
 //!   the index cannot see are exactly the ones flagged).
 
 use crate::catalog::{classify, SiteClass};
-use crate::symbol::{parse, ParsedSymbol, SymbolKind};
+use crate::symbol::{detect_form, parse_with, ParsedSymbol, SymbolKind};
 use rvl_core::{ConfigFact, ConstArg, Provenance, RepoConfig, Site, Snippet};
 use std::collections::HashMap;
 use std::path::Path;
@@ -463,13 +463,21 @@ pub struct Derived {
 /// Derive packets from a SCIP index. `only_files` (repo-relative paths)
 /// filters which files' SITES are emitted; evidence (constructions, callers)
 /// is still gathered repo-wide so an incremental reload sees the same bounds
-/// a full load would.
+/// a full load would. An index whose symbols mix two descriptor forms is an
+/// error.
 pub fn derive(
     root: &Path,
     snapshot: &str,
     index: &scip::types::Index,
     only_files: Option<&[String]>,
-) -> Derived {
+) -> anyhow::Result<Derived> {
+    let form = detect_form(
+        index
+            .documents
+            .iter()
+            .flat_map(|d| d.occurrences.iter().map(|o| o.symbol.as_str())),
+    )?;
+    let parse = |symbol: &str| parse_with(symbol, form);
     // --- pass A: load docs, build structural indexes ---
     let mut docs: Vec<Doc> = Vec::new();
     let mut scip_docs: Vec<&scip::types::Document> = index.documents.iter().collect();
@@ -856,7 +864,7 @@ pub fn derive(
         }
     }
 
-    Derived {
+    Ok(Derived {
         sites,
         repo_config: RepoConfig {
             snapshot_id: snapshot.to_string(),
@@ -874,7 +882,7 @@ pub fn derive(
             // The include graph is C/C++ only.
             tu_includes: Vec::new(),
         },
-    }
+    })
 }
 
 /// End of a macro invocation span: from the byte after `name!`, skip

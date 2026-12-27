@@ -197,7 +197,7 @@ fn execute() -> anyhow::Result<()> {
         let (given, read) = crate::workspace::files_read(&ws.dir, &ws.rel, &index, only);
         files_total += given;
         files_parsed += read;
-        let derived = crate::derive::derive(&root, &snapshot, &index, only);
+        let derived = crate::derive::derive(&root, &snapshot, &index, only)?;
         sites.extend(derived.sites);
         repo_config.absorb(derived.repo_config);
     }
