@@ -4,7 +4,8 @@
 //! SCIP protobuf in, versioned Site packets out, with source re-read for
 //! snippets. Retrieval only: this helper decides nothing about reliability.
 //!
-//! Engine notes (empirical, pinned rust-analyzer 1.96.0):
+//! Engine notes (empirical, rust-analyzer 1.96.0; 1.101.0 adds a build-target
+//! prefix to every descriptor, which `symbol` removes):
 //! - A trait method on a concrete receiver resolves to the IMPL symbol
 //!   (`impl#[PgPool][Executor]execute().`) — high confidence tier.
 //! - dyn-Trait dispatch AND uninstantiated generic dispatch both resolve to

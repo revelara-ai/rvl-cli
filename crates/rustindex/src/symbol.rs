@@ -12,6 +12,12 @@
 //! (`` result/impl#[`Result<T, E>`][Try]branch(). ``), so the descriptor is
 //! everything after the fourth space-separated field, and name reading is
 //! quote-aware.
+//!
+//! Newer rust-analyzer releases (1.101.0 on) open every descriptor with the
+//! build target: `lib/Client#`, `bin/app/main().`, and the crate root is
+//! `lib/` or `bin/app/` instead of `crate/`. That prefix is not a module, and
+//! a crate may have a real module named `lib` or `bin`, so the form is
+//! decided once per index ([`detect_form`]) and passed to [`parse_with`].
 
 /// What the terminal descriptor of a symbol denotes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,6 +75,73 @@ impl ParsedSymbol {
         self.owner_type
             .as_ref()
             .map(|t| format!("{}::{}", self.crate_module_path(), t))
+    }
+}
+
+/// How an index's descriptors begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SymbolForm {
+    /// The descriptor starts at the module path; the crate root is `crate/`.
+    Plain,
+    /// The descriptor starts with the build target (`lib/`, `bin/<name>/`).
+    TargetNamespaced,
+}
+
+/// The descriptor field of a cargo symbol, without parsing it.
+fn descriptor(symbol: &str) -> Option<&str> {
+    let mut parts = symbol.splitn(5, ' ');
+    if parts.next()? != "rust-analyzer" || parts.next()? != "cargo" {
+        return None;
+    }
+    parts.nth(2)
+}
+
+/// Whether `desc` is a target root: `lib/` or `bin/<name>/`.
+fn is_target_root(desc: &str) -> bool {
+    if desc == "lib/" {
+        return true;
+    }
+    desc.strip_prefix("bin/")
+        .and_then(|rest| rest.strip_suffix('/'))
+        .is_some_and(|name| !name.is_empty() && !name.contains(['/', '#', '.', '!', '(', '[']))
+}
+
+/// Decide the descriptor form of one index from its crate-root symbols.
+///
+/// A crate seen with a `crate/` root is in the plain form. A crate seen with
+/// a target root and no `crate/` root is in the target form (a plain-form
+/// crate with a real module named `lib` has a `crate/` root too, so it stays
+/// plain). An index with crates in both forms is an error; one with no root
+/// symbols at all is read in the plain form.
+pub fn detect_form<'a>(symbols: impl IntoIterator<Item = &'a str>) -> anyhow::Result<SymbolForm> {
+    use std::collections::BTreeMap;
+    // (crate, version) -> (has `crate/`, has a target root)
+    let mut roots: BTreeMap<(&str, &str), (bool, bool)> = BTreeMap::new();
+    for symbol in symbols {
+        let Some(desc) = descriptor(symbol) else {
+            continue;
+        };
+        let plain = desc == "crate/";
+        let target = is_target_root(desc);
+        if !plain && !target {
+            continue;
+        }
+        let mut parts = symbol.splitn(5, ' ').skip(2);
+        let key = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+        let e = roots.entry(key).or_default();
+        e.0 |= plain;
+        e.1 |= target;
+    }
+    let plain = roots.iter().find(|(_, (p, _))| *p);
+    let target = roots.iter().find(|(_, (p, t))| *t && !*p);
+    match (plain, target) {
+        (Some(((pc, pv), _)), Some(((tc, tv), _))) => anyhow::bail!(
+            "the SCIP index mixes two symbol forms: {pc} {pv} has a `crate/` root, \
+             {tc} {tv} has a build-target root and none; index the workspace again \
+             with one rust-analyzer release"
+        ),
+        (None, Some(_)) => Ok(SymbolForm::TargetNamespaced),
+        _ => Ok(SymbolForm::Plain),
     }
 }
 
@@ -162,12 +235,15 @@ fn tokenize(desc: &str) -> Option<Vec<Tok>> {
     Some(toks)
 }
 
-/// The namespace newer rust-analyzer releases give a library's root module.
-const ROOT_MODULE: &str = "lib";
-
-/// Parse a full rust-analyzer SCIP symbol. Returns `None` for local symbols,
-/// non-cargo schemes, and descriptor shapes this consumer does not recognize.
+/// Parse a plain-form symbol; see [`parse_with`].
 pub fn parse(symbol: &str) -> Option<ParsedSymbol> {
+    parse_with(symbol, SymbolForm::Plain)
+}
+
+/// Parse a full rust-analyzer SCIP symbol in the given form. Returns `None`
+/// for local symbols, non-cargo schemes, target-form symbols without a known
+/// target namespace, and descriptor shapes this consumer does not recognize.
+pub fn parse_with(symbol: &str, form: SymbolForm) -> Option<ParsedSymbol> {
     if symbol.starts_with("local ") {
         return None;
     }
@@ -182,7 +258,15 @@ pub fn parse(symbol: &str) -> Option<ParsedSymbol> {
     if scheme != "rust-analyzer" || manager != "cargo" {
         return None;
     }
-    let toks = tokenize(desc)?;
+    let mut toks = tokenize(desc)?;
+    if form == SymbolForm::TargetNamespaced {
+        let target_len = match toks.as_slice() {
+            [Tok::Namespace(t), ..] if t == "lib" => 1,
+            [Tok::Namespace(t), Tok::Namespace(_), ..] if t == "bin" => 2,
+            _ => return None,
+        };
+        toks.drain(..target_len);
+    }
     let terminal = toks.last()?.clone();
 
     let mut module_path = Vec::new();
@@ -192,13 +276,6 @@ pub fn parse(symbol: &str) -> Option<ParsedSymbol> {
             Tok::Namespace(n) => module_path.push(n.clone()),
             _ => break,
         }
-    }
-    // Newer rust-analyzer releases name a library's root module after its
-    // file (`lib/impl#[PgPool]…`); older ones leave it out. Drop it so both
-    // give the same crate-qualified path (`sqlx::PgPool`). A top-level module
-    // that is itself called `lib` loses its segment too.
-    if module_path.first().is_some_and(|m| m == ROOT_MODULE) {
-        module_path.remove(0);
     }
 
     match terminal {
@@ -318,22 +395,16 @@ mod tests {
     }
 
     #[test]
-    fn root_module_segment_is_left_out_of_the_path() {
-        let p =
-            parse("rust-analyzer cargo sqlx 0.7.0 lib/impl#[PgPool][Executor]execute().").unwrap();
-        assert!(p.module_path.is_empty());
-        assert_eq!(p.self_type_path().as_deref(), Some("sqlx::PgPool"));
-        let p = parse("rust-analyzer cargo sqlx 0.7.0 lib/Executor#execute().").unwrap();
-        assert_eq!(p.owner_type_path().as_deref(), Some("sqlx::Executor"));
-        let p = parse("rust-analyzer cargo sqlx 0.7.0 lib/pool/impl#[PoolOptions]new().").unwrap();
-        assert_eq!(p.module_path, vec!["pool".to_string()]);
-        assert_eq!(
-            p.self_type_path().as_deref(),
-            Some("sqlx::pool::PoolOptions")
-        );
-        let p = parse("rust-analyzer cargo tokio 1.0.0 lib/spawn().").unwrap();
-        assert_eq!(p.kind, SymbolKind::Function);
-        assert_eq!(p.crate_module_path(), "tokio");
+    fn a_real_lib_module_stays_in_the_target_form() {
+        // Only the target segment goes; a module named `lib` under it stays.
+        let p = parse_with(
+            "rust-analyzer cargo quarry 1.2.0 lib/lib/Agent#",
+            SymbolForm::TargetNamespaced,
+        )
+        .unwrap();
+        assert_eq!(p.name, "Agent");
+        assert_eq!(p.module_path, vec!["lib".to_string()]);
+        assert_eq!(p.crate_module_path(), "quarry::lib");
     }
 
     #[test]
@@ -388,5 +459,121 @@ mod tests {
     fn crate_root_symbol_is_not_a_callable() {
         // `crate/` — a namespace with nothing after it is not a site.
         assert!(parse("rust-analyzer cargo reqwest 0.11.0 crate/").is_none());
+    }
+
+    /// Parse the same descriptor in both forms and require one result.
+    fn same_in_both_forms(head: &str, plain: &str, namespaced: &str) -> ParsedSymbol {
+        let a = parse_with(&format!("{head} {plain}"), SymbolForm::Plain).unwrap();
+        let b = parse_with(
+            &format!("{head} {namespaced}"),
+            SymbolForm::TargetNamespaced,
+        )
+        .unwrap();
+        assert_eq!(a, b, "{plain} and {namespaced} must parse alike");
+        a
+    }
+
+    #[test]
+    fn library_type_is_the_same_in_both_forms() {
+        let p = same_in_both_forms("rust-analyzer cargo webkit 2.4.0", "Agent#", "lib/Agent#");
+        assert_eq!(p.kind, SymbolKind::Type);
+        assert!(p.module_path.is_empty());
+        assert_eq!(p.crate_module_path(), "webkit");
+    }
+
+    #[test]
+    fn library_submodule_type_is_the_same_in_both_forms() {
+        let p = same_in_both_forms(
+            "rust-analyzer cargo stashdb 0.3.1",
+            "pool/PoolConfig#",
+            "lib/pool/PoolConfig#",
+        );
+        assert_eq!(p.module_path, vec!["pool".to_string()]);
+    }
+
+    #[test]
+    fn impl_method_with_a_trait_is_the_same_in_both_forms() {
+        let p = same_in_both_forms(
+            "rust-analyzer cargo stashdb 0.3.1",
+            "impl#[StashPool][Runner]run().",
+            "lib/impl#[StashPool][Runner]run().",
+        );
+        assert_eq!(p.self_type_path().as_deref(), Some("stashdb::StashPool"));
+        assert_eq!(p.via_trait.as_deref(), Some("Runner"));
+    }
+
+    #[test]
+    fn dyn_trait_method_is_the_same_in_both_forms() {
+        let p = same_in_both_forms(
+            "rust-analyzer cargo stashdb 0.3.1",
+            "Runner#run().",
+            "lib/Runner#run().",
+        );
+        assert_eq!(p.owner_type_path().as_deref(), Some("stashdb::Runner"));
+    }
+
+    #[test]
+    fn binary_function_is_the_same_in_both_forms() {
+        let p = same_in_both_forms(
+            "rust-analyzer cargo tidepool-app 0.1.0",
+            "open_agent().",
+            "bin/tidepool_app/open_agent().",
+        );
+        assert_eq!(p.kind, SymbolKind::Function);
+        assert!(p.module_path.is_empty());
+    }
+
+    #[test]
+    fn target_roots_are_not_callables() {
+        let f = SymbolForm::TargetNamespaced;
+        assert!(parse_with("rust-analyzer cargo webkit 2.4.0 lib/", f).is_none());
+        assert!(parse_with(
+            "rust-analyzer cargo tidepool-app 0.1.0 bin/tidepool_app/",
+            f
+        )
+        .is_none());
+        // A target-form symbol with no known target is skipped, not guessed.
+        assert!(parse_with("rust-analyzer cargo webkit 2.4.0 Agent#", f).is_none());
+    }
+
+    #[test]
+    fn a_real_lib_module_stays_in_the_plain_form() {
+        let syms = [
+            "rust-analyzer cargo quarry 1.2.0 crate/",
+            "rust-analyzer cargo quarry 1.2.0 lib/",
+            "rust-analyzer cargo quarry 1.2.0 lib/Slab#",
+            "rust-analyzer cargo quarry 1.2.0 bin/tool/",
+        ];
+        let form = detect_form(syms).unwrap();
+        assert_eq!(form, SymbolForm::Plain);
+        let p = parse_with(syms[2], form).unwrap();
+        assert_eq!(p.module_path, vec!["lib".to_string()]);
+        assert_eq!(p.crate_module_path(), "quarry::lib");
+    }
+
+    #[test]
+    fn an_index_with_target_roots_is_target_namespaced() {
+        let syms = [
+            "local 4",
+            "rust-analyzer cargo webkit 2.4.0 lib/",
+            "rust-analyzer cargo webkit 2.4.0 lib/Agent#",
+            "rust-analyzer cargo tidepool-app 0.1.0 bin/tidepool_app/",
+        ];
+        assert_eq!(detect_form(syms).unwrap(), SymbolForm::TargetNamespaced);
+        assert_eq!(detect_form(["local 1"]).unwrap(), SymbolForm::Plain);
+    }
+
+    #[test]
+    fn an_index_with_both_forms_is_an_error() {
+        let syms = [
+            "rust-analyzer cargo webkit 2.4.0 crate/",
+            "rust-analyzer cargo stashdb 0.3.1 lib/",
+        ];
+        let err = detect_form(syms).unwrap_err().to_string();
+        assert!(err.contains("mixes two symbol forms"), "{err}");
+        assert!(
+            err.contains("webkit 2.4.0") && err.contains("stashdb 0.3.1"),
+            "{err}"
+        );
     }
 }

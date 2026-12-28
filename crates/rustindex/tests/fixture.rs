@@ -113,12 +113,10 @@ fn moniker_contract_trait_vs_impl_vs_dyn() {
 
 fn derived() -> Option<rustindex::derive::Derived> {
     let (_, index) = indexed()?;
-    Some(rustindex::derive::derive(
-        &fixture_root(),
-        "fixture",
-        index,
-        None,
-    ))
+    Some(
+        rustindex::derive::derive(&fixture_root(), "fixture", index, None)
+            .expect("the fixture index has one symbol form"),
+    )
 }
 
 #[test]
@@ -347,7 +345,8 @@ fn golden_incremental_filter_keeps_evidence_repo_wide() {
         "fixture",
         index,
         Some(&["app/src/main.rs".to_string()]),
-    );
+    )
+    .unwrap();
     assert!(
         d.sites.iter().all(|s| s.file_path == "app/src/main.rs"),
         "only the requested file's sites are emitted"
@@ -404,7 +403,7 @@ fn golden_nested_workspace_is_found_and_paths_stay_scan_root_relative() {
 
     let mut nested = index.clone();
     rustindex::workspace::rebase_index(&mut nested, &load.loaded[0].rel);
-    let d = rustindex::derive::derive(&root, "fixture", &nested, None);
+    let d = rustindex::derive::derive(&root, "fixture", &nested, None).unwrap();
 
     assert!(
         !d.sites.is_empty(),
