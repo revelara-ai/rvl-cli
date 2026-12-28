@@ -815,6 +815,14 @@ pub struct RepoConfig {
     pub snapshot_id: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub constructions: Vec<ConfigFact>,
+    /// tsindex's construction facts as it wrote them, one per construction
+    /// with its file and line. [`parse_stream`] folds them into one fact per
+    /// type in `constructions`, the form bounds are judged on, and keeps
+    /// these beside it so the packet index can tell which file a fact came
+    /// from. Never on the wire. Concatenated by [`RepoConfig::absorb`],
+    /// duplicates dropped.
+    #[serde(skip)]
+    pub construction_sites: Vec<ConfigFact>,
     /// Test files the helper declined to read. Not a construction
     /// fact: a retrieval statistic that rides the repo-scoped record because
     /// that record is the one line every helper writes. Additive within v2
@@ -953,6 +961,11 @@ impl RepoConfig {
                 self.constructions.push(fact);
             }
         }
+        for fact in other.construction_sites {
+            if !self.construction_sites.contains(&fact) {
+                self.construction_sites.push(fact);
+            }
+        }
         self.test_files_skipped += other.test_files_skipped;
         self.test_files_skipped_paths
             .extend(other.test_files_skipped_paths);
@@ -972,6 +985,61 @@ impl RepoConfig {
         self.tu_includes.extend(other.tu_includes);
     }
 
+    /// Fold tsindex's per-construction facts into one fact per type.
+    ///
+    /// tsindex writes one fact per construction, with its file and line.
+    /// Bounds are judged per type, so the facts of one type become one, with
+    /// no file or line: the fields unioned in the order they first appear,
+    /// the `timeout_via` functions unioned and sorted by symbol, file and
+    /// line. The folded fact takes the place of the type's first one; the
+    /// facts as written move to `construction_sites`. A fact is tsindex's
+    /// when its file is a TypeScript or JavaScript source, so another
+    /// helper's facts, and a fact that names no file, stay as they are.
+    /// Running it again changes nothing.
+    pub fn fold_typescript_constructions(&mut self) {
+        let mut folded: Vec<ConfigFact> = Vec::new();
+        let mut slot_of: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        for fact in std::mem::take(&mut self.constructions) {
+            if !is_typescript_source(&fact.file) {
+                folded.push(fact);
+                continue;
+            }
+            let slot = *slot_of.entry(fact.type_name.clone()).or_insert_with(|| {
+                folded.push(ConfigFact {
+                    type_name: fact.type_name.clone(),
+                    ..ConfigFact::default()
+                });
+                folded.len() - 1
+            });
+            let into = &mut folded[slot];
+            for f in &fact.fields {
+                if !into.fields.contains(f) {
+                    into.fields.push(f.clone());
+                }
+            }
+            for f in &fact.zero_fields {
+                if !into.zero_fields.contains(f) {
+                    into.zero_fields.push(f.clone());
+                }
+            }
+            for v in &fact.timeout_via {
+                if !into.timeout_via.iter().any(|w| same_function(w, v)) {
+                    into.timeout_via.push(v.clone());
+                }
+            }
+            if !self.construction_sites.contains(&fact) {
+                self.construction_sites.push(fact);
+            }
+        }
+        for &slot in slot_of.values() {
+            folded[slot]
+                .timeout_via
+                .sort_by_cached_key(|v| format!("{} {}:{}", v.symbol, v.file, v.line));
+        }
+        self.constructions = folded;
+    }
+
     /// How many dependency trees ONE helper's stream reported uninstalled.
     ///
     /// The distinct named workspaces when the helper named them, because a
@@ -988,6 +1056,18 @@ impl RepoConfig {
             .collect::<std::collections::BTreeSet<_>>()
             .len()
     }
+}
+
+/// Whether a repo-relative path is a source tsindex reads.
+fn is_typescript_source(file: &str) -> bool {
+    [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"]
+        .iter()
+        .any(|ext| file.ends_with(ext))
+}
+
+/// Whether two `timeout_via` entries locate the same function.
+fn same_function(a: &Snippet, b: &Snippet) -> bool {
+    a.symbol == b.symbol && a.file == b.file && a.line == b.line
 }
 
 /// Parse a retriever's JSONL stream into sites plus the repo-scoped record.
@@ -1066,6 +1146,9 @@ pub fn parse_stream(text: &str) -> (Vec<Site>, RepoConfig, usize) {
             Err(_) => skipped += 1,
         }
     }
+    // Once, after every record is in: a batched run writes one repo_config
+    // per batch, and the facts of one type are folded across all of them.
+    cfg.fold_typescript_constructions();
     (sites, cfg, skipped)
 }
 
@@ -1239,6 +1322,53 @@ mod tests {
         assert_eq!(skipped, 0);
         assert_eq!(cfg.constructions.len(), 1);
         assert_eq!(sites[0].id(), "a.go:7");
+    }
+
+    /// tsindex writes one construction fact per construction, with its file
+    /// and line. Folded, the facts of one type are the one per-type fact the
+    /// bounds are judged on, equal to the record that names the same
+    /// constructions per type; the facts as written stay beside it, and
+    /// another helper's facts are left alone. A batched run repeats the
+    /// record, and the repeat changes nothing.
+    #[test]
+    fn typescript_construction_facts_fold_into_the_per_type_form() {
+        let per_construction = r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"x","constructions":[{"type":"ospreykit.Client","fields":["timeout"],"timeout_via":[{"file":"src/wire/slow.ts","line":4,"symbol":"fetch"}],"file":"src/feeds.ts","line":12},{"type":"ospreykit.Client","fields":["requestTimeout","timeout"],"file":"src/perches.mjs","line":3},{"type":"ospreykit.Client","fields":[],"timeout_via":[{"file":"src/wire/fast.ts","line":9,"symbol":"fetch"},{"file":"src/wire/slow.ts","line":4,"symbol":"fetch"}],"file":"src/roosts.tsx","line":30},{"type":"tallow.Pool","fields":["connectTimeout"],"file":"src/db.ts","line":7}]}"#;
+        let per_type = r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"x","constructions":[{"type":"ospreykit.Client","fields":["timeout","requestTimeout"],"timeout_via":[{"file":"src/wire/fast.ts","line":9,"symbol":"fetch"},{"file":"src/wire/slow.ts","line":4,"symbol":"fetch"}]},{"type":"tallow.Pool","fields":["connectTimeout"]}]}"#;
+        let go = r#"{"kind":"repo_config","snapshot_id":"x","constructions":[{"type":"net/http.Server","fields":["WriteTimeout"],"file":"cmd/api/main.go","line":21}]}"#;
+
+        let (_, folded, skipped) =
+            parse_stream(&format!("{go}\n{per_construction}\n{per_construction}\n"));
+        let (_, want, _) = parse_stream(&format!("{go}\n{per_type}\n"));
+        assert_eq!(skipped, 0);
+        assert_eq!(folded.constructions, want.constructions);
+        assert_eq!(folded.constructions[0].file, "cmd/api/main.go");
+        assert!(want.construction_sites.is_empty());
+
+        let sites: Vec<(&str, u32)> = folded
+            .construction_sites
+            .iter()
+            .map(|c| (c.file.as_str(), c.line))
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                ("src/feeds.ts", 12),
+                ("src/perches.mjs", 3),
+                ("src/roosts.tsx", 30),
+                ("src/db.ts", 7),
+            ]
+        );
+
+        // Folding again, or absorbing the folded record, changes nothing.
+        let mut again = folded.clone();
+        again.fold_typescript_constructions();
+        assert_eq!(again.constructions, folded.constructions);
+        assert_eq!(again.construction_sites, folded.construction_sites);
+        let mut merged = RepoConfig::default();
+        merged.absorb(folded.clone());
+        merged.absorb(folded.clone());
+        assert_eq!(merged.constructions, folded.constructions);
+        assert_eq!(merged.construction_sites, folded.construction_sites);
     }
 
     /// THE POLYGLOT ERASURE HAZARD (follow-up). The concatenated
