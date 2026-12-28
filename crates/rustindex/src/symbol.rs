@@ -103,24 +103,46 @@ fn is_target_root(desc: &str) -> bool {
     }
     desc.strip_prefix("bin/")
         .and_then(|rest| rest.strip_suffix('/'))
-        .is_some_and(|name| !name.is_empty() && !name.contains(['/', '#', '.', '!', '(', '[']))
+        .is_some_and(is_target_name)
 }
 
-/// Decide the descriptor form of one index from its crate-root symbols.
+/// Whether `name` can be the `<name>` of a `bin/<name>/` target.
+fn is_target_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains(['/', '#', '.', '!', '(', '['])
+}
+
+/// Whether `desc` opens with a target namespace: `lib/` or `bin/<name>/`.
+fn has_target_prefix(desc: &str) -> bool {
+    desc.starts_with("lib/")
+        || desc
+            .strip_prefix("bin/")
+            .and_then(|rest| rest.split_once('/'))
+            .is_some_and(|(name, _)| is_target_name(name))
+}
+
+/// Decide the descriptor form of one index from its symbols.
 ///
 /// A crate seen with a `crate/` root is in the plain form. A crate seen with
 /// a target root and no `crate/` root is in the target form (a plain-form
 /// crate with a real module named `lib` has a `crate/` root too, so it stays
-/// plain). An index with crates in both forms is an error; one with no root
-/// symbols at all is read in the plain form.
+/// plain). An index with crates in both forms is an error.
+///
+/// With no root symbol at all, the cargo symbols decide: in the target form
+/// every one opens with a target namespace, so a single one that does not
+/// rules that form out. An index with no cargo symbol has nothing to misread
+/// and is read in the plain form.
 pub fn detect_form<'a>(symbols: impl IntoIterator<Item = &'a str>) -> anyhow::Result<SymbolForm> {
     use std::collections::BTreeMap;
     // (crate, version) -> (has `crate/`, has a target root)
     let mut roots: BTreeMap<(&str, &str), (bool, bool)> = BTreeMap::new();
+    // (any cargo symbol, any cargo symbol without a target namespace)
+    let (mut cargo, mut unprefixed) = (false, false);
     for symbol in symbols {
         let Some(desc) = descriptor(symbol) else {
             continue;
         };
+        cargo = true;
+        unprefixed |= !has_target_prefix(desc);
         let plain = desc == "crate/";
         let target = is_target_root(desc);
         if !plain && !target {
@@ -140,8 +162,10 @@ pub fn detect_form<'a>(symbols: impl IntoIterator<Item = &'a str>) -> anyhow::Re
              {tc} {tv} has a build-target root and none; index the workspace again \
              with one rust-analyzer release"
         ),
+        (Some(_), None) => Ok(SymbolForm::Plain),
         (None, Some(_)) => Ok(SymbolForm::TargetNamespaced),
-        _ => Ok(SymbolForm::Plain),
+        (None, None) if !cargo || unprefixed => Ok(SymbolForm::Plain),
+        (None, None) => Ok(SymbolForm::TargetNamespaced),
     }
 }
 
@@ -561,6 +585,49 @@ mod tests {
         ];
         assert_eq!(detect_form(syms).unwrap(), SymbolForm::TargetNamespaced);
         assert_eq!(detect_form(["local 1"]).unwrap(), SymbolForm::Plain);
+    }
+
+    #[test]
+    fn a_target_form_index_with_no_root_is_target_namespaced() {
+        let syms = [
+            "local 2",
+            "rust-analyzer cargo ferncast 0.4.2 lib/Beacon#",
+            "rust-analyzer cargo ferncast 0.4.2 lib/relay/impl#[Beacon]emit().",
+            "rust-analyzer cargo ferncast-cli 0.4.2 bin/ferncast/run().",
+        ];
+        let form = detect_form(syms).unwrap();
+        assert_eq!(form, SymbolForm::TargetNamespaced);
+        let p = parse_with(syms[2], form).unwrap();
+        assert_eq!(p.crate_module_path(), "ferncast::relay");
+    }
+
+    #[test]
+    fn a_plain_form_index_with_no_root_is_plain() {
+        // One symbol under a real `lib` module, one that is not: the
+        // second could not appear in the target form.
+        let syms = [
+            "rust-analyzer cargo ferncast 0.4.2 lib/Beacon#",
+            "rust-analyzer cargo ferncast 0.4.2 relay/impl#[Beacon]emit().",
+        ];
+        let form = detect_form(syms).unwrap();
+        assert_eq!(form, SymbolForm::Plain);
+        let p = parse_with(syms[0], form).unwrap();
+        assert_eq!(p.crate_module_path(), "ferncast::lib");
+    }
+
+    #[test]
+    fn an_index_with_no_cargo_symbols_is_plain() {
+        assert_eq!(detect_form([]).unwrap(), SymbolForm::Plain);
+        let syms = ["local 7", "scip-typescript npm fernkit 1.0.0 x."];
+        assert_eq!(detect_form(syms).unwrap(), SymbolForm::Plain);
+    }
+
+    #[test]
+    fn a_bin_module_without_a_target_name_is_not_a_target_namespace() {
+        assert!(has_target_prefix("bin/ferncast/run()."));
+        assert!(!has_target_prefix("bin/run()."));
+        assert!(!has_target_prefix("binary/run()."));
+        assert!(!has_target_prefix("crate/"));
     }
 
     #[test]
