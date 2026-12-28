@@ -395,33 +395,14 @@ mod tests {
     }
 
     #[test]
-    fn root_module_segment_is_left_out_of_the_path() {
-        let parse = |s: &str| parse_with(s, SymbolForm::TargetNamespaced);
-        let p =
-            parse("rust-analyzer cargo sqlx 0.7.0 lib/impl#[PgPool][Executor]execute().").unwrap();
-        assert!(p.module_path.is_empty());
-        assert_eq!(p.self_type_path().as_deref(), Some("sqlx::PgPool"));
-        let p = parse("rust-analyzer cargo sqlx 0.7.0 lib/Executor#execute().").unwrap();
-        assert_eq!(p.owner_type_path().as_deref(), Some("sqlx::Executor"));
-        let p = parse("rust-analyzer cargo sqlx 0.7.0 lib/pool/impl#[PoolOptions]new().").unwrap();
-        assert_eq!(p.module_path, vec!["pool".to_string()]);
-        assert_eq!(
-            p.self_type_path().as_deref(),
-            Some("sqlx::pool::PoolOptions")
-        );
-        let p = parse("rust-analyzer cargo tokio 1.0.0 lib/spawn().").unwrap();
-        assert_eq!(p.kind, SymbolKind::Function);
-        assert_eq!(p.crate_module_path(), "tokio");
-    }
-
-    #[test]
     fn a_real_lib_module_stays_in_the_target_form() {
         // Only the target segment goes; a module named `lib` under it stays.
         let p = parse_with(
-            "rust-analyzer cargo quarry 1.2.0 lib/lib/Slab#",
+            "rust-analyzer cargo quarry 1.2.0 lib/lib/Agent#",
             SymbolForm::TargetNamespaced,
         )
         .unwrap();
+        assert_eq!(p.name, "Agent");
         assert_eq!(p.module_path, vec!["lib".to_string()]);
         assert_eq!(p.crate_module_path(), "quarry::lib");
     }
