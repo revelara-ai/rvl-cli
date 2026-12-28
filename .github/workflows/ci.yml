@@ -67,9 +67,14 @@ jobs:
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
             export PATH="$HOME/.cargo/bin:$PATH"
           fi
-          # rust-analyzer is the engine of the Rust lane (rustindex runs it),
-          # and rust-src is the standard library source it indexes against.
-          rustup toolchain install stable --profile minimal --component rustfmt,clippy,rust-analyzer,rust-src
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+
+      # rust-analyzer is the engine of the Rust lane (rustindex runs it), at
+      # rustindex's pinned release: a newer one names symbols differently.
+      - name: Install the pinned rust-analyzer
+        run: |
+          ci/pin-rust-analyzer.sh "$RUNNER_TEMP/rust-analyzer-pin"
+          echo "$RUNNER_TEMP/rust-analyzer-pin" >> "$GITHUB_PATH"
 
       # On self-hosted runners the cargo registry and target dir persist on
       # local disk between jobs, so the GHA cache is a redundant multi-GB round
@@ -189,7 +194,12 @@ jobs:
       - uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        run: rustup toolchain install stable --profile minimal --component rust-analyzer,rust-src
+        run: rustup toolchain install stable --profile minimal
+
+      - name: Install the pinned rust-analyzer
+        run: |
+          ci/pin-rust-analyzer.sh "$RUNNER_TEMP/rust-analyzer-pin"
+          echo "$RUNNER_TEMP/rust-analyzer-pin" >> "$GITHUB_PATH"
 
       - uses: Swatinem/rust-cache@v2
 
