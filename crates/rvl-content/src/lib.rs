@@ -732,11 +732,50 @@ fn looks_binary(bytes: &[u8]) -> bool {
 /// (file, line, rule) so output is deterministic; the safe counts are sums,
 /// so they are too.
 pub fn scan_root(root: &Path) -> ContentScan {
-    let mut out = ContentScan::default();
     // The shared walk honors .gitignore: a full-tree secret scan was
     // blocking commits on gitignored .env / debug material, which git never
     // commits, a false gate that reads as a scary leak on the first run.
-    for path in rvl_core::walk::files(root) {
+    scan_paths(root, rvl_core::walk::files(root))
+}
+
+/// Scan only `files`, repo-relative forward-slash paths under `root`, with
+/// the rules [`scan_root`] applies to each: a listed file the full walk would
+/// pass over (gitignored, under a skipped directory, deleted) is passed over
+/// here too. The walk descends only into directories that hold a listed file,
+/// and no other file is read.
+pub fn scan_files<S: AsRef<str>>(root: &Path, files: &[S]) -> ContentScan {
+    scan_paths(root, listed_paths(root, files))
+}
+
+/// The files of the walk of `root` that `files` names, found without
+/// descending into a directory that holds none of them.
+fn listed_paths<S: AsRef<str>>(root: &Path, files: &[S]) -> Vec<std::path::PathBuf> {
+    let wanted: std::collections::BTreeSet<&str> = files.iter().map(AsRef::as_ref).collect();
+    let dirs: std::collections::BTreeSet<String> = wanted
+        .iter()
+        .flat_map(|f| f.match_indices('/').map(|(i, _)| f[..i].to_string()))
+        .collect();
+    let base = root.to_path_buf();
+    rvl_core::walk::walker(root)
+        .prune(move |d| !dirs.contains(&rel_path(&base, d)))
+        .files()
+        .filter(|p| wanted.contains(rel_path(root, p).as_str()))
+        .collect()
+}
+
+/// `path` relative to `root`, with forward slashes.
+fn rel_path(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// The per-file half of [`scan_root`] and [`scan_files`]: scan each walked
+/// path that is scannable text, then sort.
+fn scan_paths(root: &Path, paths: impl IntoIterator<Item = std::path::PathBuf>) -> ContentScan {
+    let mut out = ContentScan::default();
+    for path in paths {
         let path = path.as_path();
         if !scannable(path) {
             continue;
@@ -748,12 +787,7 @@ pub fn scan_root(root: &Path) -> ContentScan {
             continue;
         }
         let text = String::from_utf8_lossy(&bytes);
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(path)
-            .to_string_lossy()
-            .replace('\\', "/");
-        let scan = scan_bytes(&rel, &text);
+        let scan = scan_bytes(&rel_path(root, path), &text);
         out.findings.extend(scan.findings);
         out.safe.merge(&scan.safe);
     }
@@ -1042,5 +1076,98 @@ mod gitignore_tests {
             "a secret in a non-ignored dotdir must still fire: {:?}",
             findings.iter().map(|f| &f.file).collect::<Vec<_>>()
         );
+    }
+
+    /// A tree of three files, two holding a credential-shaped line.
+    fn three_file_tree(root: &Path) {
+        fs::create_dir(root.join(".git")).unwrap();
+        fs::create_dir(root.join("app")).unwrap();
+        fs::write(
+            root.join("app/settings.yaml"),
+            concat!(
+                "api_token: gh",
+                "p_Hx4Tq9Wm2Zr7Kc5Nv8Bp3Ld6Fs1Yg0Ja4Ue7Ko\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("worker.env"),
+            concat!(
+                "WORKER_TOKEN=gh",
+                "p_Rb8Mz3Qw6Xt1Vn9Lc4Gd7Hk2Pj5Sy0Fa3Ei8Wu\n"
+            ),
+        )
+        .unwrap();
+        fs::write(root.join("app/readme.txt"), "nothing to see\n").unwrap();
+    }
+
+    #[test]
+    fn scan_files_gives_the_listed_files_findings_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        three_file_tree(root);
+
+        let listed = scan_files(root, &["app/settings.yaml"]);
+        assert!(!listed.findings.is_empty(), "the listed secret must fire");
+        let full = scan_root(root).findings;
+        assert!(full.iter().any(|f| f.file == "worker.env"), "{full:?}");
+        let expected: Vec<_> = full
+            .into_iter()
+            .filter(|f| f.file == "app/settings.yaml")
+            .collect();
+        assert_eq!(
+            serde_json::to_value(&listed.findings).unwrap(),
+            serde_json::to_value(&expected).unwrap(),
+            "the listed file's findings equal its findings from the full walk"
+        );
+    }
+
+    #[test]
+    fn scan_files_passes_over_what_scan_root_passes_over() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        three_file_tree(root);
+        let secret = concat!("token: gh", "p_Cy5Gn1Tz8Lw3Qk6Vr9Md2Xs4Bh7Pf0Ju5Ae1Ri\n");
+        fs::write(root.join(".gitignore"), "local.yaml\n").unwrap();
+        fs::write(root.join("local.yaml"), secret).unwrap();
+        fs::write(root.join("blob.txt"), format!("\0{secret}")).unwrap();
+        fs::write(root.join("package-lock.json"), secret).unwrap();
+        fs::create_dir(root.join("node_modules")).unwrap();
+        fs::write(root.join("node_modules/dep.yaml"), secret).unwrap();
+
+        let listed = [
+            "local.yaml",
+            "blob.txt",
+            "package-lock.json",
+            "node_modules/dep.yaml",
+            "gone/deleted.yaml",
+        ];
+        let full: Vec<String> = scan_root(root)
+            .findings
+            .into_iter()
+            .map(|f| f.file)
+            .collect();
+        for f in listed {
+            assert!(!full.iter().any(|g| g == f), "scan_root reports {f}");
+        }
+        let got = scan_files(root, &listed).findings;
+        assert!(got.is_empty(), "no finding for a skipped path: {got:?}");
+        // The same line in a file the walk keeps does fire.
+        fs::write(root.join("kept.yaml"), secret).unwrap();
+        assert!(!scan_files(root, &["kept.yaml"]).findings.is_empty());
+    }
+
+    #[test]
+    fn scan_files_reads_no_file_outside_the_list() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        three_file_tree(root);
+        fs::create_dir_all(root.join("app/nested")).unwrap();
+        fs::write(root.join("app/nested/other.yaml"), "x: 1\n").unwrap();
+        let read: Vec<String> = listed_paths(root, &["app/settings.yaml"])
+            .iter()
+            .map(|p| rel_path(root, p))
+            .collect();
+        assert_eq!(read, ["app/settings.yaml"]);
     }
 }

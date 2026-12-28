@@ -179,3 +179,71 @@ fn a_three_file_commit_over_a_stale_index_retrieves_only_the_staged_files() {
         "the scan took {took:?}: it read more than the commit"
     );
 }
+
+/// The content lane reads the commit too: a credential in a staged file is
+/// reported, one in a file the commit leaves alone is not.
+#[test]
+fn a_pre_commit_scan_reports_the_staged_credential_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("deploy")).unwrap();
+    std::fs::write(
+        root.join("deploy/untouched.yaml"),
+        concat!("api_token: gh", "p_W3nQ8vLr2KxT7cMz5HbJ9dYf4PgS6aUe1oRi\n"),
+    )
+    .unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.email", "t@example.com"]);
+    git(&root, &["config", "user.name", "Test"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "baseline"]);
+    std::fs::write(
+        root.join("deploy/staged.yaml"),
+        concat!("api_token: gh", "p_q7Rk2mXv9LpT4wZs8NbC3yHd6FjG1aEu5oKi\n"),
+    )
+    .unwrap();
+    git(&root, &["add", "deploy/staged.yaml"]);
+    let specs = dir.path().join("specs.json");
+    std::fs::write(&specs, r#"{"apis":[],"configs":[]}"#).unwrap();
+
+    // The secret finding's example site and how many sites it groups.
+    let doc = dir.path().join("findings.json");
+    let scan = |extra: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_rvl"))
+            .current_dir(&root)
+            .args(["scan", ".", "--incremental"])
+            .args(extra)
+            .arg("--out")
+            .arg(&doc)
+            .arg("--specs-file")
+            .arg(&specs)
+            .env("HOME", dir.path().join("home"))
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .env("RVL_INDEX_DIR", dir.path().join("index"))
+            .env("RVL_OFFLINE", "1")
+            .output()
+            .expect("run rvl");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&doc).expect("the findings document"))
+                .unwrap();
+        let f = doc["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["class"] == "secret.github_token")
+            .cloned()
+            .unwrap_or_default();
+        (
+            f["site"].as_str().unwrap_or("").to_string(),
+            f["site_count"].as_u64(),
+        )
+    };
+
+    assert_eq!(
+        scan(&["--changed-only", "--hook", "pre-commit"]),
+        ("deploy/staged.yaml:1".to_string(), Some(1)),
+        "the staged credential alone is reported"
+    );
+    // Without --changed-only the whole tree is still read.
+    assert_eq!(scan(&[]).1, Some(2), "both credentials are reported");
+}

@@ -4946,9 +4946,15 @@ fn content_judgments(findings: &[rvl_content::ContentFinding]) -> Vec<rvl_triage
 /// evidence, there is no spec question to propagate. The waiver key downstream
 /// is the class rule `secret.<rule_id>`, so `rvl suppress` and hand-written
 /// `.revelara.yaml` waivers work unchanged. Also returns the lines the lane
-/// judged safe, for `--verbose`.
-fn content_items(path: &Path) -> (Vec<rvl_triage::TriagedItem>, rvl_content::SafeCounts) {
-    let rvl_content::ContentScan { findings, safe } = rvl_content::scan_root(path);
+/// judged safe, for `--verbose`. Given `only`, it reads those files alone.
+fn content_items(
+    path: &Path,
+    only: Option<&std::collections::BTreeSet<String>>,
+) -> (Vec<rvl_triage::TriagedItem>, rvl_content::SafeCounts) {
+    let rvl_content::ContentScan { findings, safe } = match only {
+        Some(files) => rvl_content::scan_files(path, &files.iter().collect::<Vec<_>>()),
+        None => rvl_content::scan_root(path),
+    };
     if findings.is_empty() {
         return (Vec::new(), safe);
     }
@@ -5153,7 +5159,7 @@ fn run_scan(
     // is an escape-hatch replay of a prebuilt stream, possibly from another
     // tree entirely, so scanning PATH's content would mix two repos: skip.
     let citems = if retrieved.is_none() {
-        let (items, safe) = content_items(path);
+        let (items, safe) = content_items(path, None);
         if verbose {
             progress.suspend(|| eprintln!("{}", safe_counts_line(&safe)));
         }
@@ -7278,18 +7284,14 @@ fn run_scan_incremental(
     // The content lane is cheap (one regex pass over the tree) and its rules
     // change with the binary, not the sources, so it runs FULL on every warm
     // scan rather than riding the packet index.
-    // The content lane walks the live tree, so it needs the same scoping or a
-    // secret in an untouched file reappears on every commit.
-    let (mut content, safe) = content_items(path);
+    // The content lane reads the live tree, so it needs the same scoping or a
+    // secret in an untouched file reappears on every commit. Under
+    // --changed-only it reads the changed files alone: the rest could add
+    // nothing to the result, and reading them took a large repository's
+    // pre-commit scan past its budget.
+    let (content, safe) = content_items(path, changed_only.then_some(&delta));
     if verbose {
         progress.suspend(|| eprintln!("{}", safe_counts_line(&safe)));
-    }
-    if changed_only {
-        content.retain(|t| {
-            t.example_sites
-                .iter()
-                .any(|s| site_is_changed(s.rsplit_once(':').map_or(s.as_str(), |(f, _)| f), &delta))
-        });
     }
     items.extend(content);
     steps.ended("the content lane");
@@ -7515,7 +7517,7 @@ fn run_explain(
     // Mirror the scan's content lane so a `secret.*` finding id resolves in
     // the live fallback too (skipped for --retrieved, same as scan).
     if retrieved.is_none() {
-        items.extend(content_items(path).0);
+        items.extend(content_items(path, None).0);
     }
     let mut ladder_findings = triage_to_findings(&items, Some(&specs), Some(path));
     ladder_findings.extend(resolve_structure_findings(retrieved, &stream.text, path));
@@ -7591,7 +7593,7 @@ fn run_suppress(
                 )?;
                 // Same content-lane mirror as explain's live fallback.
                 if retrieved.is_none() {
-                    items.extend(content_items(scan_path).0);
+                    items.extend(content_items(scan_path, None).0);
                 }
                 let mut ladder_findings = triage_to_findings(&items, Some(&specs), Some(scan_path));
                 ladder_findings.extend(resolve_structure_findings(
