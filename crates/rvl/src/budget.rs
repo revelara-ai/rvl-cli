@@ -13,6 +13,10 @@
 //! submission-mode HTTP timeout (and `RVL_SCAN_TIMEOUT`), and one flag with
 //! two meanings chosen by mode is a trap.
 //!
+//! Beside them, `scanner.library_default_limit` is not a limit on the scan
+//! but on what it accepts: the longest library default that still counts as
+//! bounding a call (see [`library_default_limit`]).
+//!
 //! In-process lanes (config, content, structure) are not interruptible and are
 //! not bounded here: they read files, they do not wait on anything.
 //!
@@ -50,6 +54,19 @@ pub fn default_scan_budget(hook: Option<&str>) -> Duration {
 
 /// The default timeout for one helper run.
 pub const DEFAULT_HELPER_TIMEOUT: Duration = Duration::from_secs(20 * 60);
+
+/// The default `scanner.library_default_limit`: a library default longer
+/// than this does not count as bounding a call.
+pub const DEFAULT_LIBRARY_DEFAULT_LIMIT: Duration = Duration::from_secs(3600);
+
+/// The longest library default that still bounds a call in a scan of `root`:
+/// `scanner.library_default_limit` from `.revelara.yaml`, else the default.
+/// `None` is no limit.
+pub fn library_default_limit(root: &Path) -> Option<Duration> {
+    YamlLimits::load(root)
+        .library_default
+        .map_or(Some(DEFAULT_LIBRARY_DEFAULT_LIMIT), |l| l.0)
+}
 
 /// One limit as given: a duration, or `0` for none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,7 +272,8 @@ impl Steps {
     }
 }
 
-/// `scanner.timeout` and `scanner.helper_timeout` from `<root>/.revelara.yaml`.
+/// `scanner.timeout`, `scanner.helper_timeout` and
+/// `scanner.library_default_limit` from `<root>/.revelara.yaml`.
 /// The scanner crate's per-key view of that file, the pattern `base_ref.rs`
 /// and `waiver.rs` follow. A value that does not parse is warned about and
 /// ignored, so a typo falls back to the default rather than to no limit.
@@ -263,6 +281,7 @@ impl Steps {
 struct YamlLimits {
     budget: Option<Limit>,
     helper_timeout: Option<Limit>,
+    library_default: Option<Limit>,
 }
 
 impl YamlLimits {
@@ -277,6 +296,7 @@ impl YamlLimits {
         struct Scanner {
             timeout: Option<serde_yaml::Value>,
             helper_timeout: Option<serde_yaml::Value>,
+            library_default_limit: Option<serde_yaml::Value>,
         }
         let Ok(text) = std::fs::read_to_string(root.join(".revelara.yaml")) else {
             return YamlLimits::default();
@@ -299,6 +319,7 @@ impl YamlLimits {
         YamlLimits {
             budget: read("timeout", f.scanner.timeout),
             helper_timeout: read("helper_timeout", f.scanner.helper_timeout),
+            library_default: read("library_default_limit", f.scanner.library_default_limit),
         }
     }
 }
@@ -413,6 +434,25 @@ mod tests {
         .unwrap();
         let l = Limits::resolve(dir.path(), None, None, None);
         assert!(matches!(l.deadline, Some((_, Cause::ScanBudget(d))) if d == DEFAULT_SCAN_BUDGET));
+    }
+
+    #[test]
+    fn the_library_default_limit_is_an_hour_unless_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let limit = |yaml: &str| {
+            std::fs::write(dir.path().join(".revelara.yaml"), yaml).unwrap();
+            library_default_limit(dir.path())
+        };
+        assert_eq!(limit("scanner: {}\n"), Some(Duration::from_secs(3600)));
+        assert_eq!(limit("scanner:\n  library_default_limit: 0\n"), None);
+        assert_eq!(
+            limit("scanner:\n  library_default_limit: 2m\n"),
+            Some(Duration::from_secs(120))
+        );
+        assert_eq!(
+            limit("scanner:\n  library_default_limit: soon\n"),
+            Some(DEFAULT_LIBRARY_DEFAULT_LIMIT)
+        );
     }
 
     #[test]

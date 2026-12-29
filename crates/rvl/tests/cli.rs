@@ -11740,7 +11740,19 @@ fn a_keyless_status_shows_the_oss_tier_and_not_the_commercial_one() {
 /// call of a client whose default the specs measured at example-http 2.4.1,
 /// scanned end to end. Answers the call's verdict and reason, and the report.
 fn scan_with_locked_default(version: &str) -> (String, String, String) {
+    scan_with_locked_default_in(version, None)
+}
+
+/// [`scan_with_locked_default`] in a repository whose `.revelara.yaml` is
+/// `revelara_yaml`, when one is given.
+fn scan_with_locked_default_in(
+    version: &str,
+    revelara_yaml: Option<&str>,
+) -> (String, String, String) {
     let dir = tempfile::tempdir().unwrap();
+    if let Some(yaml) = revelara_yaml {
+        std::fs::write(dir.path().join(".revelara.yaml"), yaml).unwrap();
+    }
     let app = dir.path().join("app");
     std::fs::create_dir_all(&app).unwrap();
     let client_py = app.join("client.py");
@@ -11816,5 +11828,16 @@ fn a_call_the_library_bounds_by_default_at_the_locked_version_is_bounded() {
     assert!(
         report.contains("not measured for this version (example-http 2.5.0)"),
         "{report}"
+    );
+}
+
+#[test]
+fn a_library_default_over_the_user_limit_does_not_bound_the_call() {
+    let (verdict, reason, _) =
+        scan_with_locked_default_in("2.4.1", Some("scanner:\n  library_default_limit: 10\n"));
+    assert_eq!(verdict, "violates", "{reason}");
+    assert_eq!(
+        reason,
+        "library default exceeds the limit (30s at example-http 2.4.1; limit 10s)"
     );
 }

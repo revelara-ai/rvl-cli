@@ -4367,9 +4367,17 @@ fn findings_from_sites(
     }
     let served = cache.served_bound(repo_cfg);
     let client = cache.client_bound_by_family(repo_cfg);
-    let findings = rvl_propagate::propagate_all(&sites, &cache, &served, &client, &|spec, file| {
-        locked.default_for(spec, file)
+    let default_limit = repo_root.map_or(Some(budget::DEFAULT_LIBRARY_DEFAULT_LIMIT), |root| {
+        budget::library_default_limit(root)
     });
+    let findings = rvl_propagate::propagate_all(
+        &sites,
+        &cache,
+        &served,
+        &client,
+        &|spec, file| locked.default_for(spec, file),
+        default_limit,
+    );
     let server = ServerLane {
         findings: rvl_propagate::server_entry::evaluate(&server_sites, &cache),
         routes: rvl_propagate::probe_handler::route_handlers(&server_sites, &sites),
@@ -10807,6 +10815,7 @@ mod tests {
             &rvl_spec::ServedBound::None,
             &std::collections::HashMap::new(),
             &|_, _| None,
+            None,
         );
         let verdicts: Vec<_> = sites
             .iter()
