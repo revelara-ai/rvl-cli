@@ -16,7 +16,8 @@
 //!   failed job.
 
 use anyhow::Context;
-use redb::{ReadableDatabase, ReadableTableMetadata};
+use redb::{ReadableDatabase, ReadableTable, ReadableTableMetadata};
+use rvl_core::ConfigFact;
 use rvl_core::Site;
 use rvl_core::BIN;
 use rvl_core::PACKET_SCHEMA;
@@ -113,6 +114,16 @@ pub struct PacketIndex {
 /// current, which is what `Entry::packet_schema` is for.
 const ENTRIES: redb::TableDefinition<&str, &str> = redb::TableDefinition::new("entries");
 
+/// The stored format, under [`FORMAT_KEY`]. An index with entries and any
+/// other stamp, or none, is from an older rvl: it is rebuilt empty, as an
+/// index in an older redb format is, and never read.
+const META: redb::TableDefinition<&str, u32> = redb::TableDefinition::new("meta");
+const FORMAT_KEY: &str = "format";
+
+/// The version of the entry shape. 2: each entry holds its file's
+/// construction facts.
+const INDEX_FORMAT: u32 = 2;
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Entry {
     hash: String,
@@ -155,6 +166,9 @@ struct Entry {
     /// without one, or before it was recorded, which is always a miss.
     #[serde(default)]
     tree: Option<String>,
+    /// The construction facts the helper reported in this file, one per
+    /// construction, as `RepoConfig::construction_sites` holds them.
+    constructions: Vec<ConfigFact>,
 }
 
 /// Content hashes of dependency files, memoized for one pass. Many
@@ -233,7 +247,8 @@ impl PacketIndex {
     /// itself, and retrying one for a minute only delays the report.
     ///
     /// An index in an older on-disk format (one written by redb 2, which
-    /// redb 4 refuses to open) is deleted and created afresh. The index is a
+    /// redb 4 refuses to open), or in an older stored format (see
+    /// `INDEX_FORMAT`), is deleted and created afresh. The index is a
     /// content-hash cache, so nothing is lost but warmth, and the next scan
     /// refills it. The rebuild is recorded, never silent: see
     /// [`PacketIndex::rebuilt_from_old_format`].
@@ -258,7 +273,7 @@ impl PacketIndex {
                 .map_err(redb::Error::from)
                 .and_then(with_table)
             {
-                Ok(db) => break db,
+                Ok(Some(db)) => break db,
                 // Another process clearing the directory never takes away
                 // the right to write in it, so this is the directory as it
                 // stays: waiting would only delay the report.
@@ -282,7 +297,7 @@ impl PacketIndex {
                 }
                 // Once only: a second refusal after the delete is a real
                 // fault, and looping on it would never end.
-                Err(redb::Error::UpgradeRequired(_)) if !rebuilt_from_old_format => {
+                Ok(None) | Err(redb::Error::UpgradeRequired(_)) if !rebuilt_from_old_format => {
                     match std::fs::remove_file(path) {
                         // Another process got there first: the file is gone
                         // either way.
@@ -295,6 +310,10 @@ impl PacketIndex {
                     }
                     rebuilt_from_old_format = true;
                 }
+                Ok(None) => anyhow::bail!(
+                    "the packet index at {} is in an older stored format after its rebuild",
+                    path.display()
+                ),
                 Err(e) => {
                     return Err(anyhow::Error::new(e))
                         .with_context(|| format!("opening packet index at {}", path.display()))
@@ -315,7 +334,7 @@ impl PacketIndex {
         let db =
             redb::Database::builder().create_with_backend(redb::backends::InMemoryBackend::new())?;
         Ok(Self {
-            db: with_table(db)?,
+            db: with_table(db)?.context("a new index holds no entries in an older format")?,
             rebuilt_from_old_format: false,
             tree: None,
         })
@@ -330,7 +349,7 @@ impl PacketIndex {
 
     /// Record the packets retrieved from `file` at content hash `hash`.
     pub fn put(&self, file: &Path, hash: &str, sites: &[Site]) -> anyhow::Result<()> {
-        self.put_with_deps(file, hash, sites, &[])
+        self.put_with_deps(file, hash, sites, &[], &[])
     }
 
     /// Record the packets retrieved from `file` at content hash `hash`,
@@ -338,14 +357,17 @@ impl PacketIndex {
     /// here as they are now). A later change to any of them makes the entry
     /// stale. A dependency that cannot be read is recorded with a hash
     /// nothing matches, so the entry is re-retrieved on the next pass.
+    /// `constructions` are the construction facts located in `file`; they
+    /// replace the ones stored before.
     pub fn put_with_deps(
         &self,
         file: &Path,
         hash: &str,
         sites: &[Site],
         deps: &[PathBuf],
+        constructions: &[ConfigFact],
     ) -> anyhow::Result<()> {
-        self.put_parsed(file, hash, sites, deps, false)
+        self.put_parsed(file, hash, sites, deps, constructions, false)
     }
 
     /// [`PacketIndex::put_with_deps`], for a file the helper parsed only
@@ -358,8 +380,9 @@ impl PacketIndex {
         hash: &str,
         sites: &[Site],
         deps: &[PathBuf],
+        constructions: &[ConfigFact],
     ) -> anyhow::Result<()> {
-        self.put_parsed(file, hash, sites, deps, true)
+        self.put_parsed(file, hash, sites, deps, constructions, true)
     }
 
     fn put_parsed(
@@ -368,6 +391,7 @@ impl PacketIndex {
         hash: &str,
         sites: &[Site],
         deps: &[PathBuf],
+        constructions: &[ConfigFact],
         parse_incomplete: bool,
     ) -> anyhow::Result<()> {
         let deps = deps
@@ -384,6 +408,7 @@ impl PacketIndex {
                 sites: sites.to_vec(),
                 deps: Some(deps),
                 tree: self.tree.clone(),
+                constructions: constructions.to_vec(),
             },
         )
     }
@@ -402,6 +427,7 @@ impl PacketIndex {
                 sites: Vec::new(),
                 deps: Some(Vec::new()),
                 tree: self.tree.clone(),
+                constructions: Vec::new(),
             },
         )
     }
@@ -412,6 +438,17 @@ impl PacketIndex {
         {
             let mut table = tx.open_table(ENTRIES)?;
             table.insert(key_of(file).as_str(), encoded.as_str())?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Drop what the index holds for `file`, which is gone from the tree.
+    pub fn remove(&self, file: &Path) -> anyhow::Result<()> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut table = tx.open_table(ENTRIES)?;
+            table.remove(key_of(file).as_str())?;
         }
         tx.commit()?;
         Ok(())
@@ -460,7 +497,6 @@ impl PacketIndex {
     /// The indexed files that recorded `dep` as a dependency, sorted: for a
     /// header, the translation units that include it.
     pub fn dependents(&self, dep: &Path) -> anyhow::Result<Vec<PathBuf>> {
-        use redb::ReadableTable;
         let want = key_of(dep);
         let tx = self.db.begin_read()?;
         let table = tx.open_table(ENTRIES)?;
@@ -553,6 +589,8 @@ pub struct Indexed {
     /// The helper parsed the file only partly; `sites` is a floor. False for
     /// an entry that does not say.
     pub parse_incomplete: bool,
+    /// The construction facts located in the file.
+    pub constructions: Vec<ConfigFact>,
 }
 
 impl From<Entry> for Indexed {
@@ -561,18 +599,29 @@ impl From<Entry> for Indexed {
             sites: e.sites,
             test_skipped: e.test_skipped,
             parse_incomplete: e.parse_incomplete.unwrap_or(false),
+            constructions: e.constructions,
         }
     }
 }
 
-/// Materialize the entries table so reads on a fresh index do not error.
-fn with_table(db: redb::Database) -> Result<redb::Database, redb::Error> {
+/// Materialize the tables so reads on a fresh index do not error, and stamp
+/// the stored format. `None` for an index with entries in another stored
+/// format, left as it is for the caller to rebuild.
+fn with_table(db: redb::Database) -> Result<Option<redb::Database>, redb::Error> {
     let tx = db.begin_write()?;
     {
-        let _ = tx.open_table(ENTRIES)?;
+        let entries = tx.open_table(ENTRIES)?;
+        let mut meta = tx.open_table(META)?;
+        let format = meta.get(FORMAT_KEY)?.map(|v| v.value());
+        if format != Some(INDEX_FORMAT) {
+            if !entries.is_empty()? {
+                return Ok(None);
+            }
+            meta.insert(FORMAT_KEY, INDEX_FORMAT)?;
+        }
     }
     tx.commit()?;
-    Ok(db)
+    Ok(Some(db))
 }
 
 /// Is this open failure another process at work on the index rather than a
@@ -636,9 +685,14 @@ fn is_setup_race(e: &std::io::Error) -> bool {
 }
 
 /// Index key for a path. Absolute where possible so the same file is not
-/// indexed twice under different relative spellings.
+/// indexed twice under different relative spellings. A file that is gone
+/// keys by its directory's absolute path, so it can still be removed.
 fn key_of(file: &Path) -> String {
     std::fs::canonicalize(file)
+        .or_else(|e| match (file.parent(), file.file_name()) {
+            (Some(dir), Some(name)) => std::fs::canonicalize(dir).map(|d| d.join(name)),
+            _ => Err(e),
+        })
         .unwrap_or_else(|_| file.to_path_buf())
         .to_string_lossy()
         .to_string()
@@ -667,7 +721,7 @@ mod tests {
         // entry without either is a miss on that ground alone, which is not
         // what this test is about.
         let legacy: Entry = serde_json::from_str(&format!(
-            r#"{{"hash":"{h}","packet_schema":{PACKET_SCHEMA},"sites":[],"tree":"t"}}"#
+            r#"{{"hash":"{h}","packet_schema":{PACKET_SCHEMA},"sites":[],"tree":"t","constructions":[]}}"#
         ))
         .unwrap();
         idx.put_entry(&tu, legacy).unwrap();

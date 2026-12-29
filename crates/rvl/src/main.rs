@@ -190,7 +190,8 @@ enum Cmd {
         #[arg(long)]
         include_tests: bool,
         /// Print more detail on stderr: how many credential-shaped lines the
-        /// secret scan judged safe, by kind.
+        /// secret scan judged safe, by kind, and how a hook scan read the
+        /// changed TypeScript.
         #[arg(long)]
         verbose: bool,
         // Delta gating is an earlier change; the changed set being git's rather
@@ -5817,6 +5818,11 @@ struct HelperRetriever {
     /// The scan's limits, so a helper still running when they run out is
     /// killed rather than left behind by the abandoned worker thread.
     limits: budget::Limits,
+    /// The packet index's construction facts for every TypeScript file this
+    /// pass does not retrieve, when it holds them all
+    /// ([`indexed_typescript`]). Then tsindex reads only the changed files
+    /// and what they import.
+    typescript_index: Option<Vec<rvl_core::ConfigFact>>,
 }
 
 impl HelperRetriever {
@@ -5856,7 +5862,7 @@ impl HelperRetriever {
         let langs: Vec<Lang> = by_lang.keys().copied().collect();
         let mut sources = helper_sources(&self.root, &langs, false);
         for (lang, mut files) in by_lang {
-            let listed = sources.remove(&lang);
+            let mut listed = sources.remove(&lang).map(|l| l.files);
             if listed.is_some() {
                 let (tests, rest): (Vec<String>, Vec<String>) = files
                     .into_iter()
@@ -5869,6 +5875,15 @@ impl HelperRetriever {
                     continue;
                 }
             }
+            // The changed files are the whole list: tsindex loads them and
+            // what they import, and reads sites from them alone.
+            let indexed = match &self.typescript_index {
+                Some(facts) if lang == Lang::TypeScript && listed.is_some() => {
+                    listed = Some(std::mem::take(&mut files));
+                    Some(facts)
+                }
+                _ => None,
+            };
             let helper = match resolve_helper(lang) {
                 Ok(h) => h,
                 Err(e) => {
@@ -5893,7 +5908,7 @@ impl HelperRetriever {
                 &self.root,
                 &self.name,
                 &files,
-                listed.as_ref().map(|l| l.files.as_slice()),
+                listed.as_deref(),
                 &self.limits,
             )? {
                 Ok(s) => s,
@@ -5908,7 +5923,12 @@ impl HelperRetriever {
             self.generated_skipped
                 .fetch_add(gen, std::sync::atomic::Ordering::Relaxed);
             let (stream, _) = proto_builders::strip_proto_builder_packets(&stream, &self.root);
-            let (mut got, cfg, _skipped) = rvl_core::parse_stream(&stream);
+            let (mut got, mut cfg, _skipped) = rvl_core::parse_stream(&stream);
+            if let (Some(facts), Some(read)) = (indexed, &listed) {
+                cfg.constructions = with_indexed_facts(facts, &cfg.construction_sites, read);
+                cfg.construction_sites.clear();
+                cfg.fold_constructions();
+            }
             sites.append(&mut got);
             // Same tolerance as `push_degradation`: a poisoned lock loses a
             // COVERAGE line, never the scan.
@@ -5934,6 +5954,74 @@ impl rvl_index::Retriever for HelperRetriever {
     fn retrieve(&self, paths: &[PathBuf]) -> anyhow::Result<Vec<rvl_core::Site>> {
         Ok(self.retrieve_full(paths)?.0)
     }
+}
+
+/// The construction facts the packet index holds for every TypeScript source
+/// of the repository not in `changed`, or `None` when any one has no entry at
+/// its content on disk. `None` too when `changed` holds no TypeScript, and
+/// when a stored fact's `timeout_via` names a file in `changed` or one that
+/// is gone: the fact was read from that file as it was, and its entry does
+/// not record it as a dependency.
+fn indexed_typescript(
+    index: &rvl_index::PacketIndex,
+    root: &Path,
+    changed: &[PathBuf],
+) -> anyhow::Result<Option<Vec<rvl_core::ConfigFact>>> {
+    let changed: std::collections::HashSet<String> = changed
+        .iter()
+        .filter(|p| lang_of_path(p) == Some(Lang::TypeScript))
+        .map(|p| repo_relative(root, p))
+        .collect();
+    if changed.is_empty() {
+        return Ok(None);
+    }
+    let mut sources = helper_sources(root, &[Lang::TypeScript], false);
+    let listed = sources.remove(&Lang::TypeScript).unwrap_or_default();
+    let mut facts = Vec::new();
+    for rel in listed.files.iter().filter(|f| !changed.contains(*f)) {
+        let file = root.join(rel);
+        let Ok(hash) = rvl_index::hash_file(&file) else {
+            return Ok(None);
+        };
+        match index.lookup(&file, &hash)? {
+            Some(entry) => facts.extend(entry.constructions),
+            None => return Ok(None),
+        }
+    }
+    let stale = facts
+        .iter()
+        .flat_map(|f| &f.timeout_via)
+        .any(|v| changed.contains(&v.file) || !root.join(&v.file).exists());
+    if stale {
+        return Ok(None);
+    }
+    Ok(Some(facts))
+}
+
+/// The construction facts of a narrowed tsindex run: the index's for the
+/// files it did not retrieve, and its own (`got`) for the files it read.
+/// What it reports for a file it only loaded is dropped: the index holds it.
+fn with_indexed_facts(
+    indexed: &[rvl_core::ConfigFact],
+    got: &[rvl_core::ConfigFact],
+    read: &[String],
+) -> Vec<rvl_core::ConfigFact> {
+    let read: std::collections::HashSet<&str> = read.iter().map(String::as_str).collect();
+    indexed
+        .iter()
+        .chain(got.iter().filter(|f| read.contains(f.file.as_str())))
+        .cloned()
+        .collect()
+}
+
+/// The construction facts the helpers located in `rel`, as the index stores
+/// them beside the file's packets.
+fn facts_in(cfg: &rvl_core::RepoConfig, rel: &str) -> Vec<rvl_core::ConfigFact> {
+    cfg.construction_sites
+        .iter()
+        .filter(|f| f.file == rel)
+        .cloned()
+        .collect()
 }
 
 /// What a budgeted retrieval produced: the fresh sites, the repo config, and a
@@ -6139,6 +6227,8 @@ struct IncrementalScan {
     /// Languages with a candidate this pass served from a current index
     /// entry: read by an earlier pass, so read for this one.
     indexed_langs: std::collections::BTreeSet<Lang>,
+    /// How a hook pass read the changed TypeScript, for `--verbose`.
+    typescript_read: Option<String>,
 }
 
 impl IncrementalScan {
@@ -6160,6 +6250,7 @@ impl IncrementalScan {
             unread_files: Vec::new(),
             generated_skipped: 0,
             indexed_langs: Default::default(),
+            typescript_read: None,
         }
     }
 }
@@ -6298,10 +6389,11 @@ where
             // A unit parsed only partly is recorded AS incomplete, with the
             // packets that did resolve: the next pass reuses them and has to
             // count this one too.
+            let facts = facts_in(&rr.repo_cfg, &rel);
             if incomplete_now.contains(rel.as_str()) {
-                index.put_incomplete_with_deps(f, &h, &shard, &deps)?;
+                index.put_incomplete_with_deps(f, &h, &shard, &deps, &facts)?;
             } else {
-                index.put_with_deps(f, &h, &shard, &deps)?;
+                index.put_with_deps(f, &h, &shard, &deps, &facts)?;
             }
             indexed += 1;
         }
@@ -6338,6 +6430,7 @@ where
         // Filled in by the caller that owns the retriever handle.
         generated_skipped: 0,
         indexed_langs,
+        typescript_read: None,
     })
 }
 
@@ -6348,6 +6441,12 @@ where
 /// `scope`, when given, is the gate's changed set (repo-relative): only those
 /// files, plus the C/C++ TUs that include a header in it, are hash-gated and
 /// retrieved. See [`scoped_candidates`].
+///
+/// `hook` narrows TypeScript: when the index holds every other TypeScript
+/// file at its current content, tsindex reads only the changed files and
+/// what they import, and the index supplies the rest of the construction
+/// facts ([`indexed_typescript`]).
+#[allow(clippy::too_many_arguments)]
 fn incremental_scan_pass(
     index_dir: &std::path::Path,
     cache_dir: &std::path::Path,
@@ -6355,6 +6454,7 @@ fn incremental_scan_pass(
     strict: bool,
     limits: &budget::Limits,
     scope: Option<&std::collections::BTreeSet<String>>,
+    hook: bool,
     progress: &indicatif::ProgressBar,
 ) -> anyhow::Result<IncrementalScan> {
     // PREFLIGHT THE ROOT BEFORE READING THE EMPTY SET AS BENIGN.
@@ -6393,6 +6493,13 @@ fn incremental_scan_pass(
     let index = progress
         .suspend(|| open_pass_index(index_dir))?
         .with_tree(tree);
+    // A file the change deletes takes its packets and facts with it.
+    for rel in scope.into_iter().flatten() {
+        let gone = path.join(rel);
+        if !gone.exists() {
+            index.remove(&gone)?;
+        }
+    }
     let candidates = pass_candidates(&index, path, candidates, scope)?;
     let name = snapshot_name(path);
     let root = path.to_path_buf();
@@ -6417,9 +6524,30 @@ fn incremental_scan_pass(
     let generated: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();
     let generated_w = std::sync::Arc::clone(&generated);
     let bar = progress.clone();
+    let mut typescript_read = None;
+    let typescript_read_w = &mut typescript_read;
+    let index_r = &index;
     let mut scan = incremental_sites(&index, path, &candidates, move |changed| {
         if let Ok(mut g) = asked_w.lock() {
             *g = langs_of_paths(changed);
+        }
+        let typescript_index = match hook {
+            true => indexed_typescript(index_r, &root, changed)?,
+            false => None,
+        };
+        if hook
+            && changed
+                .iter()
+                .any(|p| lang_of_path(p) == Some(Lang::TypeScript))
+        {
+            *typescript_read_w = Some(match &typescript_index {
+                Some(_) => "incremental: TypeScript: read the changed files and what they import; \
+                            the index holds the rest"
+                    .to_string(),
+                None => "incremental: TypeScript: read the whole program; the index does not \
+                         hold every other file at its current content"
+                    .to_string(),
+            });
         }
         // THE CHANGE IS READ WHOLE. This pass used to cap retrieval at 10 s
         // and fall back to the reused portion. A helper loads the whole
@@ -6435,6 +6563,7 @@ fn incremental_scan_pass(
             root: root.clone(),
             name: name.clone(),
             limits,
+            typescript_index,
         };
         if changed.len() >= COLD_READ_NOTE_FILES {
             bar.suspend(|| {
@@ -6466,6 +6595,7 @@ fn incremental_scan_pass(
         scan.lang_degraded = std::mem::take(&mut g);
     }
     scan.generated_skipped = generated.load(std::sync::atomic::Ordering::Relaxed);
+    scan.typescript_read = typescript_read;
     // The other half: a language whose candidates came out of the index at
     // their current hash was read, by an earlier pass. Counting only the
     // re-parsed files made a repeat of the same scan see just the language
@@ -6748,10 +6878,11 @@ fn seed_packet_index(index_dir: &Path, root: &Path, tree: String, stream: &Retri
                 shard.extend(by_file.get(hdr).into_iter().flatten().cloned());
                 deps.push(root.join(hdr));
             }
+            let facts = facts_in(&cfg, &rel);
             if incomplete.contains(&rel) {
-                idx.put_incomplete_with_deps(&f, &h, &shard, &deps)?;
+                idx.put_incomplete_with_deps(&f, &h, &shard, &deps, &facts)?;
             } else {
-                idx.put_with_deps(&f, &h, &shard, &deps)?;
+                idx.put_with_deps(&f, &h, &shard, &deps, &facts)?;
             }
             seeded += 1;
         }
@@ -6880,12 +7011,18 @@ fn run_index_build(
                 .unwrap_or_default();
             match rvl_index::hash_file(&path) {
                 Ok(h) if incomplete.contains(file.as_str()) => {
-                    idx.put_incomplete_with_deps(&path, &h, &packets, &deps)?;
+                    idx.put_incomplete_with_deps(
+                        &path,
+                        &h,
+                        &packets,
+                        &deps,
+                        &facts_in(&cfg, &file),
+                    )?;
                     indexed += 1;
                     parse_incomplete += 1;
                 }
                 Ok(h) => {
-                    idx.put_with_deps(&path, &h, &packets, &deps)?;
+                    idx.put_with_deps(&path, &h, &packets, &deps, &facts_in(&cfg, &file))?;
                     indexed += 1;
                 }
                 // The stream can name files this checkout does not
@@ -6948,6 +7085,7 @@ fn run_index_build(
         name,
         // A hung helper must not outlive the warm: the default limits apply.
         limits: budget::Limits::resolve(&root, None, None, None),
+        typescript_index: None,
     };
     let scan = incremental_sites(&idx, &root, &candidates, |changed| {
         let (sites, repo_cfg) = retriever.retrieve_full(changed)?;
@@ -7157,8 +7295,14 @@ fn run_scan_incremental(
         strict,
         &limits,
         scope.as_ref(),
+        hook.is_some(),
         &progress,
     )?;
+    if verbose {
+        if let Some(line) = &scan.typescript_read {
+            progress.suspend(|| eprintln!("{line}"));
+        }
+    }
     let budget_cut = retrieval_cut_by_budget(
         &limits,
         scan.degraded_note.is_some() || !scan.lang_degraded.is_empty(),
@@ -7692,6 +7836,7 @@ fn run_report(
             false,
             &budget::Limits::resolve(path, None, None, None),
             None,
+            false,
             &indicatif::ProgressBar::hidden(),
         )?;
         eprintln!(
@@ -12708,6 +12853,7 @@ mod tests {
             &rvl_index::hash_file(&a).unwrap(),
             &[],
             std::slice::from_ref(&header),
+            &[],
         )
         .unwrap();
         idx.put(&b, &rvl_index::hash_file(&b).unwrap(), &[])
@@ -12742,6 +12888,7 @@ mod tests {
             &rvl_index::hash_file(&a).unwrap(),
             &[],
             std::slice::from_ref(&known),
+            &[],
         )
         .unwrap();
         let walked = walk_source_files(&root);
@@ -13032,6 +13179,7 @@ mod tests {
             false,
             &budget::Limits::none(),
             None,
+            false,
             &indicatif::ProgressBar::hidden(),
         )
         .expect("no supported source is not an error: nothing was needed");
@@ -13074,6 +13222,7 @@ mod tests {
             unread_files: Vec::new(),
             generated_skipped: 0,
             indexed_langs: Default::default(),
+            typescript_read: None,
         }
     }
 
