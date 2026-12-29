@@ -5958,7 +5958,10 @@ impl rvl_index::Retriever for HelperRetriever {
 
 /// The construction facts the packet index holds for every TypeScript source
 /// of the repository not in `changed`, or `None` when any one has no entry at
-/// its content on disk. `None` too when `changed` holds no TypeScript.
+/// its content on disk. `None` too when `changed` holds no TypeScript, and
+/// when a stored fact's `timeout_via` names a file in `changed` or one that
+/// is gone: the fact was read from that file as it was, and its entry does
+/// not record it as a dependency.
 fn indexed_typescript(
     index: &rvl_index::PacketIndex,
     root: &Path,
@@ -5984,6 +5987,13 @@ fn indexed_typescript(
             Some(entry) => facts.extend(entry.constructions),
             None => return Ok(None),
         }
+    }
+    let stale = facts
+        .iter()
+        .flat_map(|f| &f.timeout_via)
+        .any(|v| changed.contains(&v.file) || !root.join(&v.file).exists());
+    if stale {
+        return Ok(None);
     }
     Ok(Some(facts))
 }

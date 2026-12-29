@@ -368,6 +368,11 @@ impl TsRepo {
     /// The committed tree, or `None` (the test skips) without node and the
     /// helper's TypeScript install.
     fn new(test: &str) -> Option<Self> {
+        Self::with_tree(test, &TS_BASELINE)
+    }
+
+    /// [`TsRepo::new`] over the committed TypeScript and Go files `tree`.
+    fn with_tree(test: &str, tree: &[(&str, &str)]) -> Option<Self> {
         if Command::new("node").arg("--version").output().is_err() {
             rvl_testgate::skip(test, "no node");
             return None;
@@ -396,7 +401,7 @@ impl TsRepo {
         .unwrap();
         std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
         std::fs::write(root.join("go.mod"), "module example.invalid/lanternworks\n").unwrap();
-        for (rel, src) in TS_BASELINE {
+        for (rel, src) in tree {
             let p = root.join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(p, src).unwrap();
@@ -480,10 +485,20 @@ impl TsRepo {
 
     /// Stage the change.
     fn change(&self) {
-        for (rel, src) in TS_CHANGE {
+        self.stage(&TS_CHANGE);
+    }
+
+    /// Stage new content for each of `files`.
+    fn stage(&self, files: &[(&str, &str)]) {
+        for (rel, src) in files {
             std::fs::write(self.root.join(rel), src).unwrap();
             git(&self.root, &["add", rel]);
         }
+    }
+
+    /// Stage the deletion of `rel`.
+    fn delete(&self, rel: &str) {
+        git(&self.root, &["rm", "-q", rel]);
     }
 
     /// The pre-commit scan over the index `index`.
@@ -690,4 +705,152 @@ fn the_parity_check_names_what_a_narrowed_read_without_its_imports_loses() {
         diff.iter().any(|d| d.contains("src/routes/dispatch.ts:10")),
         "the client that lost its fetch function is named: {diff:#?}"
     );
+}
+
+// --- A stored fact that names another file ---
+//
+// A client built in an unchanged file with a fetch function from another
+// file: its stored fact holds only while that file is as it was read.
+
+/// The committed tree: the client, its fetch function, a caller, and an
+/// unrelated client.
+const VIA_BASELINE: [(&str, &str); 5] = [
+    (
+        "src/net/harbor.ts",
+        "import createClient from \"lumenkit\";\n\
+         import { boundedFetch } from \"./fetchers\";\n\n\
+         export const harbor = createClient({ baseUrl: \"/harbor\", fetch: boundedFetch });\n",
+    ),
+    (
+        "src/net/fetchers.ts",
+        "export function boundedFetch(input: Request): Promise<Response> {\n  \
+         return fetch(input, { signal: AbortSignal.timeout(3_000) });\n}\n",
+    ),
+    (
+        "src/routes/caller.ts",
+        "import { harbor } from \"../net/harbor\";\n\n\
+         export async function moor() {\n  return harbor.GET(\"/moor\");\n}\n",
+    ),
+    (
+        "src/other/ledger.ts",
+        "import createClient from \"emberkit\";\n\n\
+         export const ledger = createClient({ baseUrl: \"/ledger\", timeout: 9_000 });\n\n\
+         export async function tally() {\n  return ledger.GET(\"/tally\");\n}\n",
+    ),
+    ("svc/relay.go", "package svc\n"),
+];
+
+/// An edit to the caller, which leaves its call on line 4.
+const VIA_CALLER_EDIT: (&str, &str) = (
+    "src/routes/caller.ts",
+    "import { harbor } from \"../net/harbor\";\n\n\
+     export async function moor() {\n  return harbor.GET(\"/moor\"); // berths\n}\n",
+);
+
+/// A second edit to the caller, for a later commit.
+const VIA_CALLER_REEDIT: (&str, &str) = (
+    "src/routes/caller.ts",
+    "import { harbor } from \"../net/harbor\";\n\n\
+     export async function moor() {\n  return harbor.GET(\"/moor\"); // quays\n}\n",
+);
+
+/// The fetch function without its timeout.
+const VIA_FETCH_UNBOUNDED: (&str, &str) = (
+    "src/net/fetchers.ts",
+    "export function boundedFetch(input: Request): Promise<Response> {\n  \
+     return fetch(input);\n}\n",
+);
+
+/// The verdict of the caller's call, from the scan's sites.
+fn caller_verdict(scan: &HookScan) -> String {
+    scan.sites
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|r| {
+            r["site_id"]
+                .as_str()
+                .is_some_and(|s| s.contains("src/routes/caller.ts:4"))
+        })
+        .map(|r| r["verdict"].to_string())
+        .unwrap_or_default()
+}
+
+/// THE STALE FACT. The change takes the timeout out of the fetch function an
+/// unchanged file's client is built with, and edits a caller of that client.
+/// The hook agrees with the whole-program read: the call is unbounded.
+#[test]
+fn a_hook_scan_does_not_trust_a_stored_fact_whose_fetch_function_changed() {
+    let name = "a_hook_scan_does_not_trust_a_stored_fact_whose_fetch_function_changed";
+    let Some(repo) = TsRepo::with_tree(name, &VIA_BASELINE) else {
+        return;
+    };
+    repo.warm("warm");
+    repo.stage(&[VIA_FETCH_UNBOUNDED, VIA_CALLER_EDIT]);
+    let hook = repo.hook_scan("warm", "hook");
+    let whole = repo.hook_scan("cold", "whole");
+
+    assert!(whole.stderr.contains(WHOLE_PROGRAM), "{}", whole.stderr);
+    let diff = differences(&whole, &hook);
+    assert!(diff.is_empty(), "{diff:#?}");
+    assert_eq!(caller_verdict(&whole), "\"violates\"", "{}", whole.sites);
+    assert_eq!(caller_verdict(&hook), "\"violates\"", "{}", hook.sites);
+}
+
+/// THE CONTROL. With the fetch function unchanged, the hook still reads only
+/// the change, and the call is bounded through the stored fact.
+#[test]
+fn a_hook_scan_trusts_a_stored_fact_whose_fetch_function_is_unchanged() {
+    let name = "a_hook_scan_trusts_a_stored_fact_whose_fetch_function_is_unchanged";
+    let Some(repo) = TsRepo::with_tree(name, &VIA_BASELINE) else {
+        return;
+    };
+    repo.warm("warm");
+    repo.stage(&[VIA_CALLER_EDIT]);
+    let narrowed = repo.hook_scan("warm", "narrowed");
+    let whole = repo.hook_scan("cold", "whole");
+
+    assert!(narrowed.stderr.contains(NARROWED), "{}", narrowed.stderr);
+    let diff = differences(&whole, &narrowed);
+    assert!(diff.is_empty(), "{diff:#?}");
+    assert_eq!(
+        caller_verdict(&narrowed),
+        "\"satisfies\"",
+        "{}",
+        narrowed.sites
+    );
+}
+
+/// THE DELETED FILE. A commit that deletes a file the index holds facts for
+/// gives the same sites, bounds and findings as the whole-program read, and
+/// so does one that deletes the file a stored fact's fetch function is in.
+#[test]
+fn a_hook_scan_over_a_deleted_typescript_file_agrees_with_the_whole_program() {
+    let name = "a_hook_scan_over_a_deleted_typescript_file_agrees_with_the_whole_program";
+    let Some(repo) = TsRepo::with_tree(name, &VIA_BASELINE) else {
+        return;
+    };
+    repo.warm("warm");
+    repo.delete("src/other/ledger.ts");
+    repo.stage(&[VIA_CALLER_EDIT]);
+    let narrowed = repo.hook_scan("warm", "narrowed");
+    let whole = repo.hook_scan("cold", "whole");
+    assert!(narrowed.stderr.contains(NARROWED), "{}", narrowed.stderr);
+    let diff = differences(&whole, &narrowed);
+    assert!(diff.is_empty(), "{diff:#?}");
+    assert!(
+        !narrowed.sites.to_string().contains("src/other/ledger.ts"),
+        "{}",
+        narrowed.sites
+    );
+
+    repo.warm("warm-via");
+    repo.delete("src/net/fetchers.ts");
+    repo.stage(&[VIA_CALLER_REEDIT]);
+    let hook = repo.hook_scan("warm-via", "hook-via");
+    let whole = repo.hook_scan("cold-via", "whole-via");
+    assert!(hook.stderr.contains(WHOLE_PROGRAM), "{}", hook.stderr);
+    let diff = differences(&whole, &hook);
+    assert!(diff.is_empty(), "{diff:#?}");
+    assert_ne!(caller_verdict(&hook), "\"satisfies\"", "{}", hook.sites);
 }
