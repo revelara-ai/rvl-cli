@@ -162,7 +162,7 @@ with one of those names, write it as a path: `rvl scan ./digest`.
 | `rvl plugin <install\|update\|list\|remove\|editors\|agents>` | The same machinery under rvl-cli's plugin vocabulary, per harness. |
 | `rvl config <show\|set\|get-contexts\|use-context\|set-context>` | View and edit CLI configuration (`~/.revelara/config.yaml`), including its named contexts. See [Configuration](configuration.md#named-contexts). |
 | `rvl login` / `rvl logout` | Configure or remove Revelara API credentials. |
-| `rvl status` | Check connection and authentication status. The output names the selected context. |
+| `rvl status` | Check connection and authentication status. The output names the selected context and the spec versions the scanner holds. |
 | `rvl completion <bash\|zsh\|fish>` | Generate shell completion scripts. |
 | `rvl version` | Print the version (`--version` also works). |
 

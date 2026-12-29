@@ -244,6 +244,14 @@ impl CacheStore {
         })
     }
 
+    /// A store over `root` that does not create it, for a caller that only
+    /// reads: loading an absent store fails as loading an empty one does.
+    pub fn existing(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+        }
+    }
+
     /// The store's root directory (where the auto-sync state lives).
     pub fn root(&self) -> &Path {
         &self.root

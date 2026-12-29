@@ -122,16 +122,25 @@ pub fn run_logout() -> ExitCode {
 /// does not reach the network for it on a connection failure either. It is
 /// a callback because the skills machinery lives in `rvl-skills`, which
 /// this crate does not (and should not) depend on.
-pub fn run_status(version: &str, plugins: impl FnOnce() -> Option<String>) -> ExitCode {
+///
+/// `specs` is the rendered "Specs:" section, printed right after the header
+/// on every path, and before the error when no credentials resolve. It is
+/// text for the same reason: the spec cache lives in `rvl-cache`.
+pub fn run_status(
+    version: &str,
+    specs: &str,
+    plugins: impl FnOnce() -> Option<String>,
+) -> ExitCode {
     let (resolved, client) = match crate::client::load_resolved() {
         Ok(v) => v,
         Err(f) => {
+            print!("{}", specs.trim_start_matches('\n'));
             eprintln!("{}", f.msg);
             return ExitCode::from(f.code);
         }
     };
     let (context, cfg) = (resolved.context.as_deref(), &resolved.cfg);
-    match status_output(context, cfg, &client, version) {
+    match status_output(context, cfg, &client, version, specs) {
         Ok(out) => {
             print!("{out}");
             // rvl-cli puts the whole update block on stderr so a piped
@@ -151,6 +160,7 @@ pub fn run_status(version: &str, plugins: impl FnOnce() -> Option<String>) -> Ex
             // The pre-check config lines still printed in rvl-cli before the
             // failing connection check; mirror that ordering.
             print!("{}", status_header(context, cfg, version));
+            print!("{specs}");
             println!("\nChecking connection...");
             eprintln!("{}", f.msg);
             ExitCode::from(f.code)
@@ -175,15 +185,18 @@ pub fn status_header(context: Option<&str>, cfg: &DataConfig, version: &str) -> 
     out
 }
 
-/// The full `status` output, or the connection failure.
+/// The full `status` output, or the connection failure. `specs` follows
+/// the header, as [`run_status`] takes it.
 pub fn status_output(
     context: Option<&str>,
     cfg: &DataConfig,
     client: &Client,
     version: &str,
+    specs: &str,
 ) -> CmdResult {
     use std::fmt::Write as _;
     let mut out = status_header(context, cfg, version);
+    out.push_str(specs);
     if let Err(e) = validate_credentials(client) {
         return Err(Failure::runtime(format!("Connection failed: {e}")));
     }
