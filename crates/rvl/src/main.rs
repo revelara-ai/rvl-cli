@@ -4230,6 +4230,12 @@ fn findings_from_sites(
     // calls block a commit. Stamped here, once, before ANY lane looks at a
     // scope: propagation, triage, the emission lane and `--out` all ask
     // `Site::scope`, so they cannot disagree about where a file lives.
+    // ONE ORDER FOR EVERY LANE. A warm scan joins the sites it reuses from
+    // the index with the ones it parses again, and a cold one takes them in
+    // the helper's order, so the same tree arrives in different orders. An
+    // aggregate finding names its first few sites as its location; sorted
+    // here, once, it names the same ones on every run.
+    sort_sites(&mut sites);
     if let Some(root) = repo_root {
         let dev = devscope::DevScope::detect(root);
         dev.annotate(&mut sites);
@@ -6172,6 +6178,17 @@ fn merge_on_site_key(
         }
     }
     out
+}
+
+/// Sort sites by file, line, then the rest of the site key, so every lane
+/// and aggregate reads them in one order whatever order retrieval gave.
+fn sort_sites(sites: &mut [rvl_core::Site]) {
+    sites.sort_by(|a, b| {
+        (&a.file_path, a.line_number, &a.site_kind)
+            .cmp(&(&b.file_path, b.line_number, &b.site_kind))
+            .then_with(|| (&a.client_type, &a.method).cmp(&(&b.client_type, &b.method)))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
 }
 
 /// The assembled result of a warm pass.
