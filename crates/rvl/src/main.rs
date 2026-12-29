@@ -8376,6 +8376,56 @@ fn render_skills_status(report: &rvl_skills::flow::StatusReport) {
     }
 }
 
+/// The spec tiers `status` reports: the same tiered load a scan performs,
+/// from local files only, so the versions shown are the ones a scan judges
+/// with. Opened with [`CacheStore::existing`], so a status on a machine that
+/// never synced leaves no cache directory behind.
+fn status_tiers(
+    cache_dir: &std::path::Path,
+    keyset: &Keyset,
+    tiers: TierFilter,
+) -> rvl_cache::TieredLoaded {
+    rvl_cache::load_tiered(
+        &CacheStore::existing(cache_dir),
+        &CacheStore::existing(&cache_dir.join(rvl_cache::OSS_DIR)),
+        keyset,
+        &rvl_cache::today_utc(),
+        tiers,
+    )
+}
+
+/// The "Specs:" section of `status`: one line per tier, each followed by
+/// its staleness note when it has one. A tier the filter does not load says
+/// why and nothing else, so no version or hash of it reaches the output.
+fn render_status_specs(loaded: &rvl_cache::TieredLoaded, tiers: TierFilter) -> String {
+    use rvl_cache::Tier;
+    use std::fmt::Write as _;
+    let mut out = String::from("\nSpecs:\n");
+    for (tier, label, slot) in [
+        (Tier::Oss, "oss tier", &loaded.oss),
+        (Tier::Commercial, "spec cache", &loaded.commercial),
+    ] {
+        if tier == Tier::Commercial {
+            if let Some(why) = commercial_skip_reason(tiers) {
+                let _ = writeln!(out, "  {label}: not loaded ({why})");
+                continue;
+            }
+        }
+        match slot {
+            Some(l) => {
+                let _ = writeln!(out, "  {}", l.summary_line(tier));
+                if let Some(note) = l.staleness_line(tier) {
+                    let _ = writeln!(out, "  {note}");
+                }
+            }
+            None => {
+                let _ = writeln!(out, "  {label}: not installed (run '{BIN} sync')");
+            }
+        }
+    }
+    out
+}
+
 /// The "Plugins:" section `status` prints (item 1), from the
 /// same drift report `skills status` renders.
 ///
@@ -9287,10 +9337,18 @@ fn run() -> anyhow::Result<ExitCode> {
         // The plugin section is a closure so it runs only AFTER the
         // credential check passes: it makes its own server call, and
         // rvl-cli does not reach out for it on a failed connection either.
+        // The specs section reads only local files, so it is rendered up
+        // front and printed on every path.
         Cmd::Status => {
             let cfg = Config::from_env()?;
+            let tiers = tier_filter(false, &cfg.org_key);
+            let specs = render_status_specs(
+                &status_tiers(&cfg.cache_dir, &keyset::trusted_keyset()?, tiers),
+                tiers,
+            );
             return Ok(rvl_data::auth::run_status(
                 env!("CARGO_PKG_VERSION"),
+                &specs,
                 || {
                     let ctx = SkillsCtx::resolve(&cfg).ok()?;
                     Some(render_status_plugins(&rvl_skills::flow::status(&ctx.env())))
@@ -14336,5 +14394,165 @@ mod tests {
             }
             _ => panic!("expected scan"),
         }
+    }
+
+    // --- the "Specs:" section of `status` ---
+
+    /// A fresh signing key and the keyset that trusts it alone.
+    fn status_test_keys() -> (ed25519_dalek::SigningKey, Keyset) {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+        let hex_pub = hex::encode(signing.verifying_key().to_bytes());
+        let keyset = Keyset::from_hex(&[hex_pub.as_str()]).unwrap();
+        (signing, keyset)
+    }
+
+    /// Sign an empty-payload envelope at `content_version` and install it
+    /// into the store at `dir`.
+    fn install_status_tier(
+        dir: &std::path::Path,
+        signing: &ed25519_dalek::SigningKey,
+        keyset: &Keyset,
+        content_version: &str,
+    ) {
+        use base64::Engine as _;
+        use ed25519_dalek::Signer as _;
+        let bytes = serde_json::to_vec(&serde_json::json!({
+            "schema": 2,
+            "content_version": content_version,
+            "specs": {"apis": [], "configs": []},
+        }))
+        .unwrap();
+        let sig = base64::engine::general_purpose::STANDARD.encode(signing.sign(&bytes).to_bytes());
+        let outcome = CacheStore::open(dir).unwrap().install(&bytes, &sig, keyset);
+        assert!(
+            matches!(outcome, rvl_cache::SyncOutcome::Installed { .. }),
+            "{outcome:?}"
+        );
+    }
+
+    /// A version minted today, so no staleness note follows it.
+    fn fresh_version(serial: u32) -> String {
+        format!("{}.{serial}", rvl_cache::today_utc())
+    }
+
+    #[test]
+    fn status_specs_lists_both_tiers_when_both_load() {
+        let (signing, keyset) = status_test_keys();
+        let dir = tempfile::tempdir().unwrap();
+        let (oss_v, com_v) = (fresh_version(3), fresh_version(7));
+        install_status_tier(
+            &dir.path().join(rvl_cache::OSS_DIR),
+            &signing,
+            &keyset,
+            &oss_v,
+        );
+        install_status_tier(dir.path(), &signing, &keyset, &com_v);
+        let out = render_status_specs(
+            &status_tiers(dir.path(), &keyset, TierFilter::Both),
+            TierFilter::Both,
+        );
+        assert_eq!(
+            out,
+            format!(
+                "\nSpecs:\n  oss tier {oss_v} (schema 2, Current)\n  \
+                 spec cache {com_v} (schema 2, Current)\n"
+            )
+        );
+    }
+
+    #[test]
+    fn status_specs_says_an_absent_commercial_tier_is_not_installed() {
+        let (signing, keyset) = status_test_keys();
+        let dir = tempfile::tempdir().unwrap();
+        let oss_v = fresh_version(1);
+        install_status_tier(
+            &dir.path().join(rvl_cache::OSS_DIR),
+            &signing,
+            &keyset,
+            &oss_v,
+        );
+        let out = render_status_specs(
+            &status_tiers(dir.path(), &keyset, TierFilter::Both),
+            TierFilter::Both,
+        );
+        assert_eq!(
+            out,
+            format!(
+                "\nSpecs:\n  oss tier {oss_v} (schema 2, Current)\n  \
+                 spec cache: not installed (run '{BIN} sync')\n"
+            )
+        );
+    }
+
+    #[test]
+    fn status_specs_with_neither_tier_installed_reads_nothing_and_creates_nothing() {
+        let (_signing, keyset) = status_test_keys();
+        let dir = tempfile::tempdir().unwrap();
+        let cache_dir = dir.path().join("never-synced");
+        let out = render_status_specs(
+            &status_tiers(&cache_dir, &keyset, TierFilter::Both),
+            TierFilter::Both,
+        );
+        assert_eq!(
+            out,
+            format!(
+                "\nSpecs:\n  oss tier: not installed (run '{BIN} sync')\n  \
+                 spec cache: not installed (run '{BIN} sync')\n"
+            )
+        );
+        assert!(!cache_dir.exists(), "a status must not create the cache");
+    }
+
+    #[test]
+    fn status_specs_without_a_key_never_shows_the_commercial_tier_on_disk() {
+        let (signing, keyset) = status_test_keys();
+        let dir = tempfile::tempdir().unwrap();
+        let (oss_v, com_v) = (fresh_version(2), fresh_version(9));
+        install_status_tier(
+            &dir.path().join(rvl_cache::OSS_DIR),
+            &signing,
+            &keyset,
+            &oss_v,
+        );
+        install_status_tier(dir.path(), &signing, &keyset, &com_v);
+        let com_hash = CacheStore::open(dir.path())
+            .unwrap()
+            .current_hash()
+            .unwrap();
+        let tiers = tier_filter(false, "");
+        let out = render_status_specs(&status_tiers(dir.path(), &keyset, tiers), tiers);
+        assert_eq!(
+            out,
+            format!(
+                "\nSpecs:\n  oss tier {oss_v} (schema 2, Current)\n  \
+                 spec cache: not loaded (no API key)\n"
+            )
+        );
+        assert!(!out.contains(&com_v), "{out}");
+        assert!(!out.contains(&com_hash), "{out}");
+    }
+
+    #[test]
+    fn status_specs_puts_a_staleness_note_under_its_tier() {
+        let (signing, keyset) = status_test_keys();
+        let dir = tempfile::tempdir().unwrap();
+        install_status_tier(
+            &dir.path().join(rvl_cache::OSS_DIR),
+            &signing,
+            &keyset,
+            "2020-03-04.1",
+        );
+        let tiers = tier_filter(false, "");
+        let out = render_status_specs(&status_tiers(dir.path(), &keyset, tiers), tiers);
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(
+            lines[2], "  oss tier 2020-03-04.1 (schema 2, Current)",
+            "{out}"
+        );
+        assert!(
+            lines[3].starts_with("  oss tier: spec cache 2020-03-04.1 is "),
+            "{out}"
+        );
+        assert_eq!(lines[4], "  spec cache: not loaded (no API key)", "{out}");
     }
 }

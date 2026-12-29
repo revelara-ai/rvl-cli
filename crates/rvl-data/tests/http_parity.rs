@@ -206,6 +206,9 @@ fn org_resolution_distinguishes_zero_accessible_orgs() {
     assert!(err.contains("support@revelara.ai"), "{err}");
 }
 
+/// A rendered "Specs:" section, as `rvl` hands it to `status`.
+const STATUS_SPECS: &str = "\nSpecs:\n  oss tier 2031-02-11.4 (schema 2, Current)\n";
+
 #[test]
 fn status_output_reports_connected() {
     let server = MockServer::start(vec![("GET /api/v1/risks/stats", 200, "{}")]);
@@ -214,8 +217,15 @@ fn status_output_reports_connected() {
         api_key: "pk_test_key_12345".into(),
         org_name: "acme".into(),
     };
-    let out = rvl_data::auth::status_output(None, &cfg, &server.client(), "0.1.0").unwrap();
+    let out =
+        rvl_data::auth::status_output(None, &cfg, &server.client(), "0.1.0", STATUS_SPECS).unwrap();
     assert!(out.contains("Status: Connected"), "{out}");
+    // The section sits between the header and the connection check.
+    let specs = out
+        .find(STATUS_SPECS)
+        .expect("the specs section is printed");
+    assert!(specs > out.find("Organization: acme").unwrap(), "{out}");
+    assert!(specs < out.find("Checking connection...").unwrap(), "{out}");
     assert!(out.contains("Organization: acme"), "{out}");
     assert!(!out.contains("pk_test_key_12345"), "key must be masked");
 }
@@ -228,7 +238,8 @@ fn status_output_connection_failure_exits_1() {
         api_key: "pk".into(),
         org_name: String::new(),
     };
-    let f = rvl_data::auth::status_output(None, &cfg, &server.client(), "0.1.0").unwrap_err();
+    let f = rvl_data::auth::status_output(None, &cfg, &server.client(), "0.1.0", STATUS_SPECS)
+        .unwrap_err();
     assert_eq!(f.code, 1);
     assert_eq!(
         f.msg,

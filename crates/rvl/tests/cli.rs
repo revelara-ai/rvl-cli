@@ -4440,6 +4440,171 @@ fn a_timeout_in_a_clients_custom_fetch_bounds_its_calls() {
     );
 }
 
+/// tsindex's construction facts as the per-type record it wrote before
+/// they carried a file and line: a stand-in for tsindex that runs it and
+/// rewrites its `repo_config` into that form.
+const PER_TYPE_TSINDEX: &str = r#"const { execFileSync } = require('node:child_process');
+const out = execFileSync(process.execPath, [process.env.REAL_TSINDEX, ...process.argv.slice(2)], {
+  encoding: 'utf8',
+  maxBuffer: 1 << 28,
+});
+const lines = out.split('\n').map((line) => {
+  if (!line.trim()) return line;
+  const rec = JSON.parse(line);
+  if (rec.kind !== 'repo_config') return line;
+  const byType = new Map();
+  for (const c of rec.constructions) {
+    const entry = byType.get(c.type) || { fields: new Set(), via: new Map() };
+    for (const f of c.fields) entry.fields.add(f);
+    for (const v of c.timeout_via || []) entry.via.set(`${v.symbol} ${v.file}:${v.line}`, v);
+    byType.set(c.type, entry);
+  }
+  rec.constructions = [...byType.entries()]
+    .map(([type, { fields, via }]) => {
+      const c = { type, fields: [...fields] };
+      if (via.size > 0) {
+        c.timeout_via = [...via.entries()].sort(([a], [b]) => a.localeCompare(b)).map(([, v]) => v);
+      }
+      return c;
+    })
+    .sort((a, b) => a.type.localeCompare(b.type));
+  return JSON.stringify(rec);
+});
+process.stdout.write(lines.join('\n'));
+"#;
+
+/// TypeScript e2e: several constructions of one client type in several
+/// files give the same findings, reasons and bounds whether tsindex reports
+/// one fact per construction or one per type.
+#[test]
+fn typescript_findings_are_the_same_from_per_construction_facts() {
+    let name = "typescript_findings_are_the_same_from_per_construction_facts";
+    if std::process::Command::new("node")
+        .arg("--version")
+        .output()
+        .is_err()
+    {
+        rvl_testgate::skip(name, "no node");
+        return;
+    }
+    let manifest = manifest_dir();
+    let workspace = manifest.parent().and_then(|p| p.parent()).unwrap();
+    let tsindex_dir = workspace.join("helpers").join("tsindex");
+    if !tsindex_dir.join("node_modules").join("typescript").is_dir() {
+        rvl_testgate::skip(name, "run `npm install` in helpers/tsindex first");
+        return;
+    }
+    let tsindex_js = tsindex_dir.join("tsindex.js");
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("heron");
+    let pkg = root.join("node_modules").join("ospreykit");
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::create_dir_all(root.join("src").join("wire")).unwrap();
+    std::fs::create_dir_all(root.join("src").join("routes")).unwrap();
+    std::fs::write(
+        pkg.join("package.json"),
+        r#"{"name":"ospreykit","version":"5.2.0","types":"index.d.ts"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("index.d.ts"),
+        "export interface ClientOptions { baseUrl?: string; timeout?: number; fetch?: (input: Request) => Promise<Response>; }\n\
+         export interface Client { GET(path: string): Promise<unknown>; }\n\
+         export default function createClient(options?: ClientOptions): Client;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"heron","private":true,"dependencies":{"ospreykit":"5.2.0"}}"#,
+    )
+    .unwrap();
+    let files = [
+        (
+            "src/wire/fetchers.ts",
+            "export function slowFetch(input: Request): Promise<Response> {\n  \
+             return fetch(input, { signal: AbortSignal.timeout(20_000) });\n}\n\n\
+             export const quickFetch = (input: Request) =>\n  \
+             fetch(input, { signal: AbortSignal.timeout(2_000) });\n",
+        ),
+        (
+            "src/feeds.ts",
+            "import createClient from \"ospreykit\";\n\
+             import { slowFetch } from \"./wire/fetchers\";\n\n\
+             export const feeds = createClient({ baseUrl: \"/feeds\", fetch: slowFetch });\n\
+             export const backfill = createClient({ baseUrl: \"/backfill\", timeout: 60_000 });\n",
+        ),
+        (
+            "src/perches.ts",
+            "import createClient from \"ospreykit\";\n\
+             import { quickFetch } from \"./wire/fetchers\";\n\n\
+             export const perches = createClient({ timeout: 3_000, fetch: quickFetch });\n",
+        ),
+        (
+            "src/routes/watch.ts",
+            "import { feeds, backfill } from \"../feeds\";\n\
+             import { perches } from \"../perches\";\n\n\
+             export async function watch() {\n  \
+             await feeds.GET(\"/latest\");\n  \
+             await backfill.GET(\"/all\");\n  \
+             return perches.GET(\"/near\");\n}\n",
+        ),
+    ];
+    for (rel, src) in files {
+        std::fs::write(root.join(rel), src).unwrap();
+    }
+    let specs_path = dir.path().join("specs.json");
+    std::fs::write(
+        &specs_path,
+        r#"{"apis":[{"type":"ospreykit.Client","method":"GET","site_count":3,"blocking":"yes","bounded_by":["client_config"],"confidence":0.95,"rationale":"GET waits for the response"}],"configs":[{"type":"ospreykit.Client","bounds":"whole_call","scope":"this_client","confidence":1,"fields":["timeout"],"family":"http","rationale":"a client bounds each request only when it is given a timeout"}]}"#,
+    )
+    .unwrap();
+    let per_type_js = dir.path().join("per_type_tsindex.js");
+    std::fs::write(&per_type_js, PER_TYPE_TSINDEX).unwrap();
+
+    let scan = |helper: &std::path::Path, tag: &str| -> serde_json::Value {
+        let out_path = dir.path().join(format!("findings-{tag}.json"));
+        let out = bin()
+            .arg("scan")
+            .arg(&root)
+            .arg("--specs-file")
+            .arg(&specs_path)
+            .arg("--out")
+            .arg(&out_path)
+            .env("RVL_CACHE_DIR", dir.path().join(format!("cache-{tag}")))
+            .env("RVL_TSINDEX", helper)
+            .env("REAL_TSINDEX", &tsindex_js)
+            .output()
+            .expect("failed to run rvl");
+        assert!(
+            out.status.success() || out.status.code() == Some(1),
+            "scan errored: {}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let rows: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+        rows["sites"].clone()
+    };
+
+    let per_construction = scan(&tsindex_js, "construction");
+    let per_type = scan(&per_type_js, "type");
+    assert_eq!(per_construction, per_type);
+
+    let watch = verdicts_for(per_construction.as_array().expect("sites"), "watch.ts");
+    assert_eq!(watch.len(), 3, "{watch:?}");
+    assert!(
+        watch.iter().all(|(v, _)| v == "satisfies"),
+        "every client of the type is bounded: {watch:?}"
+    );
+    assert!(
+        watch
+            .iter()
+            .any(|(_, r)| r.contains("src/wire/fetchers.ts:1")
+                && r.contains("src/wire/fetchers.ts:5")),
+        "the reason names both fetch functions: {watch:?}"
+    );
+}
+
 // --- C/C++ G1 lane ---
 
 /// Locate the cindex helper (a workspace bin built alongside rvl) and
@@ -11525,4 +11690,48 @@ fn url_passwords_in_documentation_and_for_the_local_machine_are_advisory() {
         .collect();
     assert_eq!(blocking.len(), 1, "{rows:#?}");
     assert_eq!(blocking[0]["site"], "larkspur/settings.py:1", "{rows:#?}");
+}
+
+/// A keyless `status` lists the OSS tier a scan would load and says the
+/// commercial tier on disk is not loaded, naming no version of it, then
+/// fails on the missing credentials exactly as before.
+#[cfg(debug_assertions)]
+#[test]
+fn a_keyless_status_shows_the_oss_tier_and_not_the_commercial_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let signing = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+    let key_hex = hex::encode(signing.verifying_key().to_bytes());
+    let today = rvl_cache::today_utc();
+    let oss_version = format!("{today}.oss");
+    let commercial_version = format!("{today}.commercial");
+    let empty = r#"{"apis":[],"configs":[]}"#;
+    install_signed_specs(&cache, &signing, &commercial_version, empty);
+    install_signed_specs(&cache.join("oss"), &signing, &oss_version, empty);
+
+    let out = bin()
+        .arg("status")
+        .env("RVL_CACHE_DIR", &cache)
+        .env("HOME", dir.path().join("home"))
+        .env(TEST_KEYSET_ENV, &key_hex)
+        .env_remove("RVL_API_KEY")
+        .env_remove("RVL_CONTEXT")
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stderr.contains("Not configured"), "{stderr}");
+    assert!(stdout.starts_with("Specs:\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("  oss tier {oss_version} (schema 1, Current)\n")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  spec cache: not loaded (no API key)\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(&commercial_version), "{stdout}");
+    assert!(!stderr.contains(&commercial_version), "{stderr}");
 }

@@ -464,11 +464,12 @@ function firstObjectArg(node) {
 // client's `fetch: boundedFetch`, where the function wraps each request in
 // `AbortSignal.timeout(ms)`. requestTimeoutVia reads the function a property
 // names, ONE hop: a function declaration or a `const` bound to an arrow
-// function or function expression, declared in a scanned file (a dependency's
-// function is never read), or a function written inline. It returns, for each
+// function or function expression, declared in a repository file the program
+// loaded (a dependency's function is never read), or a function written
+// inline. It returns, for each
 // property whose function passes a timeout signal to a request, `{file, line,
 // symbol: <property name>}` locating that function.
-function requestTimeoutVia(objLiteral, checker, isScanned, relPathOf) {
+function requestTimeoutVia(objLiteral, checker, isLoaded, relPathOf) {
   const out = [];
   if (!objLiteral || !ts.isObjectLiteralExpression(objLiteral)) return out;
   for (const p of objLiteral.properties) {
@@ -478,7 +479,7 @@ function requestTimeoutVia(objLiteral, checker, isScanned, relPathOf) {
     } else if (ts.isShorthandPropertyAssignment(p)) {
       fn = functionOf(p.name, checker, true);
     }
-    if (!fn || !isScanned(fn.getSourceFile()) || !passesTimeoutSignal(fn, checker)) continue;
+    if (!fn || !isLoaded(fn.getSourceFile()) || !passesTimeoutSignal(fn, checker)) continue;
     const sf = fn.getSourceFile();
     const { line } = sf.getLineAndCharacterOfPosition(fn.getStart());
     out.push({ file: relPathOf(sf.fileName), line: line + 1, symbol: propertyName(p) });
@@ -1358,9 +1359,9 @@ function functionName(fn) {
 // constructionFor returns the in-scope construction of a simple identifier
 // receiver ({file,line,symbol,source}), so a construction-time timeout/config
 // is retrievable. Best-effort: only a variable/parameter/property declaration
-// with an initializer, in a scanned source file, is emitted. Property-access
+// with an initializer, in a loaded repository file, is emitted. Property-access
 // receivers (`this.http`) are not traced in v1.
-function constructionFor(receiver, checker, root, relPathOf, isScanned) {
+function constructionFor(receiver, checker, root, relPathOf, isLoaded) {
   if (!ts.isIdentifier(receiver)) return [];
   let sym;
   try {
@@ -1372,7 +1373,7 @@ function constructionFor(receiver, checker, root, relPathOf, isScanned) {
   const decl = sym.valueDeclaration || (sym.declarations && sym.declarations[0]);
   if (!decl) return [];
   const declFile = decl.getSourceFile();
-  if (!isScanned(declFile)) return [];
+  if (!isLoaded(declFile)) return [];
   const isCtorShape =
     (ts.isVariableDeclaration(decl) && decl.initializer) ||
     (ts.isPropertyDeclaration(decl) && decl.initializer) ||
@@ -1842,17 +1843,21 @@ function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
     return rel.split(path.sep).join('/');
   };
 
-  // A source file we retrieve sites from: under root, not a declaration file,
-  // not a default lib, not vendored.
-  const isScanned = (sf) => {
+  // A source file of the repository the program loaded: under root, not a
+  // declaration file, not a default lib, not vendored. Its declarations are
+  // read, and its constructions reported, even when it was not listed: a
+  // listed file's client can take its fetch function from an imported one.
+  const isLoaded = (sf) => {
     if (sf.isDeclarationFile) return false;
     if (program.isSourceFileDefaultLibrary(sf)) return false;
     const fn = sf.fileName.replace(/\\/g, '/');
     if (fn.includes('/node_modules/')) return false;
     const real = realOr(sf.fileName);
-    if (!(real.startsWith(rootReal + path.sep) || real === rootReal)) return false;
-    return !listedSet || listedSet.has(relPathOf(sf.fileName));
+    return real.startsWith(rootReal + path.sep) || real === rootReal;
   };
+  // A loaded file we retrieve sites from: with --file-list, a listed one.
+  const isScanned = (sf) =>
+    isLoaded(sf) && (!listedSet || listedSet.has(relPathOf(sf.fileName)));
 
   // Incremental filter: restrict emitted files to this exact-path set.
   let wanted = null;
@@ -1967,7 +1972,7 @@ function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
           }
           aggregate(node, em.framework, category, method);
         } else {
-          const rec = siteFromCall(node, sf, relPath, snapshot, checker, program, rootReal, relPathOf, isScanned);
+          const rec = siteFromCall(node, sf, relPath, snapshot, checker, program, rootReal, relPathOf, isLoaded);
           if (rec) records.push(rec);
         }
       } else if (ts.isNewExpression(node)) {
@@ -2005,7 +2010,7 @@ function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
     program,
     checker,
     snapshot,
-    (sf) => isScanned(sf) && isProduction(relPathOf(sf.fileName)),
+    (sf) => isLoaded(sf) && isProduction(relPathOf(sf.fileName)),
     relPathOf,
   );
   repoConfig.test_files_skipped = skippedTests.size;
@@ -2055,18 +2060,21 @@ function runRetrieve(root, snapshot, filesArg, includeTests, listed) {
   };
 }
 
-// collectRepoConfig walks EVERY scanned source file (repo-scoped, so never
-// restricted by the incremental --files filter) for client CONSTRUCTIONS whose
-// config literal sets a timeout-ish field or names a function that puts a
-// timeout on every request, deduped to one `{type, fields, timeout_via}` entry
-// per distinct constructed type (both unioned across constructions of that
-// type; `timeout_via` is left off when empty). Returns the repo_config packet
-// the config lane consumes. A construction with neither is dropped; a run with
-// none yields an empty array.
-function collectRepoConfig(program, checker, snapshot, isScanned, relPathOf) {
-  const byType = new Map(); // type -> {fields: Set(names), via: Map(key -> location)}
+// collectRepoConfig walks EVERY repository file the program loaded
+// (repo-scoped, so never restricted by the incremental --files filter, and
+// with --file-list the imports of the listed files too) for client
+// CONSTRUCTIONS whose config literal sets a timeout-ish field or names a
+// function that puts a timeout on every request. Each such construction is
+// one `{type, fields, timeout_via, file, line}` entry, `file` and `line`
+// locating the construction (`timeout_via` is left off when empty); rvl folds
+// the entries of one type together before it judges a bound. Entries are in
+// type order, then in the order the program reads them. Returns the
+// repo_config packet the config lane consumes. A construction with neither is
+// dropped; a run with none yields an empty array.
+function collectRepoConfig(program, checker, snapshot, isLoaded, relPathOf) {
+  const constructions = [];
   for (const sf of program.getSourceFiles()) {
-    if (!isScanned(sf)) continue;
+    if (!isLoaded(sf)) continue;
     const visit = (node) => {
       let objArg = null;
       if (ts.isNewExpression(node)) {
@@ -2077,14 +2085,16 @@ function collectRepoConfig(program, checker, snapshot, isScanned, relPathOf) {
       if (objArg) {
         const fields = new Set();
         collectTimeoutFields(objArg, 0, fields);
-        const via = requestTimeoutVia(objArg, checker, isScanned, relPathOf);
+        const via = requestTimeoutVia(objArg, checker, isLoaded, relPathOf);
         if (fields.size > 0 || via.length > 0) {
           const type = constructedType(node, checker, program);
           if (type) {
-            const entry = byType.get(type) || { fields: new Set(), via: new Map() };
-            for (const f of fields) entry.fields.add(f);
-            for (const v of via) entry.via.set(`${v.symbol} ${v.file}:${v.line}`, v);
-            byType.set(type, entry);
+            const { line } = sf.getLineAndCharacterOfPosition(node.getStart());
+            const c = { type, fields: [...fields] };
+            if (via.length > 0) c.timeout_via = via;
+            c.file = relPathOf(sf.fileName);
+            c.line = line + 1;
+            constructions.push(c);
           }
         }
       }
@@ -2092,17 +2102,8 @@ function collectRepoConfig(program, checker, snapshot, isScanned, relPathOf) {
     };
     visit(sf);
   }
-  const constructions = [...byType.entries()]
-    .map(([type, { fields, via }]) => {
-      const c = { type, fields: [...fields] };
-      if (via.size > 0) {
-        c.timeout_via = [...via.entries()]
-          .sort(([a], [b]) => a.localeCompare(b))
-          .map(([, v]) => v);
-      }
-      return c;
-    })
-    .sort((a, b) => a.type.localeCompare(b.type));
+  // Array.prototype.sort is stable, so one type keeps the program's order.
+  constructions.sort((a, b) => a.type.localeCompare(b.type));
   return {
     packet_schema: PACKET_SCHEMA,
     kind: 'repo_config',
@@ -2202,7 +2203,7 @@ function constArgsOf(node, checker) {
   return out;
 }
 
-function siteFromCall(node, sf, relPath, snapshot, checker, program, rootReal, relPathOf, isScanned) {
+function siteFromCall(node, sf, relPath, snapshot, checker, program, rootReal, relPathOf, isLoaded) {
   const prop = node.expression; // PropertyAccessExpression
   const receiver = prop.expression;
   const method = prop.name.getText();
@@ -2321,7 +2322,7 @@ function siteFromCall(node, sf, relPath, snapshot, checker, program, rootReal, r
       checker,
       rootReal,
       relPathOf,
-      isScanned,
+      isLoaded,
     ),
     provenance: {
       client_type_resolved: resolved,
