@@ -205,9 +205,10 @@ fn an_incompletely_parsed_file_is_flagged_and_reused_like_any_entry() {
         &h_b,
         &[site("broken.c", 2, "posix.socket", "send")],
         &[],
+        &[],
     )
     .unwrap();
-    idx.put_with_deps(&clean, &h_c, &[], &[]).unwrap();
+    idx.put_with_deps(&clean, &h_c, &[], &[], &[]).unwrap();
 
     let files = [broken.clone(), clean.clone()];
     let plan = idx.plan_reload_with(&files, |_| true);
@@ -224,7 +225,7 @@ fn an_incompletely_parsed_file_is_flagged_and_reused_like_any_entry() {
     );
 
     // Re-recording the file as cleanly parsed clears the flag.
-    idx.put_with_deps(&broken, &h_b, &[], &[]).unwrap();
+    idx.put_with_deps(&broken, &h_b, &[], &[], &[]).unwrap();
     assert!(!idx.lookup(&broken, &h_b).unwrap().unwrap().parse_incomplete);
 }
 
@@ -259,7 +260,9 @@ fn an_entry_written_before_the_incomplete_flag_is_retrieved_again() {
     );
     // Elsewhere it holds no repository fingerprint, so it is retrieved too.
     assert_eq!(idx.plan_reload(&files).changed, files.to_vec());
-    assert!(!idx.lookup(&tu, &h).unwrap().unwrap().parse_incomplete);
+    // An older rvl wrote it, so the index was rebuilt rather than read.
+    assert!(idx.rebuilt_from_old_format());
+    assert!(idx.lookup(&tu, &h).unwrap().is_none());
 }
 
 // --- dependency (header -> TU) invalidation, an earlier change ---
@@ -278,6 +281,7 @@ fn an_entry_goes_stale_when_a_recorded_dependency_changes() {
         &h,
         &[site("main.c", 3, "libcurl.CURL", "f")],
         std::slice::from_ref(&header),
+        &[],
     )
     .unwrap();
 
@@ -297,7 +301,7 @@ fn an_entry_goes_stale_when_a_recorded_dependency_changes() {
     );
 
     // A deleted header is stale too: fail toward doing the work.
-    idx.put_with_deps(&tu, &h, &[], std::slice::from_ref(&header))
+    idx.put_with_deps(&tu, &h, &[], std::slice::from_ref(&header), &[])
         .unwrap();
     std::fs::remove_file(&header).unwrap();
     assert!(idx.lookup(&tu, &h).unwrap().is_none());
@@ -317,6 +321,7 @@ fn dependents_maps_a_header_to_the_files_that_recorded_it() {
         &hash_file(&a).unwrap(),
         &[],
         std::slice::from_ref(&shared),
+        &[],
     )
     .unwrap();
     idx.put_with_deps(
@@ -324,6 +329,7 @@ fn dependents_maps_a_header_to_the_files_that_recorded_it() {
         &hash_file(&b).unwrap(),
         &[],
         &[shared.clone(), only_b.clone()],
+        &[],
     )
     .unwrap();
     idx.put(&c, &hash_file(&c).unwrap(), &[]).unwrap();
@@ -485,4 +491,87 @@ fn a_stale_stamped_entry_is_planned_for_retrieval_and_a_put_heals_it() {
     let second = idx.plan_reload(std::slice::from_ref(&f));
     assert_eq!((second.unchanged.len(), second.changed.len()), (1, 0));
     assert_eq!(idx.len().unwrap(), 1, "healed in place, not duplicated");
+}
+
+// --- stored format and construction facts ---
+
+/// An index written by an older rvl holds entries and no format stamp. Its
+/// entry here has every field this build writes, so it would decode: it is
+/// rebuilt, not read, because of the stamp alone.
+#[test]
+fn an_index_in_the_older_stored_format_is_rebuilt_not_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("packets.redb");
+    let f = write(dir.path(), "lantern.ts", "export const x = 1;\n");
+    let h = hash_file(&f).unwrap();
+    put_raw_entry(
+        &path,
+        &f,
+        &serde_json::json!({
+            "hash": h,
+            "packet_schema": rvl_core::PACKET_SCHEMA,
+            "test_skipped": false,
+            "parse_incomplete": false,
+            "sites": [site("lantern.ts", 1, "wickkit.Client", "get")],
+            "deps": [],
+            "tree": null,
+            "constructions": [],
+        }),
+    );
+
+    let idx = PacketIndex::open(&path).unwrap();
+    assert!(idx.rebuilt_from_old_format(), "the rebuild is reported");
+    assert!(
+        idx.is_empty().unwrap(),
+        "nothing from the old index is read"
+    );
+    assert!(idx.lookup(&f, &h).unwrap().is_none());
+
+    idx.put(&f, &h, &[]).unwrap();
+    drop(idx);
+    let idx = PacketIndex::open(&path).unwrap();
+    assert!(!idx.rebuilt_from_old_format(), "rebuilt once");
+    assert!(idx.lookup(&f, &h).unwrap().is_some());
+}
+
+fn fact(file: &str, line: u32, field: &str) -> rvl_core::ConfigFact {
+    rvl_core::ConfigFact {
+        type_name: "wickkit.Client".into(),
+        fields: vec![field.into()],
+        file: file.into(),
+        line,
+        ..Default::default()
+    }
+}
+
+/// A file's construction facts are stored with its packets: re-indexing
+/// the file replaces them, and removing it drops them.
+#[test]
+fn reindexing_a_file_replaces_its_facts_and_removing_it_drops_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let idx = PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+    let f = write(dir.path(), "wicks.ts", "export const a = 1;\n");
+    let h = hash_file(&f).unwrap();
+    idx.put_with_deps(&f, &h, &[], &[], &[fact("wicks.ts", 3, "timeout")])
+        .unwrap();
+    let stored = idx.lookup(&f, &h).unwrap().unwrap().constructions;
+    assert_eq!(stored, vec![fact("wicks.ts", 3, "timeout")]);
+
+    std::fs::write(&f, "export const a = 2;\n").unwrap();
+    let h2 = hash_file(&f).unwrap();
+    idx.put_incomplete_with_deps(&f, &h2, &[], &[], &[fact("wicks.ts", 7, "deadline")])
+        .unwrap();
+    assert_eq!(
+        idx.lookup(&f, &h2).unwrap().unwrap().constructions,
+        vec![fact("wicks.ts", 7, "deadline")],
+        "the old facts are gone, not merged"
+    );
+    assert!(idx.lookup(&f, &h).unwrap().is_none());
+
+    std::fs::remove_file(&f).unwrap();
+    idx.remove(&f).unwrap();
+    assert!(
+        idx.is_empty().unwrap(),
+        "a removed file leaves nothing behind"
+    );
 }
