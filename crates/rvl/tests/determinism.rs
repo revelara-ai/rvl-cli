@@ -397,24 +397,35 @@ fn g7_repo_structure_scans_the_same_twice() {
 }
 
 /// Scan `lines` as given and again in reverse, and require one `--out`
-/// document: an aggregate finding names the same sites whatever order the
-/// stream carried them in. Returns the document and the human output.
+/// document and one human output, timing line aside: an aggregate finding
+/// names the same sites whatever order the stream carried them in. Returns
+/// the document and the human output.
 fn assert_order_free(fx: &mut Fixture, lines: &[String]) -> (serde_json::Value, String) {
     fx.retrieved(lines);
     let (given, given_doc) = fx.scan();
     let reversed: Vec<String> = lines.iter().rev().cloned().collect();
     fx.retrieved(&reversed);
-    let (_, reversed_doc) = fx.scan();
+    let (reversed, reversed_doc) = fx.scan();
     let stdout = String::from_utf8_lossy(&given.stdout).into_owned();
     assert!(
         VERDICT_CODES.contains(&given.status.code().unwrap_or(-1)),
         "the scan did not run:\n{stdout}\n{}",
         String::from_utf8_lossy(&given.stderr)
     );
+    assert_eq!(given.status.code(), reversed.status.code());
     assert!(
         given_doc == reversed_doc,
         "--out depends on the order of the stream's sites:\n{}",
         first_difference(&given_doc, &reversed_doc)
+    );
+    let (a, b) = (
+        without_timing(&stdout),
+        without_timing(&String::from_utf8_lossy(&reversed.stdout)),
+    );
+    assert!(
+        a == b,
+        "the human output depends on the order of the stream's sites:\n{}",
+        first_difference(a.as_bytes(), b.as_bytes())
     );
     (
         serde_json::from_slice(&given_doc).expect("--out is JSON"),
