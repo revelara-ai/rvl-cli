@@ -657,10 +657,12 @@ test('repo_config records timeout-ish constructions and skips no-timeout ones', 
   // its fields never include an empty/no-timeout marker.
   assert.ok(pool.length >= 1, 'a recorded construction always carries >=1 field');
 
-  // Each construction is exactly {type, fields}.
+  // Each construction is {type, fields} and where it is.
   for (const c of cfg.constructions) {
     assert.strictEqual(typeof c.type, 'string');
     assert.ok(Array.isArray(c.fields) && c.fields.length >= 1);
+    assert.ok(c.file.startsWith('src/'), c.file);
+    assert.ok(Number.isInteger(c.line) && c.line >= 1, String(c.line));
   }
 });
 
@@ -1104,7 +1106,7 @@ test('a bare checkout with a resolvable import scans; site keys stay unique', ()
       JSON.stringify(sites.map((s) => [s.client_type, s.func, s.receiver])),
     );
     assert.deepStrictEqual(cfg.constructions, [
-      { type: 'pg.Pool', fields: ['connectionTimeoutMillis'] },
+      { type: 'pg.Pool', fields: ['connectionTimeoutMillis'], file: 'src/db.ts', line: 2 },
     ]);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
@@ -1670,26 +1672,30 @@ const CLIENT_HEAD = 'import createClient from "apiwire";\nconst SHELF_MS = 12_00
 const CLIENT_TAIL = 'export const api = createClient<{}>({ baseUrl: "/api", fetch: shelfFetch });\n';
 
 test('a client whose fetch function times out each request records a timeout', () => {
-  for (const [form, fn, line] of [
+  for (const [form, fn, line, at] of [
     [
       'function declaration',
       'function shelfFetch(input: Request): Promise<Response> {\n  return fetch(input, { signal: AbortSignal.timeout(SHELF_MS) });\n}\n',
       3,
+      6,
     ],
     [
       'const arrow function',
       'const shelfFetch = (input: Request) =>\n  fetch(input, { signal: AbortSignal.timeout(SHELF_MS) });\n',
       3,
+      5,
     ],
     [
       'AbortSignal.any',
       'const shelfFetch = async (input: Request, init?: RequestInit) => {\n  const signal = AbortSignal.any([init?.signal, AbortSignal.timeout(SHELF_MS)]);\n  return fetch(input, { ...init, signal });\n};\n',
       3,
+      7,
     ],
     [
       'AbortSignal.any written inline',
       'const shelfFetch = function (input: Request, init: RequestInit) {\n  return fetch(input, { ...init, signal: AbortSignal.any([init.signal!, AbortSignal.timeout(SHELF_MS)]) });\n};\n',
       3,
+      6,
     ],
   ]) {
     const got = customFetchConstructions(CLIENT_HEAD + fn + CLIENT_TAIL);
@@ -1700,6 +1706,8 @@ test('a client whose fetch function times out each request records a timeout', (
           type: 'apiwire.Client',
           fields: [],
           timeout_via: [{ file: 'src/client.ts', line, symbol: 'fetch' }],
+          file: 'src/client.ts',
+          line: at,
         },
       ],
       form,
@@ -1724,5 +1732,107 @@ test('a fetch function that passes no timeout signal records no timeout', () => 
   ]) {
     const got = customFetchConstructions(CLIENT_HEAD + fn + CLIENT_TAIL);
     assert.deepStrictEqual(got, [], form);
+  }
+});
+
+// ---- One construction fact per construction, with its file and line --------
+
+// An invented repository with a stub client package and the given source
+// files ({ 'src/a.ts': '...' }), removed by the caller.
+function constructionRepo(files) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tsx-ctor-'));
+  const pkg = path.join(dir, 'node_modules', 'quillwire');
+  fs.mkdirSync(pkg, { recursive: true });
+  fs.writeFileSync(
+    path.join(pkg, 'package.json'),
+    JSON.stringify({ name: 'quillwire', version: '3.1.0', types: 'index.d.ts' }),
+  );
+  fs.writeFileSync(
+    path.join(pkg, 'index.d.ts'),
+    [
+      'export type Fetcher = (input: Request, init?: RequestInit) => Promise<Response>;',
+      'export interface ClientOptions { baseUrl?: string; fetch?: Fetcher; requestTimeout?: number; }',
+      'export interface Client { GET(path: string): Promise<unknown>; }',
+      'export default function createClient(options?: ClientOptions): Client;',
+      '',
+    ].join('\n'),
+  );
+  fs.writeFileSync(
+    path.join(dir, 'package.json'),
+    JSON.stringify({ name: 'larkspur-app', dependencies: { quillwire: '3.1.0' } }),
+  );
+  for (const [rel, src] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(dir, rel)), { recursive: true });
+    fs.writeFileSync(path.join(dir, rel), src);
+  }
+  return dir;
+}
+
+const BOUNDED_FETCH_FILES = {
+  'src/clients.ts':
+    'const LARK_MS = 7_500;\n' +
+    'export function larkFetch(input: Request): Promise<Response> {\n' +
+    '  return fetch(input, { signal: AbortSignal.timeout(LARK_MS) });\n' +
+    '}\n',
+  'src/handler.ts':
+    'import createClient from "quillwire";\n' +
+    'import { larkFetch } from "./clients";\n' +
+    'export const lark = createClient({ baseUrl: "/lark", fetch: larkFetch });\n' +
+    'export async function listNests() {\n' +
+    '  return lark.GET("/nests");\n' +
+    '}\n',
+};
+
+test('a listed file keeps the timeout of a fetch function from an unlisted import', () => {
+  const dir = constructionRepo(BOUNDED_FETCH_FILES);
+  const want = {
+    type: 'quillwire.Client',
+    fields: [],
+    timeout_via: [{ file: 'src/clients.ts', line: 2, symbol: 'fetch' }],
+    file: 'src/handler.ts',
+    line: 3,
+  };
+  const handlerFacts = (listedFiles) => {
+    const list = writeFileList(listedFiles);
+    try {
+      const { sites, cfg } = retrieveFrom(dir, '--file-list', list.file);
+      // Sites are still emitted for the listed files only.
+      for (const s of sites) assert.ok(listedFiles.includes(s.file_path), s.file_path);
+      return cfg.constructions.filter((c) => c.file === 'src/handler.ts');
+    } finally {
+      fs.rmSync(list.dir, { recursive: true, force: true });
+    }
+  };
+  try {
+    const narrowed = handlerFacts(['src/handler.ts']);
+    assert.deepStrictEqual(narrowed, [want]);
+    assert.deepStrictEqual(handlerFacts(['src/handler.ts', 'src/clients.ts']), narrowed);
+    // And the same as a run over the whole tree.
+    const { cfg } = retrieveFrom(dir);
+    assert.deepStrictEqual(cfg.constructions, [want]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('two constructions of one type in two files are two facts', () => {
+  const dir = constructionRepo({
+    'src/nests.ts':
+      'import createClient from "quillwire";\n' +
+      '\n' +
+      'export const nests = createClient({ requestTimeout: 4_000 });\n',
+    'src/perches.ts':
+      'import createClient from "quillwire";\n' +
+      'export const perches = createClient({ baseUrl: "/perches", requestTimeout: 9_000 });\n',
+  });
+  try {
+    const { cfg } = retrieveFrom(dir);
+    const byFile = [...cfg.constructions].sort((a, b) => a.file.localeCompare(b.file));
+    assert.deepStrictEqual(byFile, [
+      { type: 'quillwire.Client', fields: ['requestTimeout'], file: 'src/nests.ts', line: 3 },
+      { type: 'quillwire.Client', fields: ['requestTimeout'], file: 'src/perches.ts', line: 2 },
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
