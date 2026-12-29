@@ -23,6 +23,7 @@ import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.stream.Stream;
 
@@ -349,12 +350,185 @@ class JavaIndexTest {
 
         unsizedConstructions();
         deepExpressions(all);
+        narrowRuns();
 
         if (failures > 0) {
             System.err.println(failures + " assertion(s) FAILED");
             System.exit(1);
         }
         System.out.println("javaindex tests OK (" + sites.size() + " sites)");
+    }
+
+    // --- --narrow: only the changed files are parsed, and javac loads the
+    // classes they use from the source roots of the file list. Two roots:
+    // the changed file uses an enum constant built in the other root, and a
+    // client it builds itself. ---
+
+    static final String NARROW = "testdata/fixture_narrow";
+    static final String FIRING = "kiln/src/main/java/net/thistlecove/kiln/Firing.java";
+    static final String DAMPER = "kiln/src/main/java/net/thistlecove/kiln/Damper.java";
+    static final String FURNACE = "glaze/src/main/java/net/thistlecove/glaze/Furnace.java";
+
+    static void narrowRuns() throws Exception {
+        List<String> every = List.of(DAMPER, FIRING, FURNACE);
+        List<Map<String, Object>> whole = listedRetrieve(every);
+        List<Map<String, Object>> wholeSites = sitesOf(whole, FIRING);
+
+        // Without --narrow: a whole-list run cites each construction where
+        // it is, and the walk and a --files run agree with it.
+        Map<String, Object> stoke = byFunc(wholeSites, "stoke");
+        check(stoke != null && constructedAt(stoke, FURNACE, "EMBER"),
+                "the enum-constant receiver cites its construction in the other root, got "
+                        + (stoke == null ? siteKeys(wholeSites)
+                                : stoke.get("client_construction")));
+        Map<String, Object> send = byFunc(wholeSites, "send");
+        check(send != null && constructedAt(send, FIRING, "bellows"),
+                "the field receiver cites its construction in the changed file, got "
+                        + (send == null ? siteKeys(wholeSites) : send.get("client_construction")));
+        List<String> walked = siteDiff(wholeSites,
+                sitesOf(tryRetrieve("--retrieve", "--root", NARROW, "--name", "nw"), FIRING));
+        check(walked.isEmpty(), "a whole-list run and the walk agree: " + walked);
+        List<String> filesOnly = siteDiff(wholeSites,
+                sitesOf(listedRetrieve(every, "--files", FIRING), FIRING));
+        check(filesOnly.isEmpty(), "--files without --narrow agrees with a whole-list run: "
+                + filesOnly);
+
+        // Parity: --narrow emits the changed file's sites field for field.
+        List<Map<String, Object>> narrow = listedRetrieve(every, "--files", FIRING, "--narrow");
+        List<String> diff = siteDiff(wholeSites, sitesOf(narrow, FIRING));
+        check(!wholeSites.isEmpty() && diff.isEmpty(),
+                "--narrow emits the whole-list run's sites for the changed file: " + diff);
+        for (Map<String, Object> rec : narrow) {
+            check(rec.containsKey("kind") || FIRING.equals(rec.get("file_path")),
+                    "--narrow emits only the changed file, got " + rec.get("file_path"));
+        }
+
+        // One construction fact per construction, each with its file and
+        // line. --narrow has the facts of the units it parsed.
+        List<?> wholeFacts = factsOf(whole);
+        check(factAt(wholeFacts, "java.net.http.HttpClient", FIRING, 4)
+                        && factAt(wholeFacts, "java.net.http.HttpClient", DAMPER, 5),
+                "two HttpClient constructions in two files are two facts, got " + wholeFacts);
+        List<?> narrowFacts = factsOf(narrow);
+        check(factAt(narrowFacts, "java.net.http.HttpClient", FIRING, 4),
+                "--narrow has the changed file's fact, got " + narrowFacts);
+
+        // Planted fault: with the other root's file left off the list, javac
+        // cannot load the enum, and the comparison names the lost site.
+        List<String> lost = siteDiff(wholeSites,
+                sitesOf(listedRetrieve(List.of(DAMPER, FIRING), "--files", FIRING, "--narrow"),
+                        FIRING));
+        boolean named = false;
+        for (String d : lost) {
+            named |= d.contains(":stoke");
+        }
+        check(named, "with the enum's file not loaded, the comparison names the stoke site, got "
+                + lost);
+    }
+
+    // listedRetrieve runs the helper over NARROW with `listed` as its
+    // --file-list, plus `extra`.
+    static List<Map<String, Object>> listedRetrieve(List<String> listed, String... extra)
+            throws Exception {
+        Path list = Files.createTempFile("javaindex-list", "");
+        try {
+            Files.write(list,
+                    (String.join("\0", listed) + "\0").getBytes(StandardCharsets.UTF_8));
+            List<String> args = new ArrayList<>(List.of("--retrieve", "--root", NARROW,
+                    "--name", "nw", "--file-list", list.toString()));
+            args.addAll(java.util.Arrays.asList(extra));
+            return tryRetrieve(args.toArray(new String[0]));
+        } finally {
+            Files.deleteIfExists(list);
+        }
+    }
+
+    // sitesOf is a run's site records from one file, in output order.
+    static List<Map<String, Object>> sitesOf(List<Map<String, Object>> records, String file) {
+        List<Map<String, Object>> out = new ArrayList<>();
+        for (Map<String, Object> rec : records) {
+            if (!rec.containsKey("kind") && file.equals(rec.get("file_path"))) {
+                out.add(rec);
+            }
+        }
+        return out;
+    }
+
+    static Map<String, Object> byFunc(List<Map<String, Object>> sites, String func) {
+        for (Map<String, Object> s : sites) {
+            if (func.equals(s.get("func"))) {
+                return s;
+            }
+        }
+        return null;
+    }
+
+    static boolean constructedAt(Map<String, Object> site, String file, String symbol) {
+        List<?> ctors = (List<?>) site.get("client_construction");
+        if (ctors == null || ctors.isEmpty()) {
+            return false;
+        }
+        Map<?, ?> c = (Map<?, ?>) ctors.get(0);
+        return file.equals(c.get("file")) && symbol.equals(c.get("symbol"));
+    }
+
+    // siteDiff names each way `got` is not `want`: a site on one side only,
+    // a field that differs, or the order. Empty when they are equal.
+    static List<String> siteDiff(List<Map<String, Object>> want, List<Map<String, Object>> got) {
+        Map<String, Map<String, Object>> w = new LinkedHashMap<>();
+        for (Map<String, Object> s : want) {
+            w.put((String) s.get("site_key"), s);
+        }
+        Map<String, Map<String, Object>> g = new LinkedHashMap<>();
+        for (Map<String, Object> s : got) {
+            g.put((String) s.get("site_key"), s);
+        }
+        List<String> out = new ArrayList<>();
+        for (Map.Entry<String, Map<String, Object>> e : w.entrySet()) {
+            Map<String, Object> other = g.get(e.getKey());
+            if (other == null) {
+                out.add("missing site " + e.getKey());
+                continue;
+            }
+            Set<String> fields = new java.util.TreeSet<>(e.getValue().keySet());
+            fields.addAll(other.keySet());
+            for (String f : fields) {
+                if (!Objects.equals(e.getValue().get(f), other.get(f))) {
+                    out.add(e.getKey() + ": " + f + " is " + other.get(f) + ", want "
+                            + e.getValue().get(f));
+                }
+            }
+        }
+        for (String k : g.keySet()) {
+            if (!w.containsKey(k)) {
+                out.add("extra site " + k);
+            }
+        }
+        if (out.isEmpty() && !new ArrayList<>(w.keySet()).equals(new ArrayList<>(g.keySet()))) {
+            out.add("site order is " + g.keySet() + ", want " + w.keySet());
+        }
+        return out;
+    }
+
+    // factsOf is the constructions of a run's repo_config record.
+    static List<?> factsOf(List<Map<String, Object>> records) {
+        for (Map<String, Object> rec : records) {
+            if ("repo_config".equals(rec.get("kind"))) {
+                return (List<?>) rec.get("constructions");
+            }
+        }
+        return new ArrayList<>();
+    }
+
+    static boolean factAt(List<?> facts, String type, String file, long line) {
+        for (Object o : facts) {
+            Map<?, ?> c = (Map<?, ?>) o;
+            if (type.equals(c.get("type")) && file.equals(c.get("file"))
+                    && Long.valueOf(line).equals(c.get("line"))) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // --- unsized constructions: pools and caches ride the same stream, one
