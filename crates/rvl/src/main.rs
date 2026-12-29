@@ -973,15 +973,13 @@ fn short_client_type(client_type: &str) -> String {
 /// judgment layer — so they default to empty and the ladder degrades to
 /// severity + coverage until that data flows.
 ///
-/// `root` is the scanned repository, whose lockfiles give the version a
-/// per-version default is applied at. They are read once, and only when a
-/// spec measures its default per version.
+/// `locked` gives the version of the scanned repository a per-version
+/// default is applied at, the same lookup the verdicts were judged with.
 fn triage_to_findings(
     items: &[rvl_triage::TriagedItem],
     specs: Option<&rvl_spec::SpecCache>,
-    root: Option<&std::path::Path>,
+    locked: &Locked,
 ) -> Vec<render::Finding> {
-    let locked = std::cell::OnceCell::new();
     items
         .iter()
         .map(|it| {
@@ -1027,8 +1025,7 @@ fn triage_to_findings(
                                 .find_map(|t| c.api(&(t.clone(), ck.method.clone())))
                         }),
                         it.sites.first().or(it.example_sites.first()),
-                        root,
-                        &locked,
+                        locked,
                     ),
                 ),
                 disposition: it.disposition.clone(),
@@ -1054,6 +1051,42 @@ fn triage_to_findings(
         .collect()
 }
 
+/// The versions the scanned repository locks, read from its lockfiles at
+/// most once per scan, and only when a spec measures its default per version.
+struct Locked<'a> {
+    root: Option<&'a std::path::Path>,
+    versions: std::cell::OnceCell<rvl_config::locked_versions::LockedVersions>,
+}
+
+impl<'a> Locked<'a> {
+    fn new(root: Option<&'a std::path::Path>) -> Self {
+        Locked {
+            root,
+            versions: std::cell::OnceCell::new(),
+        }
+    }
+
+    /// The default of `spec` at the version the repository locks for the
+    /// language of `site`, a source file. Both the verdict and the finding
+    /// text read it, so they cannot disagree. `None` when the spec measures
+    /// its default for no version.
+    fn default_for(
+        &self,
+        spec: &rvl_spec::ApiSpec,
+        site: &str,
+    ) -> Option<rvl_spec::VersionedDefault> {
+        use rvl_config::locked_versions::{Ecosystem, LockedVersions};
+        let ecosystem = Ecosystem::of_path(site);
+        spec.default_for(|package| match (ecosystem, self.root) {
+            (Some(eco), Some(root)) => self
+                .versions
+                .get_or_init(|| LockedVersions::read(root))
+                .get(eco, package),
+            _ => rvl_spec::LockedVersion::Unknown,
+        })
+    }
+}
+
 /// What the finding of a class may say about the library's own default.
 ///
 /// A spec that measures its default per package version is applied only at
@@ -1064,22 +1097,13 @@ fn triage_to_findings(
 fn library_default(
     spec: Option<&rvl_spec::ApiSpec>,
     site: Option<&String>,
-    root: Option<&std::path::Path>,
-    locked: &std::cell::OnceCell<rvl_config::locked_versions::LockedVersions>,
+    locked: &Locked,
 ) -> render::LibraryDefault {
-    use rvl_config::locked_versions::{Ecosystem, LockedVersions};
-    use rvl_spec::{LockedVersion, VersionedDefault};
+    use rvl_spec::VersionedDefault;
     let Some(spec) = spec else {
         return rvl_spec::DefaultBound::Unknown.into();
     };
-    let ecosystem = site.and_then(|s| Ecosystem::of_path(s));
-    let versioned = spec.default_for(|package| match (ecosystem, root) {
-        (Some(eco), Some(root)) => locked
-            .get_or_init(|| LockedVersions::read(root))
-            .get(eco, package),
-        _ => LockedVersion::Unknown,
-    });
-    match versioned {
+    match locked.default_for(spec, site.map_or("", String::as_str)) {
         None => spec.default_bound.into(),
         Some(VersionedDefault::Measured { bound, .. }) => bound.into(),
         Some(VersionedDefault::NotMeasured { package, locked }) => {
@@ -3878,13 +3902,15 @@ fn resolve_findings(
     judgments: Option<&std::path::Path>,
     tiers: TierFilter,
     repo_root: Option<&std::path::Path>,
+    // The repository's locked versions, shared with the rendering.
+    locked: &Locked,
     verbose: bool,
     progress: &indicatif::ProgressBar,
 ) -> anyhow::Result<ResolvedScan> {
     let (sites, repo_cfg, skipped) = rvl_core::parse_stream(stream);
     findings_from_sites(
-        store, keyset, sites, &repo_cfg, skipped, specs_file, judgments, tiers, repo_root, verbose,
-        None, progress,
+        store, keyset, sites, &repo_cfg, skipped, specs_file, judgments, tiers, repo_root, locked,
+        verbose, None, progress,
     )
 }
 
@@ -4084,6 +4110,9 @@ fn findings_from_sites(
     judgments: Option<&std::path::Path>,
     tier_filter: TierFilter,
     repo_root: Option<&std::path::Path>,
+    // The repository's locked versions: a call the library bounds by default
+    // at the locked version is bounded.
+    locked: &Locked,
     verbose: bool,
     // The lines a change-scoped scan's change adds, for the construction
     // rules gated on what a change introduces. None outside such a scan.
@@ -4338,7 +4367,9 @@ fn findings_from_sites(
     }
     let served = cache.served_bound(repo_cfg);
     let client = cache.client_bound_by_family(repo_cfg);
-    let findings = rvl_propagate::propagate_all(&sites, &cache, &served, &client);
+    let findings = rvl_propagate::propagate_all(&sites, &cache, &served, &client, &|spec, file| {
+        locked.default_for(spec, file)
+    });
     let server = ServerLane {
         findings: rvl_propagate::server_entry::evaluate(&server_sites, &cache),
         routes: rvl_propagate::probe_handler::route_handlers(&server_sites, &sites),
@@ -4663,7 +4694,7 @@ mod construction_gate_tests {
         triage_to_findings(
             &construction_items(sites, &specs, added, root),
             Some(&specs),
-            root,
+            &Locked::new(root),
         )
     }
 
@@ -5188,6 +5219,7 @@ fn run_scan(
         // lane that did not run. An explicit `--specs-file` that fails to
         // load stays an error; the user asked for those specs.
         progress::step(&progress, "Resolving findings");
+        let locked = Locked::new(Some(path));
         let loaded = match resolve_findings(
             store,
             keyset,
@@ -5196,6 +5228,7 @@ fn run_scan(
             judgments,
             tiers,
             Some(path),
+            &locked,
             true,
             &progress,
         ) {
@@ -5223,6 +5256,7 @@ fn run_scan(
             &[],
             &[],
             specs,
+            &locked,
             loaded.as_ref().map(|(_, r)| r),
             &structure.ladder,
             &structure.rows,
@@ -5270,6 +5304,7 @@ fn run_scan(
         progress.suspend(|| seed_packet_index(index_dir, path, tree, &stream));
     }
     progress::step(&progress, "Resolving findings");
+    let locked = Locked::new(Some(path));
     let (findings, mut items, sites, specs, server, empty_api_corpus, judgments, protective, rules) =
         resolve_findings(
             store,
@@ -5279,6 +5314,7 @@ fn run_scan(
             judgments,
             tiers,
             Some(path),
+            &locked,
             true,
             &progress,
         )?;
@@ -5325,6 +5361,7 @@ fn run_scan(
         &sites,
         &protective,
         Some(&specs),
+        &locked,
         Some(&rules),
         &structure,
         &structure_rows,
@@ -5508,6 +5545,8 @@ fn render_scan_output(
     // with no explicit bound, and only the spec knows that.
     // `None` only on the content-only path when no spec cache is loadable.
     specs: Option<&rvl_spec::SpecCache>,
+    // The repository's locked versions the propagation judged with.
+    locked: &Locked,
     // The rules versions for `--out`; `None` exactly when `specs` is.
     rules: Option<&out_doc::OutRules>,
     structure: &[render::Finding],
@@ -5645,7 +5684,7 @@ fn render_scan_output(
             coverage.abstain_other += 1;
         }
     }
-    let mut ladder_findings = triage_to_findings(items, specs, Some(path));
+    let mut ladder_findings = triage_to_findings(items, specs, locked);
     // Repo-structure lane findings join the ladder (always Advisory) and the
     // persisted last-scan state, so explain/suppress resolve their ids too.
     ladder_findings.extend(structure.iter().cloned());
@@ -7426,6 +7465,7 @@ fn run_scan_incremental(
         _ => None,
     };
     progress::step(&progress, "Resolving findings");
+    let locked = Locked::new(Some(path));
     let (findings, mut items, sites, specs, server, empty_api_corpus, judgments, protective, rules) =
         findings_from_sites(
             store,
@@ -7437,6 +7477,7 @@ fn run_scan_incremental(
             judgments,
             tiers,
             Some(path),
+            &locked,
             true,
             added.as_ref(),
             &progress,
@@ -7577,6 +7618,7 @@ fn run_scan_incremental(
         &sites,
         &protective,
         Some(&specs),
+        &locked,
         Some(&rules),
         &structure,
         &structure_rows,
@@ -7664,6 +7706,7 @@ fn run_explain(
         false,
         &budget::Limits::resolve(path, None, None, None),
     )?;
+    let locked = Locked::new(Some(path));
     let (_findings, mut items, _sites, specs, server, ..) = resolve_findings(
         store,
         keyset,
@@ -7672,6 +7715,7 @@ fn run_explain(
         judgments,
         tiers,
         Some(path),
+        &locked,
         false,
         &indicatif::ProgressBar::hidden(),
     )?;
@@ -7680,7 +7724,7 @@ fn run_explain(
     if retrieved.is_none() {
         items.extend(content_items(path, None).0);
     }
-    let mut ladder_findings = triage_to_findings(&items, Some(&specs), Some(path));
+    let mut ladder_findings = triage_to_findings(&items, Some(&specs), &locked);
     ladder_findings.extend(resolve_structure_findings(retrieved, &stream.text, path));
     // Config-lane ids resolve here too: the fresh scan mirrors what the
     // ladder printed, config rows included.
@@ -7741,6 +7785,7 @@ fn run_suppress(
                     false,
                     &budget::Limits::resolve(scan_path, None, None, None),
                 )?;
+                let locked = Locked::new(Some(scan_path));
                 let (_findings, mut items, _sites, specs, server, ..) = resolve_findings(
                     store,
                     keyset,
@@ -7749,6 +7794,7 @@ fn run_suppress(
                     judgments,
                     tiers,
                     Some(scan_path),
+                    &locked,
                     false,
                     &indicatif::ProgressBar::hidden(),
                 )?;
@@ -7756,7 +7802,7 @@ fn run_suppress(
                 if retrieved.is_none() {
                     items.extend(content_items(scan_path, None).0);
                 }
-                let mut ladder_findings = triage_to_findings(&items, Some(&specs), Some(scan_path));
+                let mut ladder_findings = triage_to_findings(&items, Some(&specs), &locked);
                 ladder_findings.extend(resolve_structure_findings(
                     retrieved,
                     &stream.text,
@@ -7849,6 +7895,7 @@ fn run_report(
         // Server-entry sites were partitioned out of `sites` inside the
         // pipeline: they are control-level spec questions, never candidates
         // for the shape-only API-surface report.
+        let locked = Locked::new(Some(path));
         let (findings, _items, sites, ..) = findings_from_sites(
             store,
             keyset,
@@ -7859,6 +7906,7 @@ fn run_report(
             None,
             tiers,
             Some(path),
+            &locked,
             false,
             None,
             &indicatif::ProgressBar::hidden(),
@@ -7873,6 +7921,7 @@ fn run_report(
             false,
             &budget::Limits::resolve(path, None, None, None),
         )?;
+        let locked = Locked::new(Some(path));
         let (findings, _items, sites, ..) = resolve_findings(
             store,
             keyset,
@@ -7881,6 +7930,7 @@ fn run_report(
             None,
             tiers,
             Some(path),
+            &locked,
             false,
             &indicatif::ProgressBar::hidden(),
         )?;
@@ -10416,7 +10466,7 @@ mod tests {
         triage_to_findings(
             &rvl_triage::triage(&sites, &verdicts, judgments),
             None,
-            None,
+            &Locked::new(None),
         )
     }
 
@@ -10442,7 +10492,7 @@ mod tests {
             "no bound anywhere and the search was complete".to_string(),
         )];
         let items = rvl_triage::triage(&sites, &verdicts, &[]);
-        let findings = triage_to_findings(&items, specs, None);
+        let findings = triage_to_findings(&items, specs, &Locked::new(None));
         assert_eq!(findings.len(), 1);
         findings[0].description.clone()
     }
@@ -10543,7 +10593,7 @@ mod tests {
             "no bound anywhere and the search was complete".to_string(),
         )];
         let items = rvl_triage::triage(&sites, &verdicts, &[]);
-        let findings = triage_to_findings(&items, Some(&specs), Some(dir.path()));
+        let findings = triage_to_findings(&items, Some(&specs), &Locked::new(Some(dir.path())));
         assert_eq!(findings.len(), 1);
         findings[0].description.clone()
     }
@@ -10756,6 +10806,7 @@ mod tests {
             &specs,
             &rvl_spec::ServedBound::None,
             &std::collections::HashMap::new(),
+            &|_, _| None,
         );
         let verdicts: Vec<_> = sites
             .iter()
@@ -10763,7 +10814,7 @@ mod tests {
             .map(|(s, f)| (s.site_key(), f.verdict, f.reason.clone()))
             .collect();
         let items = rvl_triage::triage(&sites, &verdicts, &[]);
-        let rows: Vec<String> = triage_to_findings(&items, Some(&specs), None)
+        let rows: Vec<String> = triage_to_findings(&items, Some(&specs), &Locked::new(None))
             .into_iter()
             .map(|f| f.description)
             .collect();

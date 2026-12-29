@@ -359,7 +359,8 @@ pub struct ApiSpec {
     /// When it carries an entry, [`ApiSpec::default_bound`] is not read: see
     /// [`ApiSpec::default_for`]. Empty, which schema 2 serves by omitting the
     /// key, means not measured for any version; a schema 1 cache never
-    /// carries it.
+    /// carries it. Unlike [`ApiSpec::default_bound`], a bound in seconds at
+    /// the locked version bounds a call nothing else bounds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub default_bounds: Vec<VersionedDefaultBound>,
     /// Whether blocking here is the POINT of the call.

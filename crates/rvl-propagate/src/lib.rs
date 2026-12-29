@@ -10,9 +10,14 @@
 use rvl_core::{ConstArg, CtxEvidence, Site, Snippet, Verdict};
 use rvl_spec::{
     spec_gate, ApiSpec, Bounds, CapacityArg, ConfigSpec, DefaultBound, Family, Mechanism, Scope,
-    ServedBound, SpecCache,
+    ServedBound, SpecCache, VersionedDefault,
 };
 use std::collections::HashMap;
+
+/// The library's default for an API at the version the repository locks for
+/// a source file: [`ApiSpec::default_for`] read against the repository's
+/// lockfiles. `None` when the spec measures its default for no version.
+pub type LockedDefault<'a> = &'a dyn Fn(&ApiSpec, &str) -> Option<VersionedDefault>;
 
 pub mod probe_handler;
 pub mod server_entry;
@@ -732,8 +737,9 @@ pub fn propagate(
     // only by its OWN family's bound, so one client's timeout can
     // never mask another family's unbounded calls.
     client: &HashMap<Family, ServedBound>,
+    locked_default: LockedDefault,
 ) -> Finding {
-    let finding = judge(site, specs, served, client);
+    let finding = judge(site, specs, served, client, locked_default);
     // The capacity precondition is read AFTER the judgment, and only over a
     // site the judgment decided from evidence. A verdict the gates forced
     // (no spec, non-blocking, wrong site kind, low confidence) never reached
@@ -773,6 +779,7 @@ fn judge(
     specs: &SpecCache,
     served: &ServedBound,
     client: &HashMap<Family, ServedBound>,
+    locked_default: LockedDefault,
 ) -> Finding {
     let id = site.id();
     // Site kinds with their OWN lane are never a client-call question: a
@@ -1252,6 +1259,21 @@ fn judge(
             reason: "no bound found and the search was truncated".into(),
         };
     }
+    // Nothing in the repository bounds the call, so the library's own default
+    // does, when one was measured at the version the repository locks. A
+    // default of another version, or none, decides nothing.
+    if let Some(VersionedDefault::Measured {
+        package,
+        version,
+        bound: DefaultBound::Seconds { seconds, .. },
+    }) = locked_default(spec, &site.file_path)
+    {
+        return Finding {
+            site_id: id,
+            verdict: Verdict::Satisfies,
+            reason: format!("library default bounds the call ({seconds}s at {package} {version})"),
+        };
+    }
     Finding {
         site_id: id,
         verdict: Verdict::Violates,
@@ -1268,10 +1290,11 @@ pub fn propagate_all(
     specs: &SpecCache,
     served: &ServedBound,
     client: &HashMap<Family, ServedBound>,
+    locked_default: LockedDefault,
 ) -> Vec<Finding> {
     sites
         .iter()
-        .map(|s| propagate(s, specs, served, client))
+        .map(|s| propagate(s, specs, served, client, locked_default))
         .collect()
 }
 
@@ -1284,6 +1307,17 @@ mod tests {
         ScopeSpec, SpecFile,
     };
     use std::collections::HashMap;
+
+    /// [`super::propagate`] in a repository whose lockfiles name no version
+    /// any spec measured.
+    fn propagate(
+        site: &Site,
+        specs: &SpecCache,
+        served: &ServedBound,
+        client: &HashMap<Family, ServedBound>,
+    ) -> Finding {
+        super::propagate(site, specs, served, client, &|_, _| None)
+    }
 
     fn cache(bounded_by: Vec<Mechanism>, configs: Vec<ConfigSpec>) -> SpecCache {
         cache_with_sentinels(bounded_by, configs, vec![])
@@ -3708,5 +3742,71 @@ mod tests {
             &HashMap::new(),
         );
         assert_eq!(f.verdict, Verdict::Abstain);
+    }
+
+    // --- the library's default at the locked version ---
+
+    /// `db.Pool.Query` with its default measured at example-db 2.4.1 as
+    /// `bound`, a JSON default bound.
+    fn measured_cache(bound: &str) -> SpecCache {
+        SpecCache::load(&format!(
+            r#"{{"apis":[{{"type":"db.Pool","method":"Query","blocking":"yes",
+                 "bounded_by":["call_arg"],"confidence":0.9,"unbounded_sentinels":["None"],
+                 "default_bounds":[{{"package":"example-db","version":"2.4.1",{bound}}}]}}],
+               "configs":[]}}"#
+        ))
+        .unwrap()
+    }
+
+    /// The judge in a repository that locks example-db at `version`.
+    fn judged_at(site: &Site, specs: &SpecCache, version: &str) -> Finding {
+        let locked = |spec: &ApiSpec, _: &str| {
+            spec.default_for(|_| rvl_spec::LockedVersion::One(version.into()))
+        };
+        super::propagate(site, specs, &ServedBound::None, &HashMap::new(), &locked)
+    }
+
+    const SECONDS_30: &str = r#""kind":"seconds","seconds":30"#;
+
+    #[test]
+    fn a_default_measured_at_the_locked_version_bounds_the_call() {
+        let f = judged_at(&site(), &measured_cache(SECONDS_30), "2.4.1");
+        assert_eq!(f.verdict, Verdict::Satisfies, "{}", f.reason);
+        assert_eq!(
+            f.reason,
+            "library default bounds the call (30s at example-db 2.4.1)"
+        );
+    }
+
+    #[test]
+    fn a_default_measured_as_none_still_violates() {
+        let f = judged_at(&site(), &measured_cache(r#""kind":"none""#), "2.4.1");
+        assert_eq!(f.verdict, Verdict::Violates);
+        assert_eq!(f.reason, "no bound anywhere and the search was complete");
+    }
+
+    #[test]
+    fn a_default_of_another_version_decides_nothing() {
+        let f = judged_at(&site(), &measured_cache(SECONDS_30), "2.5.0");
+        assert_eq!(f.verdict, Verdict::Violates);
+        assert_eq!(f.reason, "no bound anywhere and the search was complete");
+    }
+
+    #[test]
+    fn an_unbounded_sentinel_beats_the_locked_default() {
+        let f = judged_at(&sentinel_site(), &measured_cache(SECONDS_30), "2.4.1");
+        assert_eq!(f.verdict, Verdict::Violates, "{}", f.reason);
+        assert!(f.reason.contains("sentinel"), "{}", f.reason);
+    }
+
+    #[test]
+    fn a_truncated_search_abstains_whatever_the_default() {
+        let mut s = site();
+        s.provenance = Provenance {
+            hit_depth_cap: true,
+            ..Default::default()
+        };
+        let f = judged_at(&s, &measured_cache(SECONDS_30), "2.4.1");
+        assert_eq!(f.verdict, Verdict::Abstain, "{}", f.reason);
     }
 }
