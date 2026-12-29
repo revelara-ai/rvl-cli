@@ -11526,3 +11526,47 @@ fn url_passwords_in_documentation_and_for_the_local_machine_are_advisory() {
     assert_eq!(blocking.len(), 1, "{rows:#?}");
     assert_eq!(blocking[0]["site"], "larkspur/settings.py:1", "{rows:#?}");
 }
+
+/// A keyless `status` lists the OSS tier a scan would load and says the
+/// commercial tier on disk is not loaded, naming no version of it, then
+/// fails on the missing credentials exactly as before.
+#[cfg(debug_assertions)]
+#[test]
+fn a_keyless_status_shows_the_oss_tier_and_not_the_commercial_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    let signing = ed25519_dalek::SigningKey::from_bytes(&rand::random());
+    let key_hex = hex::encode(signing.verifying_key().to_bytes());
+    let today = rvl_cache::today_utc();
+    let oss_version = format!("{today}.oss");
+    let commercial_version = format!("{today}.commercial");
+    let empty = r#"{"apis":[],"configs":[]}"#;
+    install_signed_specs(&cache, &signing, &commercial_version, empty);
+    install_signed_specs(&cache.join("oss"), &signing, &oss_version, empty);
+
+    let out = bin()
+        .arg("status")
+        .env("RVL_CACHE_DIR", &cache)
+        .env("HOME", dir.path().join("home"))
+        .env(TEST_KEYSET_ENV, &key_hex)
+        .env_remove("RVL_API_KEY")
+        .env_remove("RVL_CONTEXT")
+        .output()
+        .expect("failed to run rvl");
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+
+    assert_eq!(out.status.code(), Some(1), "{stdout}\n{stderr}");
+    assert!(stderr.contains("Not configured"), "{stderr}");
+    assert!(stdout.starts_with("Specs:\n"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("  oss tier {oss_version} (schema 1, Current)\n")),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("  spec cache: not loaded (no API key)\n"),
+        "{stdout}"
+    );
+    assert!(!stdout.contains(&commercial_version), "{stdout}");
+    assert!(!stderr.contains(&commercial_version), "{stderr}");
+}
