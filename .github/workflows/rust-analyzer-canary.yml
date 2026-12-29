@@ -1,0 +1,72 @@
+name: rust-analyzer canary
+
+# Runs the Rust lane's tests against the newest stable rust-analyzer, the
+# release most users have installed. CI pins rust-analyzer (see
+# ci/pin-rust-analyzer.sh), so a new stable that changes the symbols it emits
+# fails here first. A red run is the whole signal: this job files nothing and
+# changes nothing.
+
+on:
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # A missing engine fails the tests instead of skipping them.
+  RVLSCAN_REQUIRE_ENGINES: "1"
+
+jobs:
+  rust-analyzer-stable:
+    # The same runner as the `check` job in ci.yml.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - name: Reclaim workspace ownership
+        if: ${{ vars.CI_RUNNER != '' }}
+        run: sudo chown -R "$(id -u):$(id -g)" "$RUNNER_WORKSPACE" 2>/dev/null || true
+
+      - uses: actions/checkout@v7
+
+      - name: Install the newest stable toolchain
+        # rustup's documented installer, over https with TLS 1.2 or later, run
+        # only on a runner without rustup.
+        # nosemgrep: gha-curl-pipe-shell
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+              | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install stable --profile minimal --component rust-analyzer,rust-src
+
+      # rustindex finds rust-analyzer on PATH. This one runs under
+      # `rustup run stable`, so the cargo and rustc it calls are stable's too.
+      - name: Put stable rust-analyzer first on PATH
+        run: |
+          dir="$RUNNER_TEMP/rust-analyzer-stable"
+          mkdir -p "$dir"
+          printf '#!/bin/sh\nexec rustup run stable rust-analyzer "$@"\n' > "$dir/rust-analyzer"
+          chmod +x "$dir/rust-analyzer"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Name the versions in the job summary
+        run: |
+          ra=$(rust-analyzer --version)
+          pin=$(sed -n 's/^pub const PINNED_VERSION: &str = "\([0-9.]*\)";$/\1/p' crates/rustindex/src/ra.rs)
+          {
+            echo "### rust-analyzer canary"
+            echo
+            echo "- Ran: \`$ra\`"
+            echo "- PINNED_VERSION: \`${pin:-not found}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "ran $ra; PINNED_VERSION $pin"
+
+      - uses: Swatinem/rust-cache@v2
+        if: ${{ vars.CI_RUNNER == '' }}
+
+      - name: Test the Rust lane
+        run: cargo +stable test -p rustindex
