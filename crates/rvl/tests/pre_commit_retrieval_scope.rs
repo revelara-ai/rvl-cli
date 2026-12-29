@@ -247,3 +247,447 @@ fn a_pre_commit_scan_reports_the_staged_credential_only() {
     // Without --changed-only the whole tree is still read.
     assert_eq!(scan(&[]).1, Some(2), "both credentials are reported");
 }
+
+// --- TypeScript: the hook reads the change and what it imports ---
+//
+// With the index holding every other TypeScript file at its current content,
+// a pre-commit scan gives tsindex the changed files as its whole file list
+// and takes the other files' construction facts from the index. These tests
+// run the real tsindex, through a shim that logs each argv, and compare that
+// path with the whole-program one the hook takes on a cold index.
+
+/// A client package's declarations: a factory taking a timeout or a fetch.
+const CLIENT_DTS: &str = "export interface ClientOptions { baseUrl?: string; timeout?: number; retries?: number; fetch?: (input: Request) => Promise<Response>; }\n\
+     export interface Client { GET(path: string): Promise<unknown>; }\n\
+     export default function createClient(options?: ClientOptions): Client;\n";
+
+/// Each in its own family, so a client is bounded only by its own type's
+/// constructions.
+const CLIENT_PACKAGES: [(&str, &str); 3] = [
+    ("lumenkit", "http"),
+    ("quillkit", "rpc"),
+    ("emberkit", "cache"),
+];
+
+/// The committed tree. The change edits `src/routes/dispatch.ts` and
+/// `src/wire/quill.ts`.
+const TS_BASELINE: [(&str, &str); 6] = [
+    (
+        "src/clients/beacon.ts",
+        "import createClient from \"lumenkit\";\n\n\
+         export const beacon = createClient({ baseUrl: \"/beacon\", timeout: 4_000 });\n",
+    ),
+    (
+        "src/wire/fetchers.ts",
+        "export function cappedFetch(input: Request): Promise<Response> {\n  \
+         return fetch(input, { signal: AbortSignal.timeout(5_000) });\n}\n",
+    ),
+    (
+        "src/other/ledger.ts",
+        "import createClient from \"emberkit\";\n\n\
+         export const ledger = createClient({ baseUrl: \"/ledger\", timeout: 9_000 });\n\n\
+         export async function tally() {\n  return ledger.GET(\"/tally\");\n}\n",
+    ),
+    ("src/wire/quill.ts", "export {};\n"),
+    ("src/routes/dispatch.ts", "export {};\n"),
+    ("svc/relay.go", "package svc\n"),
+];
+
+/// The change: a client built in an unchanged file and used here, one built
+/// in a changed file with a fetch function from an unchanged file, and two
+/// built and used here.
+const TS_CHANGE: [(&str, &str); 3] = [
+    (
+        "src/wire/quill.ts",
+        "import createClient from \"quillkit\";\n\
+         import { cappedFetch } from \"./fetchers\";\n\n\
+         export const quill = createClient({ baseUrl: \"/quill\", fetch: cappedFetch });\n",
+    ),
+    (
+        "src/routes/dispatch.ts",
+        "import createEmber from \"emberkit\";\n\
+         import { beacon } from \"../clients/beacon\";\n\
+         import { quill } from \"../wire/quill\";\n\n\
+         export const ember = createEmber({ baseUrl: \"/ember\", retries: 2 });\n\
+         export const spark = createEmber({ baseUrl: \"/spark\", timeout: 1_500 });\n\n\
+         export async function dispatch() {\n  \
+         await beacon.GET(\"/ping\");\n  \
+         await quill.GET(\"/feed\");\n  \
+         await spark.GET(\"/flare\");\n  \
+         return ember.GET(\"/glow\");\n}\n",
+    ),
+    ("svc/relay.go", "package svc\n\nfunc Relay() {}\n"),
+];
+
+/// Runs the real tsindex, logging its argv with the `--file-list` file's
+/// paths in place of its name.
+const TS_SHIM: &str = r#"const { spawnSync } = require('node:child_process');
+const fs = require('node:fs');
+const args = process.argv.slice(2);
+const at = args.indexOf('--file-list');
+const logged = args.map((a, i) =>
+  at >= 0 && i === at + 1 ? fs.readFileSync(a, 'utf8').split('\0').filter(Boolean).join(',') : a,
+);
+fs.appendFileSync(process.env.TS_ARGV_LOG, JSON.stringify(logged) + '\n');
+const r = spawnSync(process.execPath, [process.env.REAL_TSINDEX, ...args], { stdio: 'inherit' });
+process.exit(r.status === null ? 1 : r.status);
+"#;
+
+/// The Go helper: logs its argv the same way and finds nothing.
+const GO_STUB: &str = "#!/bin/sh\n\
+     case \"$*\" in *packet-schema*) echo 2; exit 0;; esac\n\
+     line=''\n\
+     while [ $# -gt 0 ]; do\n\
+     \x20 if [ \"$1\" = --file-list ]; then line=\"$line --file-list $(tr '\\000' ',' < \"$2\")\"; shift\n\
+     \x20 else line=\"$line $1\"; fi\n\
+     \x20 shift\n\
+     done\n\
+     echo \"$line\" >> \"$GO_ARGV_LOG\"\n\
+     echo '{\"packet_schema\":2,\"kind\":\"repo_config\",\"snapshot_id\":\"stub\",\"constructions\":[]}'\n";
+
+struct TsRepo {
+    dir: tempfile::TempDir,
+    root: PathBuf,
+    specs: PathBuf,
+    shim: PathBuf,
+    go_stub: PathBuf,
+    tsindex: PathBuf,
+}
+
+/// What one scan gave: its sites and findings, its stderr, and the argv
+/// each helper was run with.
+struct HookScan {
+    sites: serde_json::Value,
+    findings: serde_json::Value,
+    stderr: String,
+    ts_argv: Vec<Vec<String>>,
+    go_argv: Vec<String>,
+}
+
+impl TsRepo {
+    /// The committed tree, or `None` (the test skips) without node and the
+    /// helper's TypeScript install.
+    fn new(test: &str) -> Option<Self> {
+        if Command::new("node").arg("--version").output().is_err() {
+            rvl_testgate::skip(test, "no node");
+            return None;
+        }
+        let tsindex_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../helpers/tsindex");
+        if !tsindex_dir.join("node_modules/typescript").is_dir() {
+            rvl_testgate::skip(test, "run `npm install` in helpers/tsindex first");
+            return None;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lanternworks");
+        for (pkg, _) in CLIENT_PACKAGES {
+            let at = root.join("node_modules").join(pkg);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(
+                at.join("package.json"),
+                format!(r#"{{"name":"{pkg}","version":"2.4.0","types":"index.d.ts"}}"#),
+            )
+            .unwrap();
+            std::fs::write(at.join("index.d.ts"), CLIENT_DTS).unwrap();
+        }
+        std::fs::write(
+            root.join("package.json"),
+            r#"{"name":"lanternworks","private":true,"dependencies":{"lumenkit":"2.4.0","quillkit":"2.4.0","emberkit":"2.4.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join(".gitignore"), "node_modules/\n").unwrap();
+        std::fs::write(root.join("go.mod"), "module example.invalid/lanternworks\n").unwrap();
+        for (rel, src) in TS_BASELINE {
+            let p = root.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, src).unwrap();
+        }
+        git(&root, &["init", "-q", "-b", "main"]);
+        git(&root, &["config", "user.email", "t@example.invalid"]);
+        git(&root, &["config", "user.name", "Test"]);
+        git(&root, &["add", "-A"]);
+        git(&root, &["commit", "-qm", "baseline"]);
+
+        let mut apis = Vec::new();
+        let mut configs = Vec::new();
+        for (pkg, family) in CLIENT_PACKAGES {
+            apis.push(serde_json::json!({
+                "type": format!("{pkg}.Client"), "method": "GET", "site_count": 1,
+                "blocking": "yes", "bounded_by": ["client_config"], "confidence": 0.95,
+                "rationale": "GET waits for the response",
+            }));
+            configs.push(serde_json::json!({
+                "type": format!("{pkg}.Client"), "bounds": "whole_call", "scope": "this_client",
+                "confidence": 1, "fields": ["timeout"], "family": family,
+                "rationale": "a client bounds each request only when it is given a timeout",
+            }));
+        }
+        let specs = dir.path().join("specs.json");
+        std::fs::write(
+            &specs,
+            serde_json::json!({ "apis": apis, "configs": configs }).to_string(),
+        )
+        .unwrap();
+        let shim = dir.path().join("tsindex-shim.js");
+        std::fs::write(&shim, TS_SHIM).unwrap();
+        let go_stub = dir.path().join("goindex-stub");
+        rvl_testgate::write_executable(&go_stub, GO_STUB);
+        Some(TsRepo {
+            root,
+            specs,
+            shim,
+            go_stub,
+            tsindex: tsindex_dir.join("tsindex.js"),
+            dir,
+        })
+    }
+
+    fn rvl(&self, index: &str, tag: &str) -> Command {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_rvl"));
+        c.current_dir(&self.root)
+            .env("RVL_TSINDEX", &self.shim)
+            .env("REAL_TSINDEX", &self.tsindex)
+            .env("RVL_GOINDEX", &self.go_stub)
+            .env("TS_ARGV_LOG", self.dir.path().join(format!("ts-{tag}.log")))
+            .env("GO_ARGV_LOG", self.dir.path().join(format!("go-{tag}.log")))
+            .env("HOME", self.dir.path().join("home"))
+            .env(
+                "RVL_CACHE_DIR",
+                self.dir.path().join(format!("cache-{tag}")),
+            )
+            .env(
+                "RVL_INDEX_DIR",
+                self.dir.path().join(format!("index-{index}")),
+            )
+            .env("RVL_OFFLINE", "1");
+        c
+    }
+
+    /// A full scan into the index `index`, which seeds it.
+    fn warm(&self, index: &str) {
+        let out = self
+            .rvl(index, &format!("warm-{index}"))
+            .args(["scan", "."])
+            .arg("--specs-file")
+            .arg(&self.specs)
+            .output()
+            .expect("run rvl");
+        assert!(
+            out.status.code().is_some_and(|c| c <= 3),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    /// Stage the change.
+    fn change(&self) {
+        for (rel, src) in TS_CHANGE {
+            std::fs::write(self.root.join(rel), src).unwrap();
+            git(&self.root, &["add", rel]);
+        }
+    }
+
+    /// The pre-commit scan over the index `index`.
+    fn hook_scan(&self, index: &str, tag: &str) -> HookScan {
+        let doc = self.dir.path().join(format!("findings-{tag}.json"));
+        let out = self
+            .rvl(index, tag)
+            .args(["scan", ".", "--incremental", "--changed-only"])
+            .args(["--hook", "pre-commit", "--verbose", "--scan-budget", "10m"])
+            .arg("--specs-file")
+            .arg(&self.specs)
+            .arg("--out")
+            .arg(&doc)
+            .output()
+            .expect("run rvl");
+        let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(out.status.code().is_some_and(|c| c <= 3), "{stderr}");
+        let doc: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&doc).expect("the findings document"))
+                .unwrap();
+        let log = |name: &str| {
+            std::fs::read_to_string(self.dir.path().join(format!("{name}-{tag}.log")))
+                .unwrap_or_default()
+        };
+        HookScan {
+            sites: doc["sites"].clone(),
+            findings: doc["findings"].clone(),
+            stderr,
+            ts_argv: log("ts")
+                .lines()
+                .map(|l| serde_json::from_str(l).unwrap())
+                .collect(),
+            go_argv: log("go").lines().map(str::to_string).collect(),
+        }
+    }
+}
+
+const NARROWED: &str = "TypeScript: read the changed files and what they import";
+const WHOLE_PROGRAM: &str = "TypeScript: read the whole program";
+
+/// The differences between two scans' sites and findings, each naming the
+/// site or finding: empty when they agree.
+fn differences(want: &HookScan, got: &HookScan) -> Vec<String> {
+    let by_id = |v: &serde_json::Value, key: &str| -> std::collections::BTreeMap<String, String> {
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|r| (r[key].to_string(), r.to_string()))
+            .collect()
+    };
+    let mut out = Vec::new();
+    for (what, key, want, got) in [
+        ("site", "site_id", &want.sites, &got.sites),
+        ("finding", "site", &want.findings, &got.findings),
+    ] {
+        let (want, got) = (by_id(want, key), by_id(got, key));
+        for (id, row) in &want {
+            match got.get(id) {
+                None => out.push(format!("missing {what} {id}")),
+                Some(g) if g != row => out.push(format!("{what} {id} differs: {row} vs {g}")),
+                Some(_) => {}
+            }
+        }
+        for id in got.keys().filter(|id| !want.contains_key(*id)) {
+            out.push(format!("extra {what} {id}"));
+        }
+    }
+    out
+}
+
+/// The three clients' calls in the changed file, with their verdicts.
+fn dispatch_verdicts(scan: &HookScan) -> Vec<String> {
+    scan.sites
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r["site_id"]
+                .as_str()
+                .is_some_and(|s| s.contains("dispatch.ts"))
+        })
+        .map(|r| format!("{} {}", r["site_id"], r["verdict"]))
+        .collect()
+}
+
+/// THE PARITY. Through the index the hook gives the same sites, bounds and
+/// findings as the whole-program read, gives tsindex the changed file as
+/// its whole file list with no `--files`, and runs Go as before.
+#[test]
+fn a_warm_hook_scan_reads_the_changed_typescript_and_agrees_with_the_whole_program() {
+    let name = "a_warm_hook_scan_reads_the_changed_typescript_and_agrees_with_the_whole_program";
+    let Some(repo) = TsRepo::new(name) else {
+        return;
+    };
+    repo.warm("warm");
+    repo.change();
+    let narrowed = repo.hook_scan("warm", "narrowed");
+    let whole = repo.hook_scan("cold", "whole");
+
+    assert!(narrowed.stderr.contains(NARROWED), "{}", narrowed.stderr);
+    assert!(whole.stderr.contains(WHOLE_PROGRAM), "{}", whole.stderr);
+    let diff = differences(&whole, &narrowed);
+    assert!(diff.is_empty(), "{diff:#?}");
+    let verdicts = dispatch_verdicts(&narrowed);
+    assert_eq!(verdicts.len(), 4, "{verdicts:#?}");
+
+    assert_eq!(narrowed.ts_argv.len(), 1, "{:?}", narrowed.ts_argv);
+    let argv = &narrowed.ts_argv[0];
+    assert!(!argv.contains(&"--files".to_string()), "{argv:?}");
+    let at = argv
+        .iter()
+        .position(|a| a == "--file-list")
+        .expect("a file list");
+    let mut listed: Vec<&str> = argv[at + 1].split(',').collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        ["src/routes/dispatch.ts", "src/wire/quill.ts"],
+        "only the changed files are listed"
+    );
+    // The whole-program read lists every TypeScript source.
+    let whole_list = &whole.ts_argv[0];
+    let at = whole_list.iter().position(|a| a == "--file-list").unwrap();
+    assert!(
+        whole_list[at + 1].contains("src/clients/beacon.ts"),
+        "{whole_list:?}"
+    );
+    assert!(
+        whole_list.contains(&"--files".to_string()),
+        "{whole_list:?}"
+    );
+
+    assert!(!narrowed.go_argv.is_empty());
+    assert_eq!(narrowed.go_argv, whole.go_argv, "Go is run as before");
+}
+
+/// THE COLD INDEX. One unchanged TypeScript file the index does not hold, or
+/// holds at other content, and the hook reads the whole program, with the
+/// same result as on an empty index.
+#[test]
+fn a_hook_scan_reads_the_whole_program_when_the_index_lacks_a_typescript_file() {
+    let name = "a_hook_scan_reads_the_whole_program_when_the_index_lacks_a_typescript_file";
+    let Some(repo) = TsRepo::new(name) else {
+        return;
+    };
+    repo.warm("warm");
+    repo.change();
+
+    // A file the index has never seen.
+    let extra = repo.root.join("src/other/tinder.ts");
+    std::fs::write(&extra, "export const tinder = 1;\n").unwrap();
+    let missing = repo.hook_scan("warm", "missing");
+    let cold = repo.hook_scan("cold-missing", "cold-missing");
+    assert!(missing.stderr.contains(WHOLE_PROGRAM), "{}", missing.stderr);
+    assert!(missing.ts_argv[0].contains(&"--files".to_string()));
+    assert!(
+        differences(&cold, &missing).is_empty(),
+        "{:#?}",
+        differences(&cold, &missing)
+    );
+    std::fs::remove_file(&extra).unwrap();
+
+    // A file the index holds at content it no longer has.
+    std::fs::write(
+        repo.root.join("src/other/ledger.ts"),
+        format!("{}// tallied nightly\n", TS_BASELINE[2].1),
+    )
+    .unwrap();
+    let stale = repo.hook_scan("warm", "stale");
+    let cold = repo.hook_scan("cold-stale", "cold-stale");
+    assert!(stale.stderr.contains(WHOLE_PROGRAM), "{}", stale.stderr);
+    assert!(stale.ts_argv[0].contains(&"--files".to_string()));
+    assert!(
+        differences(&cold, &stale).is_empty(),
+        "{:#?}",
+        differences(&cold, &stale)
+    );
+}
+
+/// THE PLANTED FAULT. The narrowed read without the files the change imports
+/// (the client built elsewhere, the fetch function) loses what they carry,
+/// and the comparison with the whole-program read says which site.
+#[test]
+fn the_parity_check_names_what_a_narrowed_read_without_its_imports_loses() {
+    let name = "the_parity_check_names_what_a_narrowed_read_without_its_imports_loses";
+    let Some(repo) = TsRepo::new(name) else {
+        return;
+    };
+    repo.warm("warm");
+    repo.change();
+    let whole = repo.hook_scan("cold", "whole");
+    for rel in ["src/clients/beacon.ts", "src/wire/fetchers.ts"] {
+        std::fs::remove_file(repo.root.join(rel)).unwrap();
+    }
+    let lost = repo.hook_scan("warm", "lost");
+    assert!(lost.stderr.contains(NARROWED), "{}", lost.stderr);
+
+    let diff = differences(&whole, &lost);
+    assert!(
+        diff.iter().any(|d| d.contains("src/routes/dispatch.ts:9")),
+        "the beacon call is named: {diff:#?}"
+    );
+    assert!(
+        diff.iter().any(|d| d.contains("src/routes/dispatch.ts:10")),
+        "the client that lost its fetch function is named: {diff:#?}"
+    );
+}
