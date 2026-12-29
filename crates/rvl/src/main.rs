@@ -5927,7 +5927,7 @@ impl HelperRetriever {
             if let (Some(facts), Some(read)) = (indexed, &listed) {
                 cfg.constructions = with_indexed_facts(facts, &cfg.construction_sites, read);
                 cfg.construction_sites.clear();
-                cfg.fold_typescript_constructions();
+                cfg.fold_constructions();
             }
             sites.append(&mut got);
             // Same tolerance as `push_degradation`: a poisoned lock loses a
