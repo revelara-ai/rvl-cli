@@ -351,6 +351,8 @@ class JavaIndexTest {
         unsizedConstructions();
         deepExpressions(all);
         narrowRuns();
+        narrowShapes();
+        narrowRefusals();
 
         if (failures > 0) {
             System.err.println(failures + " assertion(s) FAILED");
@@ -426,18 +428,125 @@ class JavaIndexTest {
                 + lost);
     }
 
+    // --- --narrow parity over shapes the source path must load right: a
+    // construction in a nested class, a changed file in the default
+    // package, and a class the changed file reaches only through another
+    // loaded class. ---
+
+    static final String SHAPES = "testdata/fixture_narrow_shapes";
+    static final String SRC = "src/main/java/";
+    static final String WEAVE = SRC + "net/quillmoor/loom/Weave.java";
+    static final String SHUTTLE = SRC + "net/quillmoor/loom/Shuttle.java";
+    static final String WARP = SRC + "net/quillmoor/loom/Warp.java";
+    static final String TREADLE = SRC + "net/quillmoor/heddle/Treadle.java";
+    static final String TALLY = SRC + "Tally.java";
+    static final String LEDGER = SRC + "Ledger.java";
+    static final String STRAY = SRC + "odd/Stray.java";
+    static final List<String> SHAPES_LISTED =
+            List.of(LEDGER, TALLY, TREADLE, SHUTTLE, WARP, WEAVE);
+
+    static void narrowShapes() throws Exception {
+        List<Map<String, Object>> whole = listedRetrieve(SHAPES, SHAPES_LISTED);
+        String[][] cases = {
+            {WEAVE, "pass", SHUTTLE, "SPOOL", "a construction in a nested class"},
+            {WEAVE, "beat", TREADLE, "client", "a class reached through another loaded class"},
+            {TALLY, "count", LEDGER, "CLERK", "a changed file in the default package"},
+        };
+        for (String[] c : cases) {
+            List<Map<String, Object>> wholeSites = sitesOf(whole, c[0]);
+            Map<String, Object> site = null;
+            for (Map<String, Object> w : wholeSites) {
+                if (c[1].equals(w.get("symbol"))) {
+                    site = w;
+                }
+            }
+            check(site != null && constructedAt(site, c[2], c[3]),
+                    c[4] + ": a whole-list run cites the construction, got "
+                            + (site == null ? siteKeys(wholeSites)
+                                    : site.get("client_construction")));
+            List<Map<String, Object>> narrow =
+                    listedRetrieve(SHAPES, SHAPES_LISTED, "--files", c[0], "--narrow");
+            List<String> diff = siteDiff(wholeSites, sitesOf(narrow, c[0]));
+            check(diff.isEmpty(), c[4] + ": --narrow emits the whole-list run's sites: " + diff);
+            check(factsIn(whole, c[0]).equals(factsIn(narrow, c[0])),
+                    c[4] + ": --narrow has the whole-list run's facts for the changed file, got "
+                            + factsIn(narrow, c[0]) + ", want " + factsIn(whole, c[0]));
+        }
+    }
+
+    // factsIn is the repo_config constructions of a run that sit in `file`.
+    static List<Object> factsIn(List<Map<String, Object>> records, String file) {
+        List<Object> out = new ArrayList<>();
+        for (Object o : factsOf(records)) {
+            if (file.equals(((Map<?, ?>) o).get("file"))) {
+                out.add(o);
+            }
+        }
+        return out;
+    }
+
+    // --- --narrow refuses input it would otherwise lose: a listed file with
+    // no source root, and a --files entry that is missing or not listed. ---
+
+    static void narrowRefusals() throws Exception {
+        List<String> withStray = new ArrayList<>(SHAPES_LISTED);
+        withStray.add(STRAY);
+        Object[] unrooted = listedRun(SHAPES, withStray, "--files", WEAVE, "--narrow");
+        check(Integer.valueOf(5).equals(unrooted[0]) && ((String) unrooted[2]).contains(STRAY),
+                "--narrow with a listed file that has no source root exits 5 and names it, got "
+                        + unrooted[0] + ": " + unrooted[2]);
+        Object[] full = listedRun(SHAPES, withStray, "--files", WEAVE);
+        check(Integer.valueOf(0).equals(full[0]),
+                "the same list without --narrow still reads, got " + full[0] + ": " + full[2]);
+
+        String ghost = SRC + "net/quillmoor/loom/Ghost.java";
+        Object[] unlisted = listedRun(SHAPES, List.of(SHUTTLE, WEAVE),
+                "--files", WEAVE + "," + TALLY + "," + ghost, "--narrow");
+        String err = (String) unlisted[2];
+        check(Integer.valueOf(2).equals(unlisted[0]) && err.contains(TALLY)
+                        && err.contains(ghost) && !err.contains(WEAVE + " ("),
+                "--narrow with an unlisted and a missing --files entry exits 2 and names both, got "
+                        + unlisted[0] + ": " + err);
+    }
+
     // listedRetrieve runs the helper over NARROW with `listed` as its
     // --file-list, plus `extra`.
     static List<Map<String, Object>> listedRetrieve(List<String> listed, String... extra)
+            throws Exception {
+        return listedRetrieve(NARROW, listed, extra);
+    }
+
+    // listedRetrieve over the fixture `root`.
+    @SuppressWarnings("unchecked")
+    static List<Map<String, Object>> listedRetrieve(String root, List<String> listed,
+            String... extra) throws Exception {
+        Object[] r = listedRun(root, listed, extra);
+        List<Map<String, Object>> out = new ArrayList<>();
+        if (!Integer.valueOf(0).equals(r[0])) {
+            String msg = "helper exited " + r[0] + ": " + r[2];
+            check(false, msg.length() > 400 ? msg.substring(0, 400) + "..." : msg);
+            return out;
+        }
+        for (String line : ((String) r[1]).split("\n")) {
+            if (!line.trim().isEmpty()) {
+                out.add((Map<String, Object>) new Json(line).parse());
+            }
+        }
+        return out;
+    }
+
+    // listedRun runs the helper over `root` with `listed` as its
+    // --file-list, plus `extra`: {exit code, stdout, stderr}.
+    static Object[] listedRun(String root, List<String> listed, String... extra)
             throws Exception {
         Path list = Files.createTempFile("javaindex-list", "");
         try {
             Files.write(list,
                     (String.join("\0", listed) + "\0").getBytes(StandardCharsets.UTF_8));
-            List<String> args = new ArrayList<>(List.of("--retrieve", "--root", NARROW,
+            List<String> args = new ArrayList<>(List.of("--retrieve", "--root", root,
                     "--name", "nw", "--file-list", list.toString()));
             args.addAll(java.util.Arrays.asList(extra));
-            return tryRetrieve(args.toArray(new String[0]));
+            return runExit(args.toArray(new String[0]));
         } finally {
             Files.deleteIfExists(list);
         }
@@ -1153,6 +1262,15 @@ class JavaIndexTest {
     // runCapture is run that also returns what the helper wrote to stderr:
     // {stdout, stderr}.
     static String[] runCapture(String... helperArgs) throws Exception {
+        Object[] r = runExit(helperArgs);
+        if (!Integer.valueOf(0).equals(r[0])) {
+            throw new AssertionError("helper exited " + r[0] + ": " + r[2]);
+        }
+        return new String[] {(String) r[1], (String) r[2]};
+    }
+
+    // runExit runs the helper and returns {exit code, stdout, stderr}.
+    static Object[] runExit(String... helperArgs) throws Exception {
         List<String> cmd = new ArrayList<>();
         cmd.add(System.getProperty("java.home") + "/bin/java");
         cmd.add("javaindex.java");
@@ -1171,11 +1289,7 @@ class JavaIndexTest {
                 }
             }
             int code = p.waitFor();
-            if (code != 0) {
-                throw new AssertionError("helper exited " + code + ": "
-                        + new String(Files.readAllBytes(errFile), StandardCharsets.UTF_8));
-            }
-            return new String[] {out.toString(StandardCharsets.UTF_8.name()),
+            return new Object[] {code, out.toString(StandardCharsets.UTF_8.name()),
                     new String(Files.readAllBytes(errFile), StandardCharsets.UTF_8)};
         } finally {
             Files.deleteIfExists(errFile);

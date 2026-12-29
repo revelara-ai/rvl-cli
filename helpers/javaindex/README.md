@@ -22,6 +22,12 @@ parsed and the loaded units, so a site gets the `client_construction` a
 whole-list run gives it. A class the parsed files never use is not loaded,
 so its constructions and the methods it calls on a bound type are not seen.
 
+A `--narrow` run with a `--files` entry that does not exist or is not in the
+`--file-list` names each such entry on stderr and exits 2. A `--narrow` run
+with a listed file whose directory does not end in its package's directories
+names each such file on stderr and exits 5: that file cannot be loaded, so
+run the same call without `--narrow`.
+
 `--packet-schema` prints two lines: the contract version, then
 `content-version <12 hex digits>`, the start of a sha256 of `javaindex.java` itself. The first
 line is what a consumer negotiates on. The second identifies this build of the
@@ -217,3 +223,10 @@ one uses an enum constant built in the other, and a client it builds itself.
 The test compares a `--narrow` run's sites for that file with a whole-list
 run's, field for field, and checks that the comparison names the lost site
 when the other root's file is left off the list.
+
+`testdata/fixture_narrow_shapes/` holds a construction in a nested class, a
+changed file in the default package, and a class a changed file reaches only
+through another class; the test checks that `--narrow` gives each the sites
+and facts a whole-list run gives. Its `odd/` file declares a package its
+directory does not match, for the exit-5 test; another test passes a
+`--files` entry that is not listed and one that does not exist.

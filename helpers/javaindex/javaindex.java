@@ -125,6 +125,10 @@ class JavaIndex {
     // for C/C++). v2 is a strict superset of v1.
     static final int PACKET_SCHEMA = 2;
 
+    // A --narrow run with a listed file it cannot load from a source root
+    // exits with this code; the same call without --narrow can read it.
+    static final int EXIT_UNROOTED = 5;
+
     // contentVersion is the second line of the --packet-schema reply: which
     // javaindex this is. The schema integer says what SHAPE the stream has. It
     // does not move when the helper learns a new client surface, so a week-old
@@ -504,6 +508,28 @@ class JavaIndex {
         List<Path> listed = fileList == null ? null : readFileList(rootPath, Paths.get(fileList));
 
         JavaIndex ix = new JavaIndex(rootPath, snapshot);
+        // --narrow parses only the --files entries it finds on the list, so
+        // an entry that is missing or not listed would be dropped without a
+        // word. Each one is named.
+        if (narrow) {
+            Set<String> onList = new HashSet<>();
+            for (Path f : listed) {
+                onList.add(ix.relPath(f));
+            }
+            List<String> bad = new ArrayList<>();
+            for (String f : new TreeSet<>(only)) {
+                if (!Files.isRegularFile(rootPath.resolve(f).normalize())) {
+                    bad.add(f + " (no such file)");
+                } else if (!onList.contains(f)) {
+                    bad.add(f + " (not in the --file-list)");
+                }
+            }
+            if (!bad.isEmpty()) {
+                System.err.println("javaindex: --narrow cannot read these --files entries: "
+                        + String.join(", ", bad));
+                System.exit(2);
+            }
+        }
         java.io.BufferedWriter w = new java.io.BufferedWriter(
                 new java.io.OutputStreamWriter(System.out, StandardCharsets.UTF_8), 1 << 20);
         StringBuilder sb = new StringBuilder();
@@ -669,7 +695,17 @@ class JavaIndex {
                 compiler.getStandardFileManager(diags, null, StandardCharsets.UTF_8);
         JavaFileManager taskFm = fm;
         if (narrow) {
-            fm.setLocation(StandardLocation.SOURCE_PATH, sourceRoots(files));
+            // A listed file with no source root cannot be loaded, so a site
+            // that uses it would differ from a whole-list run's. Each one is
+            // named, and the run stops for the caller to read the whole list.
+            List<String> unrooted = new ArrayList<>();
+            fm.setLocation(StandardLocation.SOURCE_PATH, sourceRoots(files, unrooted));
+            if (!unrooted.isEmpty()) {
+                System.err.println("javaindex: --narrow found no source root for "
+                        + unrooted.size() + " listed file(s): " + String.join(", ", unrooted)
+                        + "; run without --narrow");
+                System.exit(EXIT_UNROOTED);
+            }
             taskFm = new ListedSources(fm, files);
         }
         List<java.io.File> asFiles = new ArrayList<>();
@@ -828,21 +864,18 @@ class JavaIndex {
     final Map<String, CompilationUnitTree> parsedUnits = new TreeMap<>();
 
     // The source roots of `files`: each file's directory less its package's
-    // directories. A directory is read once, from its first file. A file
-    // whose directory does not end in its package, or whose root falls
-    // outside the repository, gives no root.
-    List<java.io.File> sourceRoots(List<Path> files) {
-        Map<Path, Path> rootOfDir = new HashMap<>();
+    // directories. A file whose directory does not end in its package, or
+    // whose root falls outside the repository, gives no root and is added to
+    // `unrooted`, repo-relative.
+    List<java.io.File> sourceRoots(List<Path> files, List<String> unrooted) {
         TreeSet<Path> roots = new TreeSet<>();
         for (Path f : files) {
             Path dir = f.toAbsolutePath().normalize().getParent();
-            if (dir == null || rootOfDir.containsKey(dir)) {
-                continue;
-            }
-            Path r = stripPackage(dir, packageOf(f));
-            rootOfDir.put(dir, r);
+            Path r = dir == null ? null : stripPackage(dir, packageOf(f));
             if (r != null && r.startsWith(root)) {
                 roots.add(r);
+            } else {
+                unrooted.add(relPath(f));
             }
         }
         List<java.io.File> out = new ArrayList<>();
