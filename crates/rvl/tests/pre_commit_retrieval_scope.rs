@@ -248,6 +248,117 @@ fn a_pre_commit_scan_reports_the_staged_credential_only() {
     assert_eq!(scan(&[]).1, Some(2), "both credentials are reported");
 }
 
+/// A RERUN NAMES THE SAME SITES. The first pre-commit scan of a staged change
+/// parses the staged files again; a rerun of the same change reads them from
+/// the index. The two hand the scan its sites in different orders (the stub
+/// helper answers in reverse path order), and an aggregate finding, which
+/// names its first few sites, must name the same ones both times.
+#[test]
+fn a_rerun_of_a_pre_commit_scan_gives_byte_identical_findings() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    let routes = [
+        ("anvil/routes.go", "/forge"),
+        ("brook/routes.go", "/ripple"),
+        ("cairn/routes.go", "/stones"),
+        ("dune/routes.go", "/sand"),
+        ("ember/routes.go", "/glow"),
+    ];
+    for (file, _) in routes {
+        let p = root.join(file);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "package p\n").unwrap();
+    }
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.test/quarry\n\ngo 1.22\n",
+    )
+    .unwrap();
+    git(&root, &["init", "-q", "-b", "main"]);
+    git(&root, &["config", "user.email", "t@example.com"]);
+    git(&root, &["config", "user.name", "Test"]);
+    git(&root, &["add", "-A"]);
+    git(&root, &["commit", "-qm", "baseline"]);
+    // The change: each file registers its route on line 4.
+    for (file, route) in routes {
+        std::fs::write(
+            root.join(file),
+            format!("package p\n\nfunc r() {{\n\tmux.HandleFunc(\"{route}\", h)\n}}\n"),
+        )
+        .unwrap();
+        git(&root, &["add", file]);
+    }
+
+    // The stub Go helper: one server-entry registration per requested file,
+    // read back from the file's line 4, in reverse path order.
+    let stub = dir.path().join("goindex-stub");
+    rvl_testgate::write_executable(
+        &stub,
+        "#!/bin/sh\n\
+         case \"$*\" in *packet-schema*) echo 2; exit 0;; esac\n\
+         root=. files=''\n\
+         while [ $# -gt 0 ]; do\n\
+         \x20 case \"$1\" in --root) root=\"$2\"; shift;; --files) files=\"$2\"; shift;; esac\n\
+         \x20 shift\n\
+         done\n\
+         cd \"$root\" || exit 1\n\
+         if [ -z \"$files\" ]; then list=$(find . -name '*.go' | sed 's|^\\./||'); \
+         else list=$(echo \"$files\" | tr , '\\n'); fi\n\
+         for f in $(echo \"$list\" | sort -r); do\n\
+         \x20 route=$(sed -n 4p \"$f\" | cut -d'\"' -f2)\n\
+         \x20 [ -n \"$route\" ] || continue\n\
+         \x20 echo \"{\\\"packet_schema\\\":2,\\\"snapshot_id\\\":\\\"stub\\\",\\\"file_path\\\":\\\"$f\\\",\\\"line_number\\\":4,\\\"func\\\":\\\"HandleFunc\\\",\\\"client_type\\\":\\\"net/http.ServeMux\\\",\\\"snippet\\\":\\\"mux.HandleFunc(\\\\\\\"$route\\\\\\\", h)\\\",\\\"lang\\\":\\\"go\\\",\\\"site_kind\\\":\\\"server_entry\\\"}\"\n\
+         done\n\
+         echo '{\"packet_schema\":2,\"kind\":\"repo_config\",\"snapshot_id\":\"stub\",\"constructions\":[]}'\n",
+    );
+    let specs = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/testdata/server_specs_seed.json");
+    let doc = dir.path().join("findings.json");
+    let scan = || {
+        let _ = std::fs::remove_file(&doc);
+        let out = Command::new(env!("CARGO_BIN_EXE_rvl"))
+            .current_dir(&root)
+            .args(["scan", ".", "--incremental", "--changed-only"])
+            .args(["--hook", "pre-commit", "--verbose"])
+            .arg("--out")
+            .arg(&doc)
+            .arg("--specs-file")
+            .arg(&specs)
+            .env("RVL_GOINDEX", &stub)
+            .env("HOME", dir.path().join("home"))
+            .env("RVL_CACHE_DIR", dir.path().join("cache"))
+            .env("RVL_INDEX_DIR", dir.path().join("index"))
+            .env("RVL_OFFLINE", "1")
+            .env_remove("RVL_BASE_REF")
+            .env_remove("GITHUB_BASE_REF")
+            .env_remove("CI_MERGE_REQUEST_TARGET_BRANCH_NAME")
+            .output()
+            .expect("run rvl");
+        let all = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let bytes = std::fs::read(&doc).unwrap_or_else(|e| panic!("no findings ({e}):\n{all}"));
+        (bytes, all)
+    };
+
+    let (first, first_out) = scan();
+    let (rerun, rerun_out) = scan();
+    assert!(first_out.contains("re-parsed 5 stale"), "{first_out}");
+    assert!(rerun_out.contains("re-parsed 0 stale"), "{rerun_out}");
+    let findings: serde_json::Value = serde_json::from_slice(&first).unwrap();
+    assert!(
+        findings.to_string().contains("RC-069"),
+        "the routes are judged: {findings}"
+    );
+    assert!(
+        first == rerun,
+        "the rerun's findings differ from the first run's:\n{}\n---\n{}",
+        String::from_utf8_lossy(&first),
+        String::from_utf8_lossy(&rerun)
+    );
+}
+
 // --- TypeScript: the hook reads the change and what it imports ---
 //
 // With the index holding every other TypeScript file at its current content,

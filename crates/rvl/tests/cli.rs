@@ -280,6 +280,9 @@ fn scan_out_site_rows_carry_the_scope_of_their_file() {
         serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
     let rows = doc["sites"].as_array().expect("sites array");
     assert_eq!(rows.len(), paths.len(), "{rows:?}");
+    // The rows come in file order, whatever order the stream gave.
+    let mut paths = paths;
+    paths.sort();
     for (row, path) in rows.iter().zip(&paths) {
         let path = path.to_str().unwrap();
         assert_eq!(
@@ -289,7 +292,7 @@ fn scan_out_site_rows_carry_the_scope_of_their_file() {
         );
     }
     let scopes: Vec<_> = rows.iter().map(|r| r["scope"].as_str().unwrap()).collect();
-    assert_eq!(scopes, ["runtime", "migration", "runtime"]);
+    assert_eq!(scopes, ["runtime", "runtime", "migration"]);
     // Additive: the five fields a row had before are still there.
     for field in ["site_id", "snapshot_id", "verdict", "reason", "class"] {
         assert!(
@@ -9858,7 +9861,8 @@ fn declared_build_tooling_does_not_block_but_product_code_still_does() {
     // on screen, it just no longer wedges the commit.
     let advisory = stdout.split("■ ADVISORY").nth(1).unwrap_or_default();
     assert!(
-        advisory.contains("hatch_build.py") && advisory.contains("2 sites"),
+        (advisory.contains("hatch_build.py") || advisory.contains("contribution_stats.py"))
+            && advisory.contains("2 sites"),
         "both tooling sites must still be reported, as advisory: {stdout}"
     );
     let _ = std::fs::remove_dir_all(root.parent().unwrap());

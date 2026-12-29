@@ -395,3 +395,121 @@ fn g7_repo_structure_scans_the_same_twice() {
     let (doc, _) = fx.assert_deterministic();
     assert_eq!(doc["structure"].as_array().unwrap().len(), 13, "{doc}");
 }
+
+/// Scan `lines` as given and again in reverse, and require one `--out`
+/// document: an aggregate finding names the same sites whatever order the
+/// stream carried them in. Returns the document and the human output.
+fn assert_order_free(fx: &mut Fixture, lines: &[String]) -> (serde_json::Value, String) {
+    fx.retrieved(lines);
+    let (given, given_doc) = fx.scan();
+    let reversed: Vec<String> = lines.iter().rev().cloned().collect();
+    fx.retrieved(&reversed);
+    let (_, reversed_doc) = fx.scan();
+    let stdout = String::from_utf8_lossy(&given.stdout).into_owned();
+    assert!(
+        VERDICT_CODES.contains(&given.status.code().unwrap_or(-1)),
+        "the scan did not run:\n{stdout}\n{}",
+        String::from_utf8_lossy(&given.stderr)
+    );
+    assert!(
+        given_doc == reversed_doc,
+        "--out depends on the order of the stream's sites:\n{}",
+        first_difference(&given_doc, &reversed_doc)
+    );
+    (
+        serde_json::from_slice(&given_doc).expect("--out is JSON"),
+        stdout,
+    )
+}
+
+/// G2: route registrations spread over several files, more than a finding
+/// names, give the same health-check and rate-limiting findings in either
+/// order.
+#[test]
+fn g2_server_entry_findings_do_not_depend_on_site_order() {
+    let seed = include_str!("testdata/server_specs_seed.json");
+    let mut fx = Fixture::new(seed);
+    let routes = [
+        ("orchard/api.go", 4, "/apples"),
+        ("orchard/api.go", 5, "/pears"),
+        ("ledger/http.go", 4, "/invoices"),
+        ("depot/serve.go", 4, "/crates"),
+        ("beacon/main.go", 4, "/signals"),
+    ];
+    let mut lines = Vec::new();
+    for (file, line, route) in routes {
+        let snippet = format!(r#"mux.HandleFunc("{route}", h)"#);
+        fx.write(
+            file,
+            &format!("package p\n\nfunc r() {{\n\t{snippet}\n\t{snippet}\n}}\n"),
+        );
+        lines.push(
+            serde_json::json!({
+                "snapshot_id": "fixture",
+                "file_path": file,
+                "line_number": line,
+                "func": "HandleFunc",
+                "client_type": "net/http.ServeMux",
+                "snippet": snippet,
+                "lang": "go",
+                "site_kind": "server_entry",
+            })
+            .to_string(),
+        );
+    }
+    let (_, stdout) = assert_order_free(&mut fx, &lines);
+    assert!(
+        stdout.contains("RC-020") && stdout.contains("RC-069"),
+        "the G2 lane must judge the routes: {stdout}"
+    );
+}
+
+/// G4: more swallowed error paths than the finding names, in several files,
+/// give the same RC-027 finding in either order.
+#[test]
+fn g4_emission_findings_do_not_depend_on_site_order() {
+    let mut fx = Fixture::new(&format!(
+        "{{\"apis\":[],\"configs\":[],\"emissions\":[{}]}}",
+        r#"{"type":"recover_block","category":"error_capture","control":"RC-027","role":"violates","confidence":0.9,"rationale":"a recover with no emission swallows the panic"}"#,
+    ));
+    let mut lines = Vec::new();
+    for (i, file) in [
+        "kiln/a.go",
+        "kiln/b.go",
+        "loom/c.go",
+        "mill/d.go",
+        "quay/e.go",
+        "spire/f.go",
+        "weir/g.go",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = fx.write(
+            file,
+            "package p\n\nfunc w() {\n\tdefer func() { recover() }()\n}\n",
+        );
+        lines.push(
+            serde_json::json!({
+                "snapshot_id": "fixture",
+                "file_path": path.to_str().unwrap(),
+                "line_number": 4,
+                "symbol": format!("w{i}"),
+                "func": "recover",
+                "client_type": "recover_block",
+                "site_kind": "emission_point",
+                "const_args": [
+                    {"index": 0, "name": "emission_category", "value": "error_capture", "how": "aggregate"},
+                    {"index": 0, "name": "emission_count", "value": "1", "how": "aggregate"},
+                ],
+                "lang": "go",
+            })
+            .to_string(),
+        );
+    }
+    let (_, stdout) = assert_order_free(&mut fx, &lines);
+    assert!(
+        stdout.contains("RC-027"),
+        "the G4 lane must surface the swallowed panics: {stdout}"
+    );
+}
