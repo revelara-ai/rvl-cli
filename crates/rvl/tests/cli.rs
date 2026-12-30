@@ -11738,3 +11738,109 @@ fn a_keyless_status_shows_the_oss_tier_and_not_the_commercial_one() {
     assert!(!stdout.contains(&commercial_version), "{stdout}");
     assert!(!stderr.contains(&commercial_version), "{stderr}");
 }
+
+/// A repository whose `uv.lock` locks example-http at `version`, with one
+/// call of a client whose default the specs measured at example-http 2.4.1,
+/// scanned end to end. Answers the call's verdict and reason, and the report.
+fn scan_with_locked_default(version: &str) -> (String, String, String) {
+    scan_with_locked_default_in(version, None)
+}
+
+/// [`scan_with_locked_default`] in a repository whose `.revelara.yaml` is
+/// `revelara_yaml`, when one is given.
+fn scan_with_locked_default_in(
+    version: &str,
+    revelara_yaml: Option<&str>,
+) -> (String, String, String) {
+    let dir = tempfile::tempdir().unwrap();
+    if let Some(yaml) = revelara_yaml {
+        std::fs::write(dir.path().join(".revelara.yaml"), yaml).unwrap();
+    }
+    let app = dir.path().join("app");
+    std::fs::create_dir_all(&app).unwrap();
+    let client_py = app.join("client.py");
+    std::fs::write(
+        &client_py,
+        "import example_http\n\n\ndef fetch(s, url):\n    return s.get(url)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("uv.lock"),
+        format!("[[package]]\nname = \"example-http\"\nversion = \"{version}\"\n"),
+    )
+    .unwrap();
+    let packets = dir.path().join("retrieved.jsonl");
+    std::fs::write(
+        &packets,
+        format!(
+            "{{\"snapshot_id\":\"fixture\",\"file_path\":{p:?},\"line_number\":5,\"func\":\"get\",\
+             \"client_type\":\"example_http.Session\",\"snippet\":\"s.get(url)\",\"lang\":\"python\"}}\n",
+            p = client_py.to_str().unwrap(),
+        ),
+    )
+    .unwrap();
+    let specs = dir.path().join("specs.json");
+    std::fs::write(
+        &specs,
+        r#"{"apis":[{"type":"example_http.Session","method":"get","blocking":"yes",
+             "bounded_by":["call_arg"],"confidence":0.9,
+             "default_bounds":[{"package":"example-http","version":"2.4.1",
+                                "kind":"seconds","seconds":30}]}],
+           "configs":[]}"#,
+    )
+    .unwrap();
+    let out_path = dir.path().join("findings.json");
+    let out = bin()
+        .arg("scan")
+        .arg(dir.path())
+        .arg("--retrieved")
+        .arg(&packets)
+        .arg("--specs-file")
+        .arg(&specs)
+        .arg("--out")
+        .arg(&out_path)
+        .env("RVL_CACHE_DIR", dir.path().join("cache"))
+        .output()
+        .expect("failed to run rvl");
+    assert!(
+        scan_reached_a_verdict(&out),
+        "scan errored: {}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let doc: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&out_path).unwrap()).unwrap();
+    let rows = verdicts_for(doc["sites"].as_array().unwrap(), "client.py:5");
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    let (verdict, reason) = rows.into_iter().next().unwrap();
+    (verdict, reason, String::from_utf8(out.stdout).unwrap())
+}
+
+#[test]
+fn a_call_the_library_bounds_by_default_at_the_locked_version_is_bounded() {
+    let (verdict, reason, _) = scan_with_locked_default("2.4.1");
+    assert_eq!(verdict, "satisfies", "{reason}");
+    assert_eq!(
+        reason,
+        "library default bounds the call (30s at example-http 2.4.1)"
+    );
+
+    let (verdict, reason, report) = scan_with_locked_default("2.5.0");
+    assert_eq!(verdict, "violates", "{reason}");
+    assert_eq!(reason, "no bound anywhere and the search was complete");
+    assert!(
+        report.contains("not measured for this version (example-http 2.5.0)"),
+        "{report}"
+    );
+}
+
+#[test]
+fn a_library_default_over_the_user_limit_does_not_bound_the_call() {
+    let (verdict, reason, _) =
+        scan_with_locked_default_in("2.4.1", Some("scanner:\n  library_default_limit: 10\n"));
+    assert_eq!(verdict, "violates", "{reason}");
+    assert_eq!(
+        reason,
+        "library default exceeds the limit (30s at example-http 2.4.1; limit 10s)"
+    );
+}
