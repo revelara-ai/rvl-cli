@@ -63,6 +63,8 @@ import com.sun.source.tree.UnionTypeTree;
 import com.sun.source.tree.VariableTree;
 import com.sun.source.util.JavacTask;
 import com.sun.source.util.SourcePositions;
+import com.sun.source.util.TaskEvent;
+import com.sun.source.util.TaskListener;
 import com.sun.source.util.TreePath;
 import com.sun.source.util.TreePathScanner;
 import com.sun.source.util.TreeScanner;
@@ -91,6 +93,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
 import java.util.TreeSet;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import javax.lang.model.element.Element;
 import javax.lang.model.element.ElementKind;
 import javax.lang.model.element.ExecutableElement;
@@ -100,9 +104,12 @@ import javax.lang.model.type.DeclaredType;
 import javax.lang.model.type.TypeKind;
 import javax.lang.model.type.TypeMirror;
 import javax.tools.DiagnosticCollector;
+import javax.tools.ForwardingJavaFileManager;
 import javax.tools.JavaCompiler;
+import javax.tools.JavaFileManager;
 import javax.tools.JavaFileObject;
 import javax.tools.StandardJavaFileManager;
+import javax.tools.StandardLocation;
 import javax.tools.ToolProvider;
 
 class JavaIndex {
@@ -117,6 +124,10 @@ class JavaIndex {
     // macro_expansion (always false for Java, which has no macros; mechanical
     // for C/C++). v2 is a strict superset of v1.
     static final int PACKET_SCHEMA = 2;
+
+    // A --narrow run with a listed file it cannot load from a source root
+    // exits with this code; the same call without --narrow can read it.
+    static final int EXIT_UNROOTED = 5;
 
     // contentVersion is the second line of the --packet-schema reply: which
     // javaindex this is. The schema integer says what SHAPE the stream has. It
@@ -431,6 +442,7 @@ class JavaIndex {
         String name = null;
         String files = "";
         String fileList = null;
+        boolean narrow = false;
         for (int i = 0; i < args.length; i++) {
             switch (args[i]) {
                 case "--packet-schema":
@@ -451,6 +463,9 @@ class JavaIndex {
                 case "--file-list":
                     fileList = i + 1 < args.length ? args[++i] : "";
                     break;
+                case "--narrow":
+                    narrow = true;
+                    break;
                 default:
                     // ignore unknown flags for forward-compat with siblings
                     break;
@@ -470,7 +485,7 @@ class JavaIndex {
         if (!retrieve) {
             System.err.println("usage: java javaindex.java --packet-schema | "
                     + "--retrieve --root <dir> [--name <snap>] [--files A.java,B.java] "
-                    + "[--file-list <file>]");
+                    + "[--file-list <file>] [--narrow]");
             System.exit(2);
         }
 
@@ -484,15 +499,43 @@ class JavaIndex {
             }
         }
 
+        // --narrow parses only the --files units and loads what they use
+        // from the source roots of the --file-list, so it needs both.
+        if (narrow && (only.isEmpty() || fileList == null)) {
+            System.err.println("javaindex: --narrow needs --files and --file-list");
+            System.exit(2);
+        }
         List<Path> listed = fileList == null ? null : readFileList(rootPath, Paths.get(fileList));
 
         JavaIndex ix = new JavaIndex(rootPath, snapshot);
+        // --narrow parses only the --files entries it finds on the list, so
+        // an entry that is missing or not listed would be dropped without a
+        // word. Each one is named.
+        if (narrow) {
+            Set<String> onList = new HashSet<>();
+            for (Path f : listed) {
+                onList.add(ix.relPath(f));
+            }
+            List<String> bad = new ArrayList<>();
+            for (String f : new TreeSet<>(only)) {
+                if (!Files.isRegularFile(rootPath.resolve(f).normalize())) {
+                    bad.add(f + " (no such file)");
+                } else if (!onList.contains(f)) {
+                    bad.add(f + " (not in the --file-list)");
+                }
+            }
+            if (!bad.isEmpty()) {
+                System.err.println("javaindex: --narrow cannot read these --files entries: "
+                        + String.join(", ", bad));
+                System.exit(2);
+            }
+        }
         java.io.BufferedWriter w = new java.io.BufferedWriter(
                 new java.io.OutputStreamWriter(System.out, StandardCharsets.UTF_8), 1 << 20);
         StringBuilder sb = new StringBuilder();
         // Each file's records are written as soon as the file is scanned and
         // not kept after, so memory does not grow with the sites of the run.
-        int sites = ix.run(only, listed, records -> {
+        int sites = ix.run(only, listed, narrow, records -> {
             for (Map<String, Object> rec : records) {
                 rec.put("packet_schema", PACKET_SCHEMA);
                 rec.put("site_key", siteKey(rec));
@@ -567,8 +610,10 @@ class JavaIndex {
     // for client_construction (built across ALL units, so a field constructed
     // in another file is still found).
     final Map<Element, Map<String, Object>> constructions = new HashMap<>();
-    // repo_config constructions: type FQN -> union of timeout-ish fields.
-    final Map<String, TreeSet<String>> repoConfig = new TreeMap<>();
+    // repo_config constructions, one per construction: type, file and line
+    // -> the timeout-ish fields its chain sets. Sorted by that key, so a
+    // type's facts sit together in file and line order.
+    final TreeMap<ConfigKey, TreeSet<String>> repoConfig = new TreeMap<>();
     // Unsized constructions: table type FQN -> the methods the module calls
     // on a receiver of that type anywhere (built across ALL units in pass A,
     // so a --files reload carries the same type-level observations).
@@ -614,10 +659,26 @@ class JavaIndex {
     // `listed` (--file-list) is the set of files the caller chose; null walks
     // the root. Hands each file's records to `sink` and returns how many there
     // were in all.
-    int run(Set<String> only, List<Path> listed, RecordSink sink) throws Exception {
+    //
+    // `narrow` parses only the `only` files. javac loads the classes they use
+    // from the source roots of `listed`, and pass A reads those classes'
+    // trees too, so a site gets the construction a whole-list run would give
+    // it. A class nothing in the parsed files uses is not loaded, and its
+    // constructions are not seen.
+    int run(Set<String> only, List<Path> listed, boolean narrow, RecordSink sink)
+            throws Exception {
         List<Path> files = listed != null ? new ArrayList<>(listed) : walkSources();
         files.sort(null);
-        if (files.isEmpty()) {
+        List<Path> toParse = files;
+        if (narrow) {
+            toParse = new ArrayList<>();
+            for (Path f : files) {
+                if (only.contains(relPath(f))) {
+                    toParse.add(f);
+                }
+            }
+        }
+        if (toParse.isEmpty()) {
             return 0;
         }
 
@@ -632,11 +693,26 @@ class JavaIndex {
         DiagnosticCollector<JavaFileObject> diags = new DiagnosticCollector<>();
         StandardJavaFileManager fm =
                 compiler.getStandardFileManager(diags, null, StandardCharsets.UTF_8);
+        JavaFileManager taskFm = fm;
+        if (narrow) {
+            // A listed file with no source root cannot be loaded, so a site
+            // that uses it would differ from a whole-list run's. Each one is
+            // named, and the run stops for the caller to read the whole list.
+            List<String> unrooted = new ArrayList<>();
+            fm.setLocation(StandardLocation.SOURCE_PATH, sourceRoots(files, unrooted));
+            if (!unrooted.isEmpty()) {
+                System.err.println("javaindex: --narrow found no source root for "
+                        + unrooted.size() + " listed file(s): " + String.join(", ", unrooted)
+                        + "; run without --narrow");
+                System.exit(EXIT_UNROOTED);
+            }
+            taskFm = new ListedSources(fm, files);
+        }
         List<java.io.File> asFiles = new ArrayList<>();
-        for (Path f : files) {
+        for (Path f : toParse) {
             asFiles.add(f.toFile());
         }
-        JavacTask task = newTask(compiler, fm, diags, asFiles);
+        JavacTask task = newTask(compiler, fm, taskFm, narrow, diags, asFiles);
         List<CompilationUnitTree> parsed = new ArrayList<>();
         for (CompilationUnitTree cu : task.parse()) {
             parsed.add(cu);
@@ -660,7 +736,7 @@ class JavaIndex {
         if (!tooDeep.isEmpty()) {
             parsed.clear();
             if (!kept.isEmpty()) {
-                task = newTask(compiler, fm, diags, kept);
+                task = newTask(compiler, fm, taskFm, narrow, diags, kept);
                 for (CompilationUnitTree cu : task.parse()) {
                     parsed.add(cu);
                 }
@@ -678,15 +754,32 @@ class JavaIndex {
         trees = Trees.instance(task);
         positions = trees.getSourcePositions();
 
+        // Pass A reads the parsed units and, under --narrow, the units javac
+        // loaded from the source path. A loaded unit nested past the limit is
+        // left out, as a whole-list run leaves it out.
+        List<CompilationUnitTree> constructionUnits = new ArrayList<>(parsed);
+        if (narrow) {
+            Set<String> parsedRel = new HashSet<>();
+            for (CompilationUnitTree cu : parsed) {
+                parsedRel.add(relPath(cu));
+            }
+            for (CompilationUnitTree cu : parsedUnits.values()) {
+                String rel = relPath(cu);
+                if (!parsedRel.contains(rel) && !new NestingProbe().exceeds(cu, MAX_NESTING)) {
+                    constructionUnits.add(cu);
+                }
+            }
+        }
+
         // Pass A: constructions (client_construction registry + repo_config).
         // A file a scanner still cannot finish is left out of the whole run.
         // Pass A then runs again without it, so nothing it half-registered
         // stays behind.
-        if (!scanConstructions(parsed, tooDeep)) {
+        if (!scanConstructions(constructionUnits, tooDeep)) {
             constructions.clear();
             repoConfig.clear();
             boundTypeMethods.clear();
-            scanConstructions(parsed, tooDeep);
+            scanConstructions(constructionUnits, tooDeep);
         }
 
         // Pass B: sites. ALL units stay in the analysis (that is what keeps
@@ -726,8 +819,7 @@ class JavaIndex {
             read.add(relPath(cu));
         }
         for (Path f : files) {
-            String rel = root.relativize(f.toAbsolutePath().normalize()).toString()
-                    .replace('\\', '/');
+            String rel = relPath(f);
             if (only.isEmpty() || only.contains(rel)) {
                 filesTotal++;
                 if (read.contains(rel) && !tooDeep.contains(rel)) {
@@ -738,14 +830,151 @@ class JavaIndex {
         return count;
     }
 
-    // -proc:none: never run annotation processors over scanned code.
-    static JavacTask newTask(JavaCompiler compiler, StandardJavaFileManager fm,
+    // -proc:none: never run annotation processors over scanned code. `fm`
+    // makes the file objects; `taskFm` is the manager javac reads through.
+    // With `recordParsed` the task records each unit it parses, the ones
+    // javac loads from the source path included, in `parsedUnits`.
+    JavacTask newTask(JavaCompiler compiler, StandardJavaFileManager fm,
+            JavaFileManager taskFm, boolean recordParsed,
             DiagnosticCollector<JavaFileObject> diags, List<java.io.File> files) {
         // getJavaFileObjectsFromFiles: the JDK 11-safe overload (the Paths
         // variants moved around in later JDKs).
         Iterable<? extends JavaFileObject> units = fm.getJavaFileObjectsFromFiles(files);
-        return (JavacTask) compiler.getTask(new PrintWriter(Writer.nullWriter()), fm, diags,
-                Arrays.asList("-proc:none"), null, units);
+        JavacTask task = (JavacTask) compiler.getTask(new PrintWriter(Writer.nullWriter()),
+                taskFm, diags, Arrays.asList("-proc:none"), null, units);
+        parsedUnits.clear();
+        if (!recordParsed) {
+            return task;
+        }
+        task.addTaskListener(new TaskListener() {
+            @Override
+            public void finished(TaskEvent e) {
+                if (e.getKind() == TaskEvent.Kind.PARSE && e.getCompilationUnit() != null) {
+                    parsedUnits.putIfAbsent(e.getCompilationUnit().getSourceFile().toUri()
+                            .toString(), e.getCompilationUnit());
+                }
+            }
+        });
+        return task;
+    }
+
+    // The units the last task parsed, the given ones and the ones javac
+    // loaded from the source path, by source URI. javac attributes a loaded
+    // unit with the given ones.
+    final Map<String, CompilationUnitTree> parsedUnits = new TreeMap<>();
+
+    // The source roots of `files`: each file's directory less its package's
+    // directories. A file whose directory does not end in its package, or
+    // whose root falls outside the repository, gives no root and is added to
+    // `unrooted`, repo-relative.
+    List<java.io.File> sourceRoots(List<Path> files, List<String> unrooted) {
+        TreeSet<Path> roots = new TreeSet<>();
+        for (Path f : files) {
+            Path dir = f.toAbsolutePath().normalize().getParent();
+            Path r = dir == null ? null : stripPackage(dir, packageOf(f));
+            if (r != null && r.startsWith(root)) {
+                roots.add(r);
+            } else {
+                unrooted.add(relPath(f));
+            }
+        }
+        List<java.io.File> out = new ArrayList<>();
+        for (Path r : roots) {
+            out.add(r.toFile());
+        }
+        return out;
+    }
+
+    // `dir` less the trailing directories `pkg` names; null when they do not
+    // match. The default package ("") is its own directory.
+    static Path stripPackage(Path dir, String pkg) {
+        if (pkg == null) {
+            return null;
+        }
+        Path r = dir;
+        if (!pkg.isEmpty()) {
+            String[] segs = pkg.split("\\.");
+            for (int i = segs.length - 1; i >= 0; i--) {
+                if (r == null || r.getFileName() == null
+                        || !r.getFileName().toString().equals(segs[i])) {
+                    return null;
+                }
+                r = r.getParent();
+            }
+        }
+        return r;
+    }
+
+    static final Pattern PACKAGE_DECL =
+            Pattern.compile("(?<![\\w$.])package\\s+([\\w$.\\s]+?)\\s*$");
+
+    // The package a source file declares, read from its text up to the first
+    // `;` or `{` outside a comment: "" for the default package, null when
+    // the file cannot be read.
+    static String packageOf(Path file) {
+        String text;
+        try {
+            text = new String(Files.readAllBytes(file), StandardCharsets.UTF_8);
+        } catch (java.io.IOException e) {
+            return null;
+        }
+        StringBuilder head = new StringBuilder();
+        for (int i = 0; i < text.length(); i++) {
+            char c = text.charAt(i);
+            char next = i + 1 < text.length() ? text.charAt(i + 1) : 0;
+            if (c == '/' && next == '/') {
+                int nl = text.indexOf('\n', i);
+                if (nl < 0) {
+                    break;
+                }
+                i = nl;
+                head.append(' ');
+            } else if (c == '/' && next == '*') {
+                int end = text.indexOf("*/", i + 2);
+                if (end < 0) {
+                    break;
+                }
+                i = end + 1;
+                head.append(' ');
+            } else if (c == ';' || c == '{') {
+                break;
+            } else {
+                head.append(c);
+            }
+        }
+        Matcher m = PACKAGE_DECL.matcher(head);
+        return m.find() ? m.group(1).replaceAll("\\s+", "") : "";
+    }
+
+    // ListedSources shows javac only the source files of the file list when
+    // it looks a class up on the source path, so a --narrow run loads no
+    // file a whole-list run would not have read.
+    static final class ListedSources extends ForwardingJavaFileManager<StandardJavaFileManager> {
+        final Set<Path> listed = new HashSet<>();
+
+        ListedSources(StandardJavaFileManager fm, List<Path> files) {
+            super(fm);
+            for (Path f : files) {
+                listed.add(f.toAbsolutePath().normalize());
+            }
+        }
+
+        @Override
+        public Iterable<JavaFileObject> list(Location location, String packageName,
+                Set<JavaFileObject.Kind> kinds, boolean recurse) throws java.io.IOException {
+            Iterable<JavaFileObject> all = super.list(location, packageName, kinds, recurse);
+            if (!StandardLocation.SOURCE_PATH.equals(location)) {
+                return all;
+            }
+            List<JavaFileObject> out = new ArrayList<>();
+            for (JavaFileObject f : all) {
+                if (f.getKind() != JavaFileObject.Kind.SOURCE
+                        || listed.contains(Paths.get(f.toUri()).toAbsolutePath().normalize())) {
+                    out.add(f);
+                }
+            }
+            return out;
+        }
     }
 
     // NestingProbe measures how deep a tree nests without recursing: scan()
@@ -826,19 +1055,47 @@ class JavaIndex {
         rec.put("kind", "repo_config");
         rec.put("snapshot_id", snapshot);
         List<Object> ctors = new ArrayList<>();
-        for (Map.Entry<String, TreeSet<String>> e : repoConfig.entrySet()) {
+        for (Map.Entry<ConfigKey, TreeSet<String>> e : repoConfig.entrySet()) {
             Map<String, Object> c = new LinkedHashMap<>();
-            c.put("type", e.getKey());
+            c.put("type", e.getKey().type);
             c.put("fields", new ArrayList<>(e.getValue()));
+            c.put("file", e.getKey().file);
+            c.put("line", e.getKey().line);
             ctors.add(c);
         }
         rec.put("constructions", ctors);
         return rec;
     }
 
+    // Where one repo_config construction is: its built type, then its file
+    // and line, in that order.
+    static final class ConfigKey implements Comparable<ConfigKey> {
+        final String type;
+        final String file;
+        final long line;
+
+        ConfigKey(String type, String file, long line) {
+            this.type = type;
+            this.file = file;
+            this.line = line;
+        }
+
+        @Override
+        public int compareTo(ConfigKey o) {
+            int c = type.compareTo(o.type);
+            if (c == 0) {
+                c = file.compareTo(o.file);
+            }
+            return c != 0 ? c : Long.compare(line, o.line);
+        }
+    }
+
     String relPath(CompilationUnitTree cu) {
-        Path p = Paths.get(cu.getSourceFile().toUri());
-        return root.relativize(p).toString().replace('\\', '/');
+        return relPath(Paths.get(cu.getSourceFile().toUri()));
+    }
+
+    String relPath(Path p) {
+        return root.relativize(p.toAbsolutePath().normalize()).toString().replace('\\', '/');
     }
 
     final Map<String, String> sourceCache = new HashMap<>();
@@ -1270,7 +1527,8 @@ class JavaIndex {
                 break;
             }
             if (!fields.isEmpty()) {
-                repoConfig.computeIfAbsent(type, k -> new TreeSet<>()).addAll(fields);
+                repoConfig.computeIfAbsent(new ConfigKey(type, rel, lineOf(cu, node)),
+                        k -> new TreeSet<>()).addAll(fields);
             }
         }
     }

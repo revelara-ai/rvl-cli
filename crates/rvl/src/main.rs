@@ -191,7 +191,7 @@ enum Cmd {
         include_tests: bool,
         /// Print more detail on stderr: how many credential-shaped lines the
         /// secret scan judged safe, by kind, and how a hook scan read the
-        /// changed TypeScript.
+        /// changed TypeScript and Java.
         #[arg(long)]
         verbose: bool,
         // Delta gating is an earlier change; the changed set being git's rather
@@ -2239,6 +2239,22 @@ const HELPER_EXIT_ABSTAIN: i32 = 3;
 /// yet, and the fix is an install command rather than a bug report.
 const HELPER_EXIT_PREREQ_MISSING: i32 = 4;
 
+/// javaindex `--narrow` found a listed file it cannot load from a source
+/// root. The same call without `--narrow` reads it.
+const JAVAINDEX_EXIT_UNROOTED: i32 = 5;
+
+/// A narrowed helper run that the helper refused: run it again whole.
+#[derive(Debug)]
+struct NarrowRefused;
+
+impl std::fmt::Display for NarrowRefused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the helper cannot narrow this file list")
+    }
+}
+
+impl std::error::Error for NarrowRefused {}
+
 /// Why a language contributed no packets to the scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DegradeKind {
@@ -2567,6 +2583,7 @@ fn unread_files_degradation(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_helper(
     lang: Lang,
     helper: &ResolvedHelper,
@@ -2574,6 +2591,7 @@ fn run_helper(
     name: &str,
     files: &[String],
     listed: Option<&[String]>,
+    narrow: bool,
     limits: &budget::Limits,
 ) -> anyhow::Result<Result<String, (DegradeKind, String)>> {
     // The source files rvl chose for this helper, written once and read by
@@ -2630,13 +2648,16 @@ fn run_helper(
                 ),
             )));
         }
-        let argv = helper_argv(
+        let mut argv = helper_argv(
             helper,
             root,
             name,
             batch,
             file_list.as_ref().map(FileList::path),
         );
+        if narrow {
+            argv.push("--narrow".to_string());
+        }
         let program = &argv[0];
         let mut cmd = helper_command(&argv, node_heap_mb, java_heap);
         if let Some(node_path) = &node_path {
@@ -2685,6 +2706,9 @@ fn run_helper(
             }
         };
         if !output.status.success() {
+            if narrow && output.status.code() == Some(JAVAINDEX_EXIT_UNROOTED) {
+                return Err(anyhow::Error::new(NarrowRefused));
+            }
             let kind = classify_helper_exit(output.status.code());
             let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
             let mut reason = helper_degrade_reason(kind, &output.status, &stderr);
@@ -3719,6 +3743,7 @@ fn resolve_packet_stream(
             &name,
             &[],
             listed.as_ref().map(|l| l.files.as_slice()),
+            false,
             limits,
         )? {
             Ok(out) => {
@@ -4259,6 +4284,12 @@ fn findings_from_sites(
     // calls block a commit. Stamped here, once, before ANY lane looks at a
     // scope: propagation, triage, the emission lane and `--out` all ask
     // `Site::scope`, so they cannot disagree about where a file lives.
+    // ONE ORDER FOR EVERY LANE. A warm scan joins the sites it reuses from
+    // the index with the ones it parses again, and a cold one takes them in
+    // the helper's order, so the same tree arrives in different orders. An
+    // aggregate finding names its first few sites as its location; sorted
+    // here, once, it names the same ones on every run.
+    sort_sites(&mut sites);
     if let Some(root) = repo_root {
         let dev = devscope::DevScope::detect(root);
         dev.annotate(&mut sites);
@@ -5865,11 +5896,15 @@ struct HelperRetriever {
     /// The scan's limits, so a helper still running when they run out is
     /// killed rather than left behind by the abandoned worker thread.
     limits: budget::Limits,
-    /// The packet index's construction facts for every TypeScript file this
-    /// pass does not retrieve, when it holds them all
-    /// ([`indexed_typescript`]). Then tsindex reads only the changed files
-    /// and what they import.
-    typescript_index: Option<Vec<rvl_core::ConfigFact>>,
+    /// The packet index's construction facts for every file of a language
+    /// this pass does not retrieve, by language, for each language whose
+    /// files it holds them all for ([`indexed_facts`]). Then tsindex reads
+    /// only the changed files and what they import, and javaindex parses
+    /// only the changed files and loads the classes they use.
+    indexed: std::collections::BTreeMap<Lang, Vec<rvl_core::ConfigFact>>,
+    /// Languages whose narrowed run the helper refused, read whole instead.
+    /// Shared for the same reason `degraded` is.
+    narrow_refused: std::sync::Arc<std::sync::Mutex<Vec<Lang>>>,
 }
 
 impl HelperRetriever {
@@ -5880,6 +5915,14 @@ impl HelperRetriever {
     fn push_degradation(&self, d: LangDegradation) {
         if let Ok(mut g) = self.degraded.lock() {
             g.push(d);
+        }
+    }
+
+    /// Record a language read whole although the index held its other files.
+    /// A poisoned lock loses a `--verbose` line, as in `push_degradation`.
+    fn refuse_narrow(&self, lang: Lang) {
+        if let Ok(mut g) = self.narrow_refused.lock() {
+            g.push(lang);
         }
     }
 
@@ -5922,15 +5965,35 @@ impl HelperRetriever {
                     continue;
                 }
             }
-            // The changed files are the whole list: tsindex loads them and
-            // what they import, and reads sites from them alone.
-            let indexed = match &self.typescript_index {
-                Some(facts) if lang == Lang::TypeScript && listed.is_some() => {
+            // The files whose construction facts this run reads; the index
+            // holds the rest.
+            let read = files.clone();
+            let mut indexed = self.indexed.get(&lang).filter(|_| listed.is_some());
+            let mut narrow = false;
+            match lang {
+                // The changed files are the whole list: tsindex loads them
+                // and what they import, and reads sites from them alone.
+                Lang::TypeScript if indexed.is_some() => {
                     listed = Some(std::mem::take(&mut files));
-                    Some(facts)
                 }
-                _ => None,
-            };
+                // javaindex parses the `--files` units and loads the classes
+                // they use from the whole list's source roots. It refuses a
+                // `--files` entry the list does not hold, which today's call
+                // reports as unread.
+                Lang::Java
+                    if indexed.is_some()
+                        && listed
+                            .as_ref()
+                            .is_some_and(|l| files.iter().all(|f| l.contains(f))) =>
+                {
+                    narrow = true
+                }
+                Lang::Java if indexed.is_some() => {
+                    self.refuse_narrow(lang);
+                    indexed = None;
+                }
+                _ => indexed = None,
+            }
             let helper = match resolve_helper(lang) {
                 Ok(h) => h,
                 Err(e) => {
@@ -5949,15 +6012,36 @@ impl HelperRetriever {
             // combination); an index half built each way would make the
             // reused portion and the re-parsed portion answer different
             // questions.
-            let stream = match run_helper(
+            let ran = run_helper(
                 lang,
                 &helper,
                 &self.root,
                 &self.name,
                 &files,
                 listed.as_deref(),
+                narrow,
                 &self.limits,
-            )? {
+            );
+            // A listed file with no source root cannot be loaded: read the
+            // whole list, as a cold index does.
+            let ran = match ran {
+                Err(e) if e.is::<NarrowRefused>() => {
+                    self.refuse_narrow(lang);
+                    indexed = None;
+                    run_helper(
+                        lang,
+                        &helper,
+                        &self.root,
+                        &self.name,
+                        &files,
+                        listed.as_deref(),
+                        false,
+                        &self.limits,
+                    )
+                }
+                ran => ran,
+            };
+            let stream = match ran? {
                 Ok(s) => s,
                 Err((kind, reason)) => {
                     self.push_degradation(LangDegradation { lang, kind, reason });
@@ -5971,10 +6055,10 @@ impl HelperRetriever {
                 .fetch_add(gen, std::sync::atomic::Ordering::Relaxed);
             let (stream, _) = proto_builders::strip_proto_builder_packets(&stream, &self.root);
             let (mut got, mut cfg, _skipped) = rvl_core::parse_stream(&stream);
-            if let (Some(facts), Some(read)) = (indexed, &listed) {
-                cfg.constructions = with_indexed_facts(facts, &cfg.construction_sites, read);
+            if let Some(facts) = indexed {
+                cfg.constructions = with_indexed_facts(facts, &cfg.construction_sites, &read);
                 cfg.construction_sites.clear();
-                cfg.fold_typescript_constructions();
+                cfg.fold_constructions();
             }
             sites.append(&mut got);
             // Same tolerance as `push_degradation`: a poisoned lock loses a
@@ -6003,27 +6087,35 @@ impl rvl_index::Retriever for HelperRetriever {
     }
 }
 
-/// The construction facts the packet index holds for every TypeScript source
-/// of the repository not in `changed`, or `None` when any one has no entry at
-/// its content on disk. `None` too when `changed` holds no TypeScript, and
-/// when a stored fact's `timeout_via` names a file in `changed` or one that
-/// is gone: the fact was read from that file as it was, and its entry does
-/// not record it as a dependency.
-fn indexed_typescript(
+/// The languages a hook pass narrows: their helpers read the changed files
+/// and what those use, and the index supplies the other files' construction
+/// facts.
+const NARROWED_LANGS: [Lang; 2] = [Lang::TypeScript, Lang::Java];
+
+/// The construction facts the packet index holds for every `lang` source of
+/// the repository not in `changed`, or `None` when any one has no entry at
+/// its content on disk. `None` too when `changed` holds no `lang` source,
+/// and when a stored fact's `timeout_via` names a file in `changed` or one
+/// that is gone: the fact was read from that file as it was, and its entry
+/// does not record it as a dependency.
+fn indexed_facts(
     index: &rvl_index::PacketIndex,
     root: &Path,
     changed: &[PathBuf],
+    lang: Lang,
 ) -> anyhow::Result<Option<Vec<rvl_core::ConfigFact>>> {
-    let changed: std::collections::HashSet<String> = changed
+    let in_lang: std::collections::HashSet<String> = changed
         .iter()
-        .filter(|p| lang_of_path(p) == Some(Lang::TypeScript))
+        .filter(|p| lang_of_path(p) == Some(lang))
         .map(|p| repo_relative(root, p))
         .collect();
-    if changed.is_empty() {
+    if in_lang.is_empty() {
         return Ok(None);
     }
-    let mut sources = helper_sources(root, &[Lang::TypeScript], false);
-    let listed = sources.remove(&Lang::TypeScript).unwrap_or_default();
+    let changed: std::collections::HashSet<String> =
+        changed.iter().map(|p| repo_relative(root, p)).collect();
+    let mut sources = helper_sources(root, &[lang], false);
+    let listed = sources.remove(&lang).unwrap_or_default();
     let mut facts = Vec::new();
     for rel in listed.files.iter().filter(|f| !changed.contains(*f)) {
         let file = root.join(rel);
@@ -6045,7 +6137,31 @@ fn indexed_typescript(
     Ok(Some(facts))
 }
 
-/// The construction facts of a narrowed tsindex run: the index's for the
+/// How a hook pass read `lang`'s changed files, for `--verbose`: `narrowed`
+/// when the index held every other file, `refused` when the helper could not
+/// read the changed files alone (a listed Java file with no source root, or
+/// a changed one the list does not hold) and read the whole list.
+fn narrowed_read_line(lang: Lang, narrowed: bool, refused: bool) -> String {
+    let what = match lang {
+        Lang::Java => "the classes they use",
+        _ => "what they import",
+    };
+    match (narrowed, refused) {
+        (true, false) => format!(
+            "incremental: {lang}: read the changed files and {what}; the index holds the rest"
+        ),
+        (true, true) => format!(
+            "incremental: {lang}: read the whole program; the helper cannot read the changed \
+             files alone"
+        ),
+        (false, _) => format!(
+            "incremental: {lang}: read the whole program; the index does not hold every other \
+             file at its current content"
+        ),
+    }
+}
+
+/// The construction facts of a narrowed helper run: the index's for the
 /// files it did not retrieve, and its own (`got`) for the files it read.
 /// What it reports for a file it only loaded is dropped: the index holds it.
 fn with_indexed_facts(
@@ -6221,6 +6337,17 @@ fn merge_on_site_key(
     out
 }
 
+/// Sort sites by file, line, then the rest of the site key, so every lane
+/// and aggregate reads them in one order whatever order retrieval gave.
+fn sort_sites(sites: &mut [rvl_core::Site]) {
+    sites.sort_by(|a, b| {
+        (&a.file_path, a.line_number, &a.site_kind)
+            .cmp(&(&b.file_path, b.line_number, &b.site_kind))
+            .then_with(|| (&a.client_type, &a.method).cmp(&(&b.client_type, &b.method)))
+            .then_with(|| a.symbol.cmp(&b.symbol))
+    });
+}
+
 /// The assembled result of a warm pass.
 struct IncrementalScan {
     sites: Vec<rvl_core::Site>,
@@ -6274,8 +6401,9 @@ struct IncrementalScan {
     /// Languages with a candidate this pass served from a current index
     /// entry: read by an earlier pass, so read for this one.
     indexed_langs: std::collections::BTreeSet<Lang>,
-    /// How a hook pass read the changed TypeScript, for `--verbose`.
-    typescript_read: Option<String>,
+    /// How a hook pass read the changed files of each narrowed language,
+    /// one line each, for `--verbose`.
+    narrowed_read: Vec<String>,
 }
 
 impl IncrementalScan {
@@ -6297,7 +6425,7 @@ impl IncrementalScan {
             unread_files: Vec::new(),
             generated_skipped: 0,
             indexed_langs: Default::default(),
-            typescript_read: None,
+            narrowed_read: Vec::new(),
         }
     }
 }
@@ -6477,7 +6605,7 @@ where
         // Filled in by the caller that owns the retriever handle.
         generated_skipped: 0,
         indexed_langs,
-        typescript_read: None,
+        narrowed_read: Vec::new(),
     })
 }
 
@@ -6489,10 +6617,11 @@ where
 /// files, plus the C/C++ TUs that include a header in it, are hash-gated and
 /// retrieved. See [`scoped_candidates`].
 ///
-/// `hook` narrows TypeScript: when the index holds every other TypeScript
-/// file at its current content, tsindex reads only the changed files and
-/// what they import, and the index supplies the rest of the construction
-/// facts ([`indexed_typescript`]).
+/// `hook` narrows TypeScript and Java: when the index holds every other file
+/// of the language at its current content, tsindex reads only the changed
+/// files and what they import, javaindex parses only the changed files and
+/// loads the classes they use, and the index supplies the rest of the
+/// construction facts ([`indexed_facts`]).
 #[allow(clippy::too_many_arguments)]
 fn incremental_scan_pass(
     index_dir: &std::path::Path,
@@ -6571,30 +6700,26 @@ fn incremental_scan_pass(
     let generated: std::sync::Arc<std::sync::atomic::AtomicUsize> = Default::default();
     let generated_w = std::sync::Arc::clone(&generated);
     let bar = progress.clone();
-    let mut typescript_read = None;
-    let typescript_read_w = &mut typescript_read;
+    // Whether each narrowed language the change holds was narrowed.
+    let mut narrow_plan: Vec<(Lang, bool)> = Vec::new();
+    let narrow_plan_w = &mut narrow_plan;
+    let narrow_refused: std::sync::Arc<std::sync::Mutex<Vec<Lang>>> = Default::default();
+    let narrow_refused_w = std::sync::Arc::clone(&narrow_refused);
     let index_r = &index;
     let mut scan = incremental_sites(&index, path, &candidates, move |changed| {
         if let Ok(mut g) = asked_w.lock() {
             *g = langs_of_paths(changed);
         }
-        let typescript_index = match hook {
-            true => indexed_typescript(index_r, &root, changed)?,
-            false => None,
-        };
-        if hook
-            && changed
-                .iter()
-                .any(|p| lang_of_path(p) == Some(Lang::TypeScript))
-        {
-            *typescript_read_w = Some(match &typescript_index {
-                Some(_) => "incremental: TypeScript: read the changed files and what they import; \
-                            the index holds the rest"
-                    .to_string(),
-                None => "incremental: TypeScript: read the whole program; the index does not \
-                         hold every other file at its current content"
-                    .to_string(),
-            });
+        let mut indexed = std::collections::BTreeMap::new();
+        for lang in NARROWED_LANGS.into_iter().filter(|_| hook) {
+            if !changed.iter().any(|p| lang_of_path(p) == Some(lang)) {
+                continue;
+            }
+            let facts = indexed_facts(index_r, &root, changed, lang)?;
+            narrow_plan_w.push((lang, facts.is_some()));
+            if let Some(facts) = facts {
+                indexed.insert(lang, facts);
+            }
         }
         // THE CHANGE IS READ WHOLE. This pass used to cap retrieval at 10 s
         // and fall back to the reused portion. A helper loads the whole
@@ -6610,7 +6735,8 @@ fn incremental_scan_pass(
             root: root.clone(),
             name: name.clone(),
             limits,
-            typescript_index,
+            indexed,
+            narrow_refused: std::sync::Arc::clone(&narrow_refused_w),
         };
         if changed.len() >= COLD_READ_NOTE_FILES {
             bar.suspend(|| {
@@ -6642,7 +6768,14 @@ fn incremental_scan_pass(
         scan.lang_degraded = std::mem::take(&mut g);
     }
     scan.generated_skipped = generated.load(std::sync::atomic::Ordering::Relaxed);
-    scan.typescript_read = typescript_read;
+    let refused = narrow_refused
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    scan.narrowed_read = narrow_plan
+        .iter()
+        .map(|&(lang, narrowed)| narrowed_read_line(lang, narrowed, refused.contains(&lang)))
+        .collect();
     // The other half: a language whose candidates came out of the index at
     // their current hash was read, by an earlier pass. Counting only the
     // re-parsed files made a repeat of the same scan see just the language
@@ -7132,7 +7265,8 @@ fn run_index_build(
         name,
         // A hung helper must not outlive the warm: the default limits apply.
         limits: budget::Limits::resolve(&root, None, None, None),
-        typescript_index: None,
+        indexed: Default::default(),
+        narrow_refused: Default::default(),
     };
     let scan = incremental_sites(&idx, &root, &candidates, |changed| {
         let (sites, repo_cfg) = retriever.retrieve_full(changed)?;
@@ -7346,7 +7480,7 @@ fn run_scan_incremental(
         &progress,
     )?;
     if verbose {
-        if let Some(line) = &scan.typescript_read {
+        for line in &scan.narrowed_read {
             progress.suspend(|| eprintln!("{line}"));
         }
     }
@@ -12834,6 +12968,49 @@ mod tests {
         assert_eq!(edited.sites.len(), 3);
     }
 
+    /// A stored Java construction fact whose `timeout_via` names a changed
+    /// file was read from that file as it was: the hook does not narrow on
+    /// it. The same fact naming an unchanged file is trusted.
+    #[test]
+    fn a_stored_java_fact_naming_a_changed_file_is_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let src = root.join("src/main/java/net/marrowby");
+        std::fs::create_dir_all(&src).unwrap();
+        for name in ["Spool.java", "Reel.java", "Bobbin.java"] {
+            std::fs::write(src.join(name), "package net.marrowby;\n").unwrap();
+        }
+        let idx = rvl_index::PacketIndex::open(&dir.path().join("packets.redb")).unwrap();
+        let fact = |via: &str| rvl_core::ConfigFact {
+            type_name: "net.marrowby.Winder".into(),
+            fields: vec!["readTimeout".into()],
+            timeout_via: vec![rvl_core::Snippet {
+                file: format!("src/main/java/net/marrowby/{via}"),
+                line: 3,
+                symbol: "pace".into(),
+                ..Default::default()
+            }],
+            file: "src/main/java/net/marrowby/Spool.java".into(),
+            line: 2,
+            ..Default::default()
+        };
+        let put = |name: &str, facts: &[rvl_core::ConfigFact]| {
+            let f = src.join(name);
+            idx.put_with_deps(&f, &rvl_index::hash_file(&f).unwrap(), &[], &[], facts)
+                .unwrap();
+        };
+        put("Reel.java", &[]);
+        let bobbin = vec![src.join("Bobbin.java")];
+
+        put("Spool.java", &[fact("Reel.java")]);
+        let trusted = indexed_facts(&idx, &root, &bobbin, Lang::Java).unwrap();
+        assert_eq!(trusted, Some(vec![fact("Reel.java")]));
+
+        put("Spool.java", &[fact("Bobbin.java")]);
+        let stale = indexed_facts(&idx, &root, &bobbin, Lang::Java).unwrap();
+        assert_eq!(stale, None, "the fact names the changed file");
+    }
+
     /// cindex says which translation units parsed with errors.
     /// The warm path reused such a unit's entry as a clean zero on every
     /// later pass. The count is repository-wide: the cold pass reads it off
@@ -13282,7 +13459,7 @@ mod tests {
             unread_files: Vec::new(),
             generated_skipped: 0,
             indexed_langs: Default::default(),
-            typescript_read: None,
+            narrowed_read: Vec::new(),
         }
     }
 
@@ -13806,6 +13983,7 @@ mod tests {
             "repo",
             &[],
             None,
+            false,
             &budget::Limits::none(),
         );
         std::env::remove_var(embedded_helpers::HELPER_DIR_ENV);

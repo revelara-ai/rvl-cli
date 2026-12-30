@@ -815,11 +815,11 @@ pub struct RepoConfig {
     pub snapshot_id: String,
     #[serde(default, deserialize_with = "null_as_default")]
     pub constructions: Vec<ConfigFact>,
-    /// tsindex's construction facts as it wrote them, one per construction
-    /// with its file and line. [`parse_stream`] folds them into one fact per
-    /// type in `constructions`, the form bounds are judged on, and keeps
-    /// these beside it so the packet index can tell which file a fact came
-    /// from. Never on the wire. Concatenated by [`RepoConfig::absorb`],
+    /// tsindex's and javaindex's construction facts as they wrote them, one
+    /// per construction with its file and line. [`parse_stream`] folds them
+    /// into one fact per type in `constructions`, the form bounds are judged
+    /// on, and keeps these beside it so the packet index can tell which file
+    /// a fact came from. Never on the wire. Concatenated by [`RepoConfig::absorb`],
     /// duplicates dropped.
     #[serde(skip)]
     pub construction_sites: Vec<ConfigFact>,
@@ -985,23 +985,26 @@ impl RepoConfig {
         self.tu_includes.extend(other.tu_includes);
     }
 
-    /// Fold tsindex's per-construction facts into one fact per type.
+    /// Fold tsindex's and javaindex's per-construction facts into one fact
+    /// per type.
     ///
-    /// tsindex writes one fact per construction, with its file and line.
+    /// Both write one fact per construction, with its file and line.
     /// Bounds are judged per type, so the facts of one type become one, with
-    /// no file or line: the fields unioned in the order they first appear,
-    /// the `timeout_via` functions unioned and sorted by symbol, file and
-    /// line. The folded fact takes the place of the type's first one; the
-    /// facts as written move to `construction_sites`. A fact is tsindex's
-    /// when its file is a TypeScript or JavaScript source, so another
-    /// helper's facts, and a fact that names no file, stay as they are.
-    /// Running it again changes nothing.
-    pub fn fold_typescript_constructions(&mut self) {
+    /// no file or line: the fields unioned in the order they first appear
+    /// (sorted for a Java type, the order javaindex wrote them in when it
+    /// wrote one fact per type), the `timeout_via` functions unioned and
+    /// sorted by symbol, file and line. The folded fact takes the place of
+    /// the type's first one; the facts as written move to
+    /// `construction_sites`. A fact is folded when its file is a TypeScript,
+    /// JavaScript or Java source, so another helper's facts, and a fact that
+    /// names no file, stay as they are. Running it again changes nothing.
+    pub fn fold_constructions(&mut self) {
         let mut folded: Vec<ConfigFact> = Vec::new();
         let mut slot_of: std::collections::HashMap<String, usize> =
             std::collections::HashMap::new();
+        let mut java_slots: Vec<usize> = Vec::new();
         for fact in std::mem::take(&mut self.constructions) {
-            if !is_typescript_source(&fact.file) {
+            if !is_typescript_source(&fact.file) && !fact.file.ends_with(".java") {
                 folded.push(fact);
                 continue;
             }
@@ -1012,6 +1015,9 @@ impl RepoConfig {
                 });
                 folded.len() - 1
             });
+            if fact.file.ends_with(".java") && !java_slots.contains(&slot) {
+                java_slots.push(slot);
+            }
             let into = &mut folded[slot];
             for f in &fact.fields {
                 if !into.fields.contains(f) {
@@ -1036,6 +1042,10 @@ impl RepoConfig {
             folded[slot]
                 .timeout_via
                 .sort_by_cached_key(|v| format!("{} {}:{}", v.symbol, v.file, v.line));
+        }
+        for slot in java_slots {
+            folded[slot].fields.sort();
+            folded[slot].zero_fields.sort();
         }
         self.constructions = folded;
     }
@@ -1148,7 +1158,7 @@ pub fn parse_stream(text: &str) -> (Vec<Site>, RepoConfig, usize) {
     }
     // Once, after every record is in: a batched run writes one repo_config
     // per batch, and the facts of one type are folded across all of them.
-    cfg.fold_typescript_constructions();
+    cfg.fold_constructions();
     (sites, cfg, skipped)
 }
 
@@ -1361,7 +1371,7 @@ mod tests {
 
         // Folding again, or absorbing the folded record, changes nothing.
         let mut again = folded.clone();
-        again.fold_typescript_constructions();
+        again.fold_constructions();
         assert_eq!(again.constructions, folded.constructions);
         assert_eq!(again.construction_sites, folded.construction_sites);
         let mut merged = RepoConfig::default();
@@ -1369,6 +1379,47 @@ mod tests {
         merged.absorb(folded.clone());
         assert_eq!(merged.constructions, folded.constructions);
         assert_eq!(merged.construction_sites, folded.construction_sites);
+    }
+
+    /// javaindex writes one construction fact per construction too. Two
+    /// constructions of one type in two files are two facts, each with its
+    /// own file and line; folded, they are the per-type fact, fields sorted
+    /// as javaindex wrote them per type.
+    #[test]
+    fn java_construction_facts_fold_into_the_per_type_form() {
+        let per_construction = r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"x","constructions":[{"type":"dev.pebblerun.wire.Courier","fields":["connectTimeout"],"file":"core/src/dev/pebblerun/Dock.java","line":14},{"type":"dev.pebblerun.wire.Courier","fields":["callTimeout","connectTimeout"],"file":"edge/src/dev/pebblerun/Gate.java","line":6},{"type":"java.net.http.HttpClient","fields":["connectTimeout"],"file":"edge/src/dev/pebblerun/Gate.java","line":22}]}"#;
+        let per_type = r#"{"packet_schema":2,"kind":"repo_config","snapshot_id":"x","constructions":[{"type":"dev.pebblerun.wire.Courier","fields":["callTimeout","connectTimeout"]},{"type":"java.net.http.HttpClient","fields":["connectTimeout"]}]}"#;
+
+        let (_, folded, skipped) =
+            parse_stream(&format!("{per_construction}\n{per_construction}\n"));
+        let (_, want, _) = parse_stream(&format!("{per_type}\n"));
+        assert_eq!(skipped, 0);
+        assert_eq!(folded.constructions, want.constructions);
+        let sites: Vec<(&str, &str, u32)> = folded
+            .construction_sites
+            .iter()
+            .map(|c| (c.type_name.as_str(), c.file.as_str(), c.line))
+            .collect();
+        assert_eq!(
+            sites,
+            [
+                (
+                    "dev.pebblerun.wire.Courier",
+                    "core/src/dev/pebblerun/Dock.java",
+                    14
+                ),
+                (
+                    "dev.pebblerun.wire.Courier",
+                    "edge/src/dev/pebblerun/Gate.java",
+                    6
+                ),
+                (
+                    "java.net.http.HttpClient",
+                    "edge/src/dev/pebblerun/Gate.java",
+                    22
+                ),
+            ]
+        );
     }
 
     /// THE POLYGLOT ERASURE HAZARD (follow-up). The concatenated

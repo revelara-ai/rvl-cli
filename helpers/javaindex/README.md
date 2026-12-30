@@ -7,10 +7,26 @@ decides nothing about reliability, it only says what the code is.
     java javaindex.java --retrieve --root <repo> --name <snapshot>      # full load
     java javaindex.java --retrieve --root <repo> --files A.java,B.java  # incremental reload
     java javaindex.java --retrieve --root <repo> --file-list <file>     # read these files, no walk
+    java javaindex.java --retrieve --root <repo> --file-list <file> --files A.java --narrow
     java javaindex.java --packet-schema                                 # negotiate before loading
 
 `--file-list` names a file of repo-relative paths, each ended by a NUL; the
 listed files replace the walk of `--root`. rvl passes one on every scan.
+
+`--narrow`, with `--files` and `--file-list`, parses only the `--files`
+units. Each listed file's source root is its directory less its package's
+directories; javac gets those roots as its source path and loads the classes
+the parsed files use from them, only from listed files. The construction
+registry, the bound-method set and the `repo_config` facts are read from the
+parsed and the loaded units, so a site gets the `client_construction` a
+whole-list run gives it. A class the parsed files never use is not loaded,
+so its constructions and the methods it calls on a bound type are not seen.
+
+A `--narrow` run with a `--files` entry that does not exist or is not in the
+`--file-list` names each such entry on stderr and exits 2. A `--narrow` run
+with a listed file whose directory does not end in its package's directories
+names each such file on stderr and exits 5: that file cannot be loaded, so
+run the same call without `--narrow`.
 
 `--packet-schema` prints two lines: the contract version, then
 `content-version <12 hex digits>`, the start of a sha256 of `javaindex.java` itself. The first
@@ -155,13 +171,14 @@ a client call — its timeout-ish fields ride the `repo_config` record.
 ## The `repo_config` record (one per run)
 
 Mirrors tsindex/goindex: one repo-scoped line, `kind: "repo_config"`, with
-deduped `constructions` `{type, fields}` — one entry per constructed client
-type whose **inline builder chain** sets at least one timeout-ish name
+`constructions` `{type, fields, file, line}` — one entry per construction of
+a client type whose **inline builder chain** sets at least one timeout-ish name
 (case-insensitive substring `timeout`/`deadline`):
 `HttpClient.newBuilder().connectTimeout(…)` →
-`{"type":"java.net.http.HttpClient","fields":["connectTimeout"]}`;
+`{"type":"java.net.http.HttpClient","fields":["connectTimeout"],"file":…,"line":…}`;
 `new OkHttpClient.Builder().readTimeout(…)` folds the nested `.Builder` onto
-the built type. Emitted even when empty. Detection limit (documented, the
+the built type. Sorted by type, file and line; rvl folds the facts of one type
+into one before judging them. Emitted even when empty. Detection limit (documented, the
 tsindex options-variable analog): only inline chains — a builder handed
 around as a variable is not traced.
 
@@ -200,3 +217,16 @@ stub-less to exercise the import-attribution path.
 inventory: the catches of a root type, and beside them the forms that must
 not be emitted (a narrow type, a handler that throws, a swallow, and a local
 class with the name `Exception`).
+
+`testdata/fixture_narrow/` is a repository with two source roots. A file in
+one uses an enum constant built in the other, and a client it builds itself.
+The test compares a `--narrow` run's sites for that file with a whole-list
+run's, field for field, and checks that the comparison names the lost site
+when the other root's file is left off the list.
+
+`testdata/fixture_narrow_shapes/` holds a construction in a nested class, a
+changed file in the default package, and a class a changed file reaches only
+through another class; the test checks that `--narrow` gives each the sites
+and facts a whole-list run gives. Its `odd/` file declares a package its
+directory does not match, for the exit-5 test; another test passes a
+`--files` entry that is not listed and one that does not exist.
