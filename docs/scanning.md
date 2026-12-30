@@ -484,6 +484,8 @@ file, so a commit that changes code takes at least that load time.
 `rvl index init/reindex/status` manages the incremental index directly.
 `rvl index reindex --detach` rebuilds it in the background, which is useful
 from your own post-commit hook to keep the next pre-commit scan warm.
+One reindex runs per index at a time. A reindex started while another is
+running hands its files to that one and returns at once.
 
 With lefthook present, `hook install` prints a snippet to paste into
 `lefthook.yml` instead of writing `.git/hooks`, so it never fights lefthook
