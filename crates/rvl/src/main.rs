@@ -23,6 +23,7 @@ mod keyset;
 mod out_doc;
 mod progress;
 mod proto_builders;
+mod reindex_queue;
 mod render;
 mod report;
 mod service_check;
@@ -7148,12 +7149,8 @@ fn run_index_build(
         return Ok(ExitCode::SUCCESS);
     }
 
-    // The warm waits a long time for a busy index. It is a background batch
-    // job; losing the whole reindex because a status check held the lock for
-    // a few milliseconds is the bug this timeout exists to prevent.
-    let idx = open_packet_index(&cfg.index_dir, INDEX_WARM_TIMEOUT)?;
-
     if let Some(retrieved) = retrieved {
+        let idx = open_packet_index(&cfg.index_dir, INDEX_WARM_TIMEOUT)?;
         let stream = std::fs::read_to_string(&retrieved)?;
         let (sites, cfg, skipped) = rvl_core::parse_stream(&stream);
         // Group by originating file so each entry is keyed by that
@@ -7236,12 +7233,40 @@ fn run_index_build(
         .unwrap_or_else(|| PathBuf::from("."))
         .canonicalize()
         .map_err(|e| anyhow::anyhow!("cannot resolve repository root: {e}"))?;
-    let candidates: Vec<PathBuf> = match files {
-        Some(list) => list
-            .split(',')
+    let requested: Option<Vec<PathBuf>> = files.map(|list| {
+        list.split(',')
             .filter(|f| !f.trim().is_empty())
             .map(|f| root.join(f.trim()))
-            .collect(),
+            .collect()
+    });
+    // A run of cut hook scans starts one reindex per commit. Only one of
+    // them runs the helpers; the others queue their files for it.
+    let outcome = reindex_queue::run(&cfg.index_dir, requested.as_deref(), |batch| {
+        reindex_live_pass(cfg, &root, batch)
+    })?;
+    if let reindex_queue::Outcome::Queued(n) = outcome {
+        println!(
+            "another reindex of this index is running; it reads {} before it exits",
+            if n == 0 {
+                "the whole tree".to_string()
+            } else {
+                format!("the {n} requested file(s)")
+            }
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+/// One live reindex pass over `files` (`None`: every source file under
+/// `root`), run while this process holds the reindex lock.
+fn reindex_live_pass(cfg: &Config, root: &Path, files: Option<Vec<PathBuf>>) -> anyhow::Result<()> {
+    // The warm waits a long time for a busy index. It is a background batch
+    // job; losing the whole reindex because a status check held the lock for
+    // a few milliseconds is the bug this timeout exists to prevent.
+    let idx = open_packet_index(&cfg.index_dir, INDEX_WARM_TIMEOUT)?;
+    let root = root.to_path_buf();
+    let candidates: Vec<PathBuf> = match files {
+        Some(files) => files,
         None => walk_source_files(&root),
     };
     let tree = rvl_index::tree_fingerprint(&root, &[&cfg.index_dir, &cfg.cache_dir]);
@@ -7326,7 +7351,7 @@ fn run_index_build(
             )
         }
     );
-    Ok(ExitCode::SUCCESS)
+    Ok(())
 }
 
 /// Which git question `--changed-only` asks, once the base-ref chain is folded
